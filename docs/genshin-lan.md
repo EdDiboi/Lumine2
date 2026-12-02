@@ -124,6 +124,13 @@ In your Windows client PowerShell window, start a supervised five-observation ru
 
 The English profile focuses `GenshinImpact.exe`. Use `-Language cn` for the Chinese prompt and `YuanShen.exe`. Override the executable with `-ProcessName` if the HUD language differs from the executable's region. Use `-MonitorIndex 2` for the second display. Verify that the game responds on screen and that controls release when focus changes. Press **Ctrl+F12** globally or **Ctrl+C** in the client terminal to stop. Exercise the hotkey early in a bounded run before starting a long session.
 
+The Mac starts in Instant mode with a two-frame window. To try a quest with planning and episodic memory, stop the client, restart the Mac service with Adaptive Thinking and reconnect the client. For example, this configuration gives the model up to six recent frames and two retained reasoning episodes. Measure its response time with your chip and your game scene.
+
+```bash
+bash deploy/macos/start.sh --reasoning --history-frames 6 --history-trim 2 \
+    --reasoning-history-rounds 2 --max-len 16384
+```
+
 After verification, `-MaxSteps 0` runs until stopped. The launcher logs actions, timings, instructions and server settings under `client/execution_data/`. Add `-LogFrames` to retain screenshot data during a short diagnostic run. Check disk usage and handle saved captures as private data. Stop the Windows client first, then the tunnel, and press Ctrl+C in the Mac service terminal to release model memory.
 
 ## 5. Measure and tune

@@ -41,12 +41,14 @@ The official BF16 checkpoint occupies about 19.3 GB on disk. Runtime memory also
 
 | Check | Result |
 |---|---|
-| Actual Windows graphics and input | A hosted Windows Server 2025 runner installed the client, captured an owned window, delivered a native W press and release, and captured the resulting colour change. [Windows job](https://github.com/EdDiboi/Lumine2/actions/runs/46985335315/job/143837394023) |
+| Actual Windows graphics and input | A hosted Windows Server 2025 runner installed the client, captured an owned window, delivered a native W press and release, captured the resulting colour change and closed the capture and action timer. [Windows job](https://github.com/EdDiboi/Lumine2/actions/runs/46988746216/job/143849593250) |
 | Cross-platform network and scheduler | The client sent Genshin-prompted JPEGs through the real HTTP service. A simulated game changed screen colour in response to actions. A proxy dropped a reply after generation and delayed a subsequent response. The scheduler discarded the lost action, resumed from a new frame and released keys. Additional checks exercised TLS trust, credentials, ownership, stale frame rejection and replay. [Network tests](../tests/lan/) |
+| Recommended SSH tunnel | PowerShell ran the Windows tunnel script on Linux using the real OpenSSH client and a temporary loopback SSH server. The saved-image client received six W slices for a blue frame, and the service rejected a bad bearer token with HTTP 401. Terminating the active SSH connection and stopping its listener removed the forwarded port. The same launcher retried at 1 s and 2 s. After the SSH server returned, a new client received six D slices for a red frame on the original port. This used an image-dependent test model and issued no game input. [Tunnel launcher](../deploy/windows/tunnel.ps1) |
 | Language and vision correctness | A tiny MLX Qwen3.5 with both GatedDeltaNet and full attention processed multiple images. Cached and cold language outputs agreed within the test tolerance of 0.0003, including after a history slide. Both Instant and Adaptive Thinking produced parseable actions. [Model tests](../server/tests/test_apple_backend.py) |
-| Native Metal | The macOS 26 arm64 runner used the GPU for the small Qwen3.5 backend tests and for a digest-checked 3.54 MB subset of the released BF16 checkpoint. Its visual patch projection matched the float32 reference with relative L2 errors of 0.001991 and 0.002067 on the two screenshots. [Metal job](https://github.com/EdDiboi/Lumine2/actions/runs/46987260282/job/143844286611) |
+| Native Metal | The macOS 26 arm64 runner used the GPU for all six small Qwen3.5 backend tests, including JPEG generation over HTTP and worker shutdown, and for a digest-checked 3.54 MB subset of the released BF16 checkpoint. Its visual patch projection matched the float32 reference with relative L2 errors of 0.001991 and 0.002067 on the two screenshots. [Metal job](https://github.com/EdDiboi/Lumine2/actions/runs/46988746216/job/143849593689) |
 | Original checkpoint structure | The immutable Lumine2 and Lumine2-EN shard headers contain 775 tensors and 19,306,208,736 bytes of weight data per model. Checking all inferred shapes and names against the pinned loader accounted for 760 inference tensors and 15 CUDA speculative-draft tensors. |
 | Trained weights on Linux CPU | MLX loaded a complete, digest-checked 8-bit Lumine2-EN checkpoint. On a 64 × 32 downsample of the room image with a reduced image-processing budget and an empty system prompt, it returned a valid six-slice no-op action. Load took 11 s and the observation plus generation took 342 s. This run used the stock Linux CPU operators. [Tested model revision](https://huggingface.co/audiohacking/Lumine2-EN-8bit-mlx/tree/a136309907760a014c34d4ce12de5f1f6b34fe93) |
+| Full-resolution client and trained service | During development, two Linux processes ran the normal saved-image client and HTTP service over TCP with the complete 8-bit checkpoint. The client sent the English Genshin prompt and a 1280 × 720 room screenshot. It parsed six no-op action slices in 1,443.6 s and released its session. For this x86 CPU check, the test process accelerated multi-token prefill by performing the affine matrix multiplication in float32 and casting back to the activation dtype. Single-token decoding used stock MLX. The Mac launcher uses the unmodified MLX operators. |
 
 ### Transport benchmark
 
@@ -54,12 +56,12 @@ The benchmark alternated the room and corridor screenshots, resized them to 1280
 
 | Host | Measured turns at 5 Hz | Frame to parsed action p50 | p95 | p99 | Over 200 ms |
 |---|---:|---:|---:|---:|---:|
-| Linux x86_64 cloud workspace | 300 | 10.07 ms | 37.85 ms | 101.82 ms | 0 |
-| GitHub Windows Server 2025 | 50 | 7.83 ms | 8.54 ms | 11.95 ms | 0 |
-| GitHub Ubuntu 24.04 | 50 | 7.85 ms | 8.40 ms | 17.82 ms | 0 |
-| GitHub macOS 15 arm64 | 50 | 9.85 ms | 23.14 ms | 26.36 ms | 0 |
+| Linux x86_64 cloud workspace | 300 | 8.75 ms | 12.84 ms | 19.90 ms | 0 |
+| GitHub Windows Server 2025 | 50 | 15.36 ms | 16.05 ms | 18.26 ms | 0 |
+| GitHub Ubuntu 24.04 | 50 | 8.66 ms | 9.15 ms | 9.55 ms | 0 |
+| GitHub macOS 15 arm64 | 50 | 12.65 ms | 18.19 ms | 30.43 ms | 0 |
 
-The workspace run averaged 127,793 JPEG bytes per turn and 5.08 Mbit/s at 4.96 completed turns/s. The compatible JSON transport averaged 176,054 body bytes for the same pictures and Genshin prompt. Sending raw JPEG saved 27.4% per turn. Actual scene detail, JPEG quality, processor, LAN and chip determine the numbers on the gaming setup. [Hosted benchmark artifacts](https://github.com/EdDiboi/Lumine2/actions/runs/46985335315) · [Benchmark source](../tests/lan/benchmark.py)
+The workspace run averaged 127,793 JPEG bytes per turn and 5.11 Mbit/s at 5.00 completed turns/s. The compatible JSON transport averaged 176,054 body bytes for the same pictures and Genshin prompt. Sending raw JPEG saved 27.4% per turn. Actual scene detail, JPEG quality, processor, LAN and chip determine the numbers on the gaming setup. [Hosted benchmark artifacts](https://github.com/EdDiboi/Lumine2/actions/runs/46988746216) · [Benchmark source](../tests/lan/benchmark.py)
 
 ### Reproduce the checks
 
@@ -80,6 +82,12 @@ deploy/macos/.venv/bin/python tests/lan/checkpoint_projection.py
 ```
 
 The live Apple benchmark reports vision, language prefill and decoding times. `cached_prefix_tokens` shows how much language state a turn reused. The optional peak-memory measurement is the MLX allocator's process high-water mark in bytes. Use Activity Monitor to check total system memory pressure and swap during a session.
+
+### Coverage limits
+
+The cloud workspace had four CPU cores available, a 17.18 GB memory limit and no Apple GPU. Its server suite passed 175 tests and skipped 41 requiring optional dependencies or hardware. All 18 client tests and all 18 LAN tests passed. GitHub's Windows runner provided an interactive test window. In the successful validation run, the hosted Mac reported a Metal GPU, 7.52 GB of unified memory and about 102 GB of free storage. The original BF16 weights alone occupy 19.3 GB. [Results on the four hosted runners](https://github.com/EdDiboi/Lumine2/actions/runs/46988746216)
+
+The two physical computers, their LAN and a signed-in Genshin session were unavailable. Full-model Metal latency, memory pressure over long play, control acceptance inside Genshin and actual task progression remain to be measured on that setup. The reported CUDA gameplay times in the root README apply to the upstream NVIDIA deployment.
 
 ## What to measure on the two computers
 
