@@ -112,6 +112,12 @@ class AppleBackend:
         self._nonblank = mx.array(nonblank)
         self._thought_mask = mx.array(self.grammar.allowed_token_mask(self.grammar.thought_state))
         head = self.lm.lm_head
+        self.runtime_info = {
+            "framework": "MLX", "device": str(mx.default_device()),
+            "output_weight_dtype": str(head.weight.dtype).removeprefix("mlx.core."),
+        }
+        if hasattr(head, "bits"):
+            self.runtime_info["output_weight_bits"] = head.bits
         self._head_rows = {key: weight[self._columns] for key, weight in head.items()
                            if key in {"weight", "scales", "biases", "bias"}}
         mx.eval(self._head_rows, self._costs, self._thought_mask, self._nonblank)

@@ -1,9 +1,13 @@
 """Test the MLX image tower, GDN, attention, grammar and cache without downloading weights."""
 
 import importlib.util
+import io
 import json
 import re
+import sys
+import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -59,43 +63,50 @@ class _TinyProcessor:
         return text
 
 
+def _tiny_components():
+    import mlx.core as mx
+    from mlx_vlm.models.qwen3_5 import Model, ModelConfig
+    from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLImageProcessor
+
+    config = ModelConfig.from_dict({
+        "model_type": "qwen3_5", "image_token_id": st.IMAGE_PAD_ID,
+        "vision_start_token_id": st.VISION_START_ID, "vision_end_token_id": st.VISION_END_ID,
+        "vision_config": {"depth": 1, "hidden_size": 32, "out_hidden_size": 32,
+                          "intermediate_size": 48, "num_heads": 4, "num_position_embeddings": 16,
+                          "patch_size": 16, "spatial_merge_size": 2},
+        "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 2, "hidden_size": 32,
+                        "intermediate_size": 48, "head_dim": 16, "num_attention_heads": 2,
+                        "num_key_value_heads": 1, "linear_num_value_heads": 1, "linear_num_key_heads": 1,
+                        "linear_key_head_dim": 32, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+                        "full_attention_interval": 2, "rms_norm_eps": 1e-6, "vocab_size": 248320,
+                        "max_position_embeddings": 2048, "rope_parameters": {"type": "default",
+                            "rope_theta": 10000, "partial_rotary_factor": 1.0, "mrope_section": [3, 3, 2]}}
+    })
+    device = mx.gpu if mx.is_available(mx.gpu) else mx.cpu
+    mx.set_default_device(device)
+    print(f"Tiny Qwen image and language model using {device}", flush=True)
+    mx.random.seed(14)
+    model = Model(config)
+    # The mouse header is one token in this fixture. Give separators and
+    # closing markers precedence over optional keys for predictable replies.
+    bias = mx.zeros((config.text_config.vocab_size,))
+    for marker in (st.ACTION_SEP, st.ACTION_END, st.THOUGHT_END, st.ACTION_START):
+        bias[_TinyProcessor.tokenizer.convert_tokens_to_ids(marker)] = 1000
+    bias[2] = 500  # One nonempty ordinary token for a forced thought.
+    model.language_model.lm_head.bias = bias
+    processor = _TinyProcessor()
+    processor.image_processor = Qwen3VLImageProcessor(min_pixels=1024, max_pixels=8192)
+    return model, processor
+
+
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
 class TinyQwenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import mlx.core as mx
-        from mlx_vlm.models.qwen3_5 import Model, ModelConfig
-        from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLImageProcessor
         from PIL import Image
 
-        config = ModelConfig.from_dict({
-            "model_type": "qwen3_5", "image_token_id": st.IMAGE_PAD_ID,
-            "vision_start_token_id": st.VISION_START_ID, "vision_end_token_id": st.VISION_END_ID,
-            "vision_config": {"depth": 1, "hidden_size": 32, "out_hidden_size": 32,
-                              "intermediate_size": 48, "num_heads": 4, "num_position_embeddings": 16,
-                              "patch_size": 16, "spatial_merge_size": 2},
-            "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 2, "hidden_size": 32,
-                            "intermediate_size": 48, "head_dim": 16, "num_attention_heads": 2,
-                            "num_key_value_heads": 1, "linear_num_value_heads": 1, "linear_num_key_heads": 1,
-                            "linear_key_head_dim": 32, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
-                            "full_attention_interval": 2, "rms_norm_eps": 1e-6, "vocab_size": 248320,
-                            "max_position_embeddings": 2048, "rope_parameters": {"type": "default",
-                                "rope_theta": 10000, "partial_rotary_factor": 1.0, "mrope_section": [3, 3, 2]}}
-        })
-        device = mx.gpu if mx.is_available(mx.gpu) else mx.cpu
-        mx.set_default_device(device)
-        print(f"Tiny Qwen image and language model using {device}", flush=True)
-        mx.random.seed(14)
-        cls.model = Model(config)
-        # The mouse header is one token in this fixture. Give separators and
-        # closing markers precedence over optional keys for predictable replies.
-        bias = mx.zeros((config.text_config.vocab_size,))
-        for marker in (st.ACTION_SEP, st.ACTION_END, st.THOUGHT_END, st.ACTION_START):
-            bias[_TinyProcessor.tokenizer.convert_tokens_to_ids(marker)] = 1000
-        bias[2] = 500  # One nonempty ordinary token for a forced thought.
-        cls.model.language_model.lm_head.bias = bias
-        cls.processor = _TinyProcessor()
-        cls.processor.image_processor = Qwen3VLImageProcessor(min_pixels=1024, max_pixels=8192)
+        cls.model, cls.processor = _tiny_components()
         cls.images = [Image.new("RGB", (64, 32), color) for color in ("red", "blue", "green")]
         cls.mx = mx
 
@@ -204,3 +215,72 @@ class TinyQwenTests(unittest.TestCase):
             backend.generate("x", self.images[1], 2)
         with self.assertRaises(InputBudgetError):
             backend.generate("x" * 2100, self.images[1], 16)
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
+class TinyQwenHTTPTests(unittest.TestCase):
+    def test_jpeg_actions_metrics_and_reset_on_model_worker(self):
+        from http.cookiejar import CookieJar
+        from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
+        from PIL import Image
+        from sash.apple_server import create_app
+
+        root = Path(__file__).resolve().parents[2]
+        with patch.object(sys, "path", [str(root / "tests" / "lan"), str(root / "client"), *sys.path]):
+            from support import serve
+            from lumine2_client.model.action_protocol import parse_output
+
+        # Build a fresh native model in the serving worker. MLX streams are
+        # thread-local, so the unit tests' main-thread model cannot be shared.
+        test_thread = threading.get_ident()
+        model_threads = []
+
+        def load_backend():
+            model_threads.append(threading.get_ident())
+            model, processor = _tiny_components()
+            backend = AppleBackend.__new__(AppleBackend)
+            backend._setup(model, processor, 2, 0, 0, 2048)
+            return backend
+
+        generate = AppleBackend.generate
+
+        def observe_thread(backend, *args, **kwargs):
+            model_threads.append(threading.get_ident())
+            return generate(backend, *args, **kwargs)
+
+        with patch.object(AppleBackend, "generate", observe_thread), serve(
+                create_app(backend_factory=load_backend), startup_timeout=60) as url:
+            client = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+
+            def post(path, body, headers):
+                with client.open(Request(url + path, data=body, headers=headers), timeout=30) as response:
+                    return json.load(response), response.headers
+
+            def reset():
+                body, _ = post("/reset", b'{"system":"x"}', {"Content-Type": "application/json"})
+                return body["session_id"]
+
+            def submit(index, color):
+                jpeg = io.BytesIO()
+                Image.new("RGB", (64, 32), color).save(jpeg, format="JPEG")
+                result, headers = post("/v1/frames", jpeg.getvalue(), {"Content-Type": "image/jpeg",
+                                      "X-Frame-Index": str(index), "X-Max-Tokens": "9"})
+                reply = result["choices"][0]["message"]["content"]
+                self.assertEqual(len(parse_output(reply)[1]), 6)
+                self.assertEqual(reply.count(st.ACTION_SEP), 6)
+                metrics = json.loads(headers["X-Evaluation-Timing"])
+                self.assertEqual(metrics["output_tokens"], 9)
+                for field in ("vision_ms", "prefill_ms", "decode_ms", "generate_ms"):
+                    self.assertGreaterEqual(metrics[field], 0)
+                return metrics
+
+            lease = reset()
+            first = submit(0, "red")
+            second = submit(1, "blue")
+            self.assertEqual(first["cached_prefix_tokens"], 0)
+            self.assertEqual(second["cached_prefix_tokens"], first["input_tokens"] + first["output_tokens"] - 1)
+            self.assertNotEqual(reset(), lease)
+            self.assertEqual(submit(0, "red")["cached_prefix_tokens"], 0)
+        self.assertEqual(len(model_threads), 4)
+        self.assertNotIn(test_thread, model_threads)
+        self.assertEqual(len(set(model_threads)), 1)

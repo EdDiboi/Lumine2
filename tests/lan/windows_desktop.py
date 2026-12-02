@@ -11,6 +11,7 @@ import time
 
 def target_window(directory):
     import tkinter as tk
+    import win32con
     import win32gui
 
     root = tk.Tk()
@@ -31,9 +32,16 @@ def target_window(directory):
     root.update()
     root.focus_force()
     root.update()
-    hwnd = win32gui.FindWindow(None, root.title())
-    (directory / "window.tmp").write_text(str(hwnd), encoding="ascii")
+    hwnd = win32gui.GetAncestor(root.winfo_id(), win32con.GA_ROOT)
+    (directory / "window.tmp").write_text(f"{hwnd} {os.getpid()}", encoding="ascii")
     (directory / "window.tmp").replace(directory / "window")
+    def check_shutdown():
+        if (directory / "stop").exists():
+            root.destroy()
+        else:
+            root.after(20, check_shutdown)
+
+    root.after(20, check_shutdown)
     root.mainloop()
 
 
@@ -58,7 +66,7 @@ def wait_marker(game, bgr):
 
 def main():
     import ctypes
-    import win32con
+    import psutil
     import win32gui
     import win32process
     from lumine2_client.env.game_env import ActionTimer, GeneralGameEnv
@@ -84,9 +92,13 @@ def main():
                 if child.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("The test window failed to start")
                 time.sleep(0.02)
-            hwnd = int(startup.read_text(encoding="ascii"))
-            if not hwnd or win32process.GetWindowThreadProcessId(hwnd)[1] != child.pid:
-                raise RuntimeError("The test window belongs to the wrong process")
+            hwnd, actual_pid = map(int, startup.read_text(encoding="ascii").split())
+            # Windows' venv python.exe can be a launcher whose child runs Tk.
+            descendant_pids = {p.pid for p in psutil.Process(child.pid).children(recursive=True)}
+            if (actual_pid not in {child.pid, *descendant_pids} or not hwnd
+                    or win32process.GetWindowThreadProcessId(hwnd)[1] != actual_pid):
+                raise RuntimeError(f"Unexpected window {hwnd}, target PID {actual_pid}, "
+                                   f"launcher {child.pid}, descendants {descendant_pids}")
             if win32gui.GetForegroundWindow() != hwnd:
                 print("The test window cannot obtain foreground focus in this desktop session.")
                 return 77
@@ -107,8 +119,7 @@ def main():
                     game.close()
                     print("Windows capture and action timer closed.", flush=True)
             finally:
-                if hwnd and win32gui.IsWindow(hwnd):
-                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                (directory / "stop").touch()
                 try:
                     child.wait(5)
                 except subprocess.TimeoutExpired:

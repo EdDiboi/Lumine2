@@ -51,10 +51,12 @@ def benchmark(args):
                                      config.get("reasoning_history_rounds"))
         client.reset(system=prompt)
         system = {"role": "system", "content": prompt}
+        period = 1 / args.rate_hz if args.rate_hz else 0
+        deadline = time.perf_counter()
         for i in range(args.warmup + args.samples):
-            if i == args.warmup:
-                measured_start = time.perf_counter()
             start = time.perf_counter()
+            if i == args.warmup:
+                measured_start = deadline = start
             image = process_frame(images[i % len(images)], quality=args.jpeg_quality,
                                   frame_height=args.frame_height)
             encoded = time.perf_counter()
@@ -76,8 +78,11 @@ def benchmark(args):
                     value = stages.get(key)
                     if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                         values.append(value)
-            if args.rate_hz:
-                time.sleep(max(0, 1 / args.rate_hz - (time.perf_counter() - start)))
+            if period:
+                # Anchor to the target cadence so scheduler oversleep does not
+                # accumulate. A slow generation starts the next turn fresh.
+                deadline = max(deadline + period, finished)
+                time.sleep(max(0, deadline - time.perf_counter()))
         elapsed = time.perf_counter() - measured_start
         result = {
             "source": "supplied server" if args.server_url else "loopback deterministic model",

@@ -41,7 +41,7 @@ Start on loopback. Leave this terminal open. The first startup loads weights and
 bash deploy/macos/start.sh
 ```
 
-In a second Mac terminal, run `curl --fail http://127.0.0.1:8000/health` after the service starts listening. The result should describe the Apple backend and its history settings. For sustained operation on AC power, `caffeinate -i bash deploy/macos/start.sh` holds an idle-sleep assertion for the life of the server. Keep the Mac ventilated and its lid open if applicable.
+In a second Mac terminal, run `curl --fail http://127.0.0.1:8000/health` after the service starts listening. Check that the response reports `runtime.framework` as `MLX`, `runtime.device` as `Device(gpu, 0)` for Metal, and your chosen history settings. The Windows launcher also prints this configuration. For sustained operation on AC power, `caffeinate -i bash deploy/macos/start.sh` holds an idle-sleep assertion for the life of the server. Keep the Mac ventilated and its lid open if applicable.
 
 ## 2. Connect the two hosts
 
@@ -135,6 +135,8 @@ From the Windows repository root, run a timed replay against the Mac while the g
 ```
 
 For direct TLS, pass `--server-url $server`. The benchmark alternates two saved images and reports JPEG encode time, request latency, frame-to-parsed-action p50/p95/p99, completed Hz, bytes transferred and turns exceeding 200 ms. Use `--rate-hz 0` for unpaced throughput. The 5 Hz observation target leaves 200 ms per turn and the six action slices span that interval. Windows capture, physical input and Genshin progression require a separate live trial. Throughput at any given latency depends on the Mac and your LAN.
+
+Windows uses a 60 s request timeout and a 512-token output budget by default. Set `$env:MODEL_TIMEOUT = '120'` for a slow diagnostic run or `$env:MODEL_MAX_TOKENS = '96'` for a smaller output budget. These settings apply to subsequent launcher and benchmark processes in the same PowerShell window. The Mac enforces a maximum of 512 generated tokens. A smaller budget gives a thought less room before the decoder must complete the action. The model usually ends an Instant reply well before the default cap.
 
 | Observation | Adjustment to test |
 |---|---|

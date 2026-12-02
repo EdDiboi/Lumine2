@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import secrets
+import sys
 import time
 import uuid
 
@@ -295,6 +296,14 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumine-model")
     busy = False
 
+    def unload_backend():
+        # MLX streams belong to the creating thread. Release the model and
+        # retire its streams before shutting down this single-worker executor.
+        session.backend = None
+        mx = sys.modules.get("mlx.core")
+        if mx is not None:
+            mx.clear_streams()
+
     @asynccontextmanager
     async def lifespan(app):
         try:
@@ -302,7 +311,10 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
                 session.backend = await asyncio.get_running_loop().run_in_executor(executor, backend_factory)
             yield
         finally:
-            executor.shutdown(wait=True)
+            try:
+                await asyncio.get_running_loop().run_in_executor(executor, unload_backend)
+            finally:
+                executor.shutdown(wait=True)
 
     async def handle(request: Request):
         nonlocal busy
@@ -314,6 +326,7 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
         if path == "/health":
             return JSONResponse({
                 "status": "ok", "engine": "apple", "transport": "jpeg-v1", "busy": busy,
+                "runtime": getattr(session.backend, "runtime_info", {}),
                 "reasoning": reasoning, "force_thinking_steps": force_thinking_steps,
                 "action_window_frames": history_frames, "reasoning_history_rounds": reasoning_history_rounds,
                 "max_len": session.backend.max_len, "max_output_tokens": MAX_OUTPUT_TOKENS,

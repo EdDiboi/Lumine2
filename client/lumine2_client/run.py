@@ -114,8 +114,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             obs, metadata = game.observe(captured_after=time.monotonic())
         else:
             obs, metadata = game.observe()
-        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction,
-                                      encoded_resolution=encoded_resolution)
+        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": system_prompt},
@@ -143,6 +142,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
 
     def collect_response(future):
         thought, action, record = future.result()
+        if record.get("error_phase") != "preprocess":
+            record["encoded_resolution"] = encoded_resolution
         received_at = record.get("response_received_monotonic")
         if received_at is None:
             received_at = record["inference_finished_monotonic"]

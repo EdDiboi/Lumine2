@@ -31,7 +31,7 @@ class ColorModel:
 
 
 @contextmanager
-def serve(app, *, cert=None, key=None):
+def serve(app, *, cert=None, key=None, startup_timeout=10):
     """Hold the ephemeral port from allocation until Uvicorn exits."""
     import uvicorn
 
@@ -44,7 +44,7 @@ def serve(app, *, cert=None, key=None):
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + startup_timeout
             while not server.started:
                 if not thread.is_alive() or time.monotonic() > deadline:
                     raise RuntimeError("Loopback service failed to start")

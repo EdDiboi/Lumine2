@@ -13,12 +13,26 @@ The Mac runs the image encoder and language model from the local Lumine2 checkpo
 
 The Apple backend renders the checkpoint's chat template with the same assistant header as SASH. It computes multimodal rotary positions, uses the upstream action grammar, and validates a complete action before committing history. Instant mode selects action tokens directly. Adaptive Thinking can retain a bounded number of episodes and clear the recent action segment after a thought. Apple decoding is greedy. CUDA's phase-specific sampling, multi-token speculative decoding and streaming are specific to the existing server.
 
+### Session protocol
+
+Windows makes all connections to the Mac. The service accepts one active game session. Direct HTTPS requests carry `Authorization: Bearer <token>` on every endpoint. The SSH deployment uses a Windows loopback port forwarded to Mac loopback. Users can also configure bearer authentication on that connection.
+
+| Request | Contract |
+|---|---|
+| `GET /health` | Read the mode, context limits, MLX device, busy status and `transport`. A client selects the binary path for `jpeg-v1`. |
+| `POST /reset` | Send a JSON object with the `system` prompt and a unique `X-Evaluation-Request-Id`. Save the returned `session_id`. When resetting an existing session, send its `X-Session-Id`. A retry of a lost reset acknowledgment reuses the original request ID. |
+| `POST /v1/frames` | Send `Content-Type: image/jpeg`, the JPEG as the body, `X-Session-Id`, increasing `X-Frame-Index` and optional `X-Max-Tokens`. Read the action from `choices[0].message.content` and timing from `X-Evaluation-Timing`. A duplicate of the latest identical frame index and request parameters gets the cached reply. |
+| `POST /release` | Release the session with its `X-Session-Id`. Process termination or idle expiry also invalidates the old lease. |
+
+An expired session, stale or conflicting index, occupied inference slot, or competing client receives HTTP 409 with a specific reason. The Windows scheduler releases held inputs on failure. After an ambiguous completion it starts a fresh session and captures the display again, so a late reply cannot replay an old action. The compatibility endpoint `POST /v1/chat/completions` accepts a system prompt and one inline JPEG. A request without a lease runs as a single turn when the service is free. [Service implementation](../server/sash/apple_server.py) · [Client transport](../client/lumine2_client/model/client.py)
+
 ### Memory and latency
 
 The official BF16 checkpoint occupies about 19.3 GB on disk. Runtime memory also includes activations, the visual encoder, the language caches and retained image features. The Mac loads one model for the session and the server schedules one generation at a time. The context limit, image window and episode count bound retained state. A Mac with 128 GB can hold the original weights while leaving room for these buffers. Available memory alone does not establish the speed of the particular chip.
 
 - Each Windows observation is JPEG-encoded once at 1280 × 720 by default. Windows also supports 960 × 540 and 640 × 360 observations for comparison on slower machines. The Mac's negotiated frame endpoint takes the JPEG body directly. The prompt is sent at session setup. An upstream CUDA endpoint still receives its existing JSON completion request.
 - Each retained observation stores image features on the Mac. The decoder reuses its previous language cache when the token sequence and image identities match. A prompt change or window slide invalidates the corresponding prefix. This matters for Qwen3.5's recurrent state as well as its attention cache.
+- With the published image processor, a 1280 × 720 frame yields 880 visual tokens, 960 × 540 yields 510, and 640 × 360 yields 220. Lowering the resolution reduces work in both the image tower and language prefill. Fine HUD text is the first thing to compare on the actual game.
 - The Apple backend projects the last hidden state onto grammar-relevant output rows during action generation. It uses the full output head during a thought. Cold and sliding prefill run in chunks to limit transient allocations.
 - `--history-frames` includes the current frame. `--history-trim 1` slides one frame at a time. For a longer window, increasing the trim removes older frames together and gives subsequent turns a chance to reuse the language cache. Benchmark at a full window as well as immediately after startup.
 - Windows still schedules six input slices per action over about 200 ms. Network, vision encoding, language prefill and decoding all consume time before an action is available. The RTX timings in the project README were measured on different hardware.

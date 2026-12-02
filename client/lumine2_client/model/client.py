@@ -180,6 +180,8 @@ class ModelClient:
         self.raw_frames = health.get("transport") == "jpeg-v1"
         if self.raw_frames:
             config["transport"] = "jpeg-v1"
+            if isinstance(health.get("runtime"), dict):
+                config["runtime"] = health["runtime"]
         if type(config["force_thinking_steps"]) is not int:
             raise RuntimeError("Server /health must expose integer force_thinking_steps")
         if reasoning:
