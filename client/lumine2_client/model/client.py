@@ -9,7 +9,9 @@ Configuration:
   MODEL_API_KEY               bearer token (optional for local servers)
   MODEL_API_KEY_FILE          read token from this file when MODEL_API_KEY is unset
   MODEL_MAX_TOKENS            default 512
-  MODEL_TIMEOUT               request timeout seconds (default 60.0)
+  MODEL_TIMEOUT               general request timeout in seconds (default 60)
+  MODEL_FRAME_TIMEOUT         Apple JPEG response timeout in seconds (default 240,
+                              or MODEL_TIMEOUT when explicitly configured)
 
 Usage:
   with make_model_client() as client:
@@ -60,6 +62,7 @@ def make_model_client(server_url=None):
         direct=server_url is not None,
         max_tokens=int(_getenv("MODEL_MAX_TOKENS", default="512")),
         timeout=float(_getenv("MODEL_TIMEOUT", default="60.0")),
+        frame_timeout=float(_getenv("MODEL_FRAME_TIMEOUT", "MODEL_TIMEOUT", default="240.0")),
     )
 
 
@@ -67,15 +70,17 @@ def make_model_client(server_url=None):
 class ModelClient:
     """Lumine client supporting Sash chat completions and session-bound JPEG frames."""
 
-    def __init__(self, api_url, model, api_key=None, max_tokens=512, timeout=60.0, *, direct=False):
+    def __init__(self, api_url, model, api_key=None, max_tokens=512, timeout=60.0, *, direct=False,
+                 frame_timeout=None):
         self.api_url = api_url
         self.base_url = api_url.removesuffix("/chat/completions").removesuffix("/v1")
         self.model = model
         self.api_key = api_key
         self.max_tokens = max_tokens
         self.timeout = timeout
-        if max_tokens <= 0 or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("MODEL_MAX_TOKENS and MODEL_TIMEOUT must be positive and finite")
+        self.frame_timeout = timeout if frame_timeout is None else frame_timeout
+        if max_tokens <= 0 or not all(math.isfinite(t) and t > 0 for t in (timeout, self.frame_timeout)):
+            raise ValueError("MODEL_MAX_TOKENS, MODEL_TIMEOUT and MODEL_FRAME_TIMEOUT must be positive and finite")
         if api_key and (not api_key.isascii() or not api_key.isprintable() or any(c.isspace() for c in api_key)):
             raise ValueError("The model API key must be a single ASCII token")
         self._session = requests.Session()
@@ -266,7 +271,10 @@ class ModelClient:
                 raise RuntimeError("Reset the server before submitting a JPEG frame")
             headers = {"Content-Type": "image/jpeg", "X-Session-Id": self.session_id,
                        "X-Frame-Index": str(observation_index), "X-Max-Tokens": str(self.max_tokens)}
-            return self._completion(self.base_url + "/v1/frames", jpeg, headers, 0)
+            # A cold model may need a long read deadline. Detect an unavailable
+            # LAN host quickly when opening a fresh connection.
+            deadlines = (min(5.0, self.timeout, self.frame_timeout), self.frame_timeout)
+            return self._completion(self.base_url + "/v1/frames", jpeg, headers, 0, deadlines)
         encoded = base64.b64encode(jpeg).decode("ascii")
         content = [{"type": "image_url", "image_url": "data:image/jpeg;base64," + encoded}]
         return self.complete([system_message, {"role": "user", "content": content}],
@@ -294,9 +302,9 @@ class ModelClient:
         encode_started = perf_counter()
         encoded_payload = orjson.dumps(payload)
         encode_ms = (perf_counter() - encode_started) * 1000
-        return self._completion(self.api_url, encoded_payload, headers, encode_ms)
+        return self._completion(self.api_url, encoded_payload, headers, encode_ms, self.timeout)
 
-    def _completion(self, url, encoded_payload, headers, encode_ms):
+    def _completion(self, url, encoded_payload, headers, encode_ms, timeout):
         self.last_reasoning_context = None
         self.last_request_timing = None
         request_id = uuid.uuid4().hex
@@ -312,7 +320,7 @@ class ModelClient:
             # Publish immutable snapshots so StopController teardown never races dict mutation.
             self.last_request_timing = dict(timing)
             try:
-                resp = self._request("post", url, data=encoded_payload, headers=headers, timeout=self.timeout)
+                resp = self._request("post", url, data=encoded_payload, headers=headers, timeout=timeout)
             finally:
                 timing.update(
                     response_received_at_unix=wall_time(),

@@ -52,6 +52,25 @@ class LocalService(requests.adapters.BaseAdapter):
 
 
 class LanClientTests(unittest.TestCase):
+    def test_model_frame_deadline_preserves_general_timeout_and_explicit_overrides(self):
+        for env, expected in [
+            ({}, (5.0, 240.0)),
+            ({"MODEL_TIMEOUT": "3"}, (3.0, 3.0)),
+            ({"MODEL_TIMEOUT": "3", "MODEL_FRAME_TIMEOUT": "180"}, (3.0, 180.0)),
+        ]:
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), \
+                    patch.object(client, "_DOTENV_LOADED", True), client.make_model_client() as model, \
+                    patch.object(model, "_completion") as send:
+                model.raw_frames = True
+                model.session_id = "lease"
+                try:
+                    model.complete_frame(b"image", SYSTEM, observation_index=0)
+                    self.assertEqual(send.call_args.args[-1], expected)
+                    model.complete([SYSTEM])
+                    self.assertEqual(send.call_args.args[-1], float(env.get("MODEL_TIMEOUT", 60)))
+                finally:
+                    model.session_id = None
+
     def test_jpeg_encoder_supports_three_16_by_9_sizes(self):
         frame = np.zeros((90, 160, 3), dtype=np.uint8)
         for height, width in ((360, 640), (540, 960), (720, 1280)):
