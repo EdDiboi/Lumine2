@@ -44,7 +44,7 @@ class ServiceTest(unittest.TestCase):
         try:
             conn.request(method, path, body=data, headers=fields)
             resp = conn.getresponse()
-            return resp.status, json.loads(resp.read()), dict(resp.getheaders())
+            return resp.status, json.loads(resp.read()), {k.lower(): v for k, v in resp.getheaders()}
         finally:
             conn.close()
 
@@ -79,7 +79,10 @@ class ServiceTest(unittest.TestCase):
         first = self.frame(owner, index=3)
         self.assertEqual(first[0], 200)
         self.assertIn("generate_ms", json.loads(first[2]["x-evaluation-timing"]))
-        self.assertEqual(self.frame(owner, index=3)[1], first[1])
+        replay = self.frame(owner, index=3, **{"X-Evaluation-Request-Id": "retry"})
+        self.assertEqual(replay[1], first[1])
+        self.assertTrue(json.loads(replay[2]["x-evaluation-timing"])["replayed"])
+        self.assertEqual(replay[2]["x-evaluation-request-id"], "retry")
         self.assertEqual(self.frame(owner, index=3, **{"X-Max-Tokens": "64"})[0], 409)
         self.assertEqual(self.frame(owner, index=2)[0], 409)
         self.assertEqual(len(self.backend.inputs), 1)
@@ -170,6 +173,26 @@ class ServiceTest(unittest.TestCase):
         self.assertNotIn("unusable output", str(body))
         self.assertEqual(self.frame(owner)[0], 409)
         self.assertEqual(self.reset(owner=owner)[0], 200)
+
+    def test_history_mode_conflict_allows_owner_to_resume_adaptive_mode(self):
+        from sash.apple_backend import HistoryModeConflict
+
+        class AdaptiveModel(ColorModel):
+            last_reasoning_context = {"history": []}
+
+            def generate(self, *args, action_only, **kwargs):
+                if action_only and self.inputs:
+                    raise HistoryModeConflict("Reset is required before action-only decoding")
+                return super().generate(*args, **kwargs)
+
+        self.start(AdaptiveModel(), reasoning=True)
+        owner = self.reset()[1]["session_id"]
+        self.assertEqual(self.frame(owner)[0], 200)
+        uri = "data:image/jpeg;base64," + base64.b64encode(jpeg()).decode()
+        chat = {"action_only": True, "messages": [{"role": "system", "content": "game instruction"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": uri}]}]}
+        self.assertEqual(self.request("/v1/chat/completions", chat, {"X-Session-Id": owner})[0], 409)
+        self.assertEqual(self.frame(owner, index=1)[0], 200)
 
     def test_model_budget_error_is_permanent_and_drops_modified_context(self):
         from sash.apple_backend import InputBudgetError

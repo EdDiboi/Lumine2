@@ -6,13 +6,17 @@ from pathlib import Path
 from sash import special_tokens as st
 from sash.apple_history import AppleHistory
 from sash.protocol.action_grammar import build_from_tokenizer
-from sash.protocol.action_only import validated_decoder_policy
+from sash.protocol.action_only import ActionOnlyViolation, validate_clean_history, validated_decoder_policy
 from sash.protocol.action_validation import validate_action_reply
 from sash.protocol.reasoning_history import check_thought_format
 
 
 class InputBudgetError(ValueError):
     """The current observation and requested output must fit in the model context."""
+
+
+class HistoryModeConflict(ActionOnlyViolation):
+    """An Instant request follows an Adaptive Thinking episode in this session."""
 
 
 @dataclass(eq=False)
@@ -44,7 +48,7 @@ class AppleBackend:
         path = Path(model_path).expanduser()
         if not path.is_dir():
             raise ValueError(f"Expected a local Lumine2 checkpoint directory at {path}")
-        model, processor = load(str(path.resolve()), strict=True, local_files_only=True)
+        model, processor = load(str(path.resolve()), strict=True, local_files_only=True, trust_remote_code=False)
         self._setup(model, processor, history_frames, reasoning_history_rounds,
                     force_thinking_steps, max_len, history_trim)
 
@@ -214,19 +218,24 @@ class AppleBackend:
                  observation_index=None):
         if type(max_tokens) is not int or not 1 <= max_tokens < self.max_len:
             raise InputBudgetError("max_tokens must be positive and smaller than max_len")
-        self.history.entries(system)
+        entries = self.history.entries(system)
         force_thought = force_thought or self.history.should_force_thought(self.force_thinking_steps)
         minimum = self._action_budget + (3 if force_thought and not action_only else 0)
         if max_tokens < minimum:
             raise InputBudgetError(f"MLX requires at least {minimum} output tokens for this turn")
+        if action_only:
+            try:
+                validate_clean_history({"role": "assistant", "content": reply} for _, reply in entries)
+            except ActionOnlyViolation as exc:
+                raise HistoryModeConflict(str(exc)) from exc
         current = self._observe(frame, max_tokens)
         while True:
-            entries = self.history.entries(system)
             token_ids, starts, observations = self._prompt(system, entries, current)
             if len(token_ids) + max_tokens <= self.max_len:
                 break
             if not self.history.drop_oldest():
                 raise InputBudgetError("System, current image and output budget exceed the MLX context limit")
+            entries = self.history.entries(system)
 
         # Compute the same multimodal rotary positions as full Qwen3.5 prefill.
         # A new image changes the spatial locations even at the same token count.

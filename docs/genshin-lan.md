@@ -4,6 +4,13 @@ Windows captures the selected display, resizes each observation to a 1280 × 720
 
 Install the **same revision of this fork on both computers**, then open a terminal in the repository root on each. Use `git rev-parse HEAD` on both to compare. Internet access is needed to obtain the checkout, packages and official model. With those installed, the agent can start and perform inference with only the LAN available. Genshin itself requires access to its game servers. The saved-image check below can run with the WAN disconnected.
 
+Use the following commands for a fresh checkout of this feature branch on either machine.
+
+```sh
+git clone --branch feature/apple-silicon-lan https://github.com/EdDiboi/Lumine2.git
+cd Lumine2
+```
+
 ## 1. Prepare the Mac
 
 The pinned environment targets an Apple Silicon Mac, macOS 15 or later and native arm64 CPython 3.12. The original checkpoint needs about 19.3 GB on disk for its weights alone. Allow additional space for dependencies, download caches and temporary files. The target machine has 128 GB of unified memory. Its exact chip, memory bandwidth and thermal conditions affect the attainable frame rate.
@@ -17,6 +24,16 @@ PYTHON="$(brew --prefix python@3.12)/bin/python3.12" bash deploy/macos/setup.sh 
 With `python3.12` already on PATH, use `bash deploy/macos/setup.sh --download en`. The script installs pinned dependencies into `deploy/macos/.venv`, runs a small Metal calculation and downloads the complete English checkpoint into `~/models/Lumine2-EN`. For Chinese use `--download cn` and start with `--model-path "$HOME/models/Lumine2"`. For either language, set `LUMINE_MODEL_PATH` before setup and start to use a different directory. To use an existing local checkpoint, run setup without `--download` and point start at the directory containing the shard index, all four safetensor shards, tokenizer, chat template and processor configuration.
 
 The setup script pins the English snapshot to `6bad6ea536dd9464fdc27b0953f494fe3b519bbb` and the original snapshot to `64536d015fde3c5b519b05b314ada4c64beb646f`. Both load directly from the downloaded directory. [English model](https://huggingface.co/LumineResearch/Lumine2-EN/tree/6bad6ea536dd9464fdc27b0953f494fe3b519bbb) · [Original model](https://huggingface.co/LumineResearch/Lumine2/tree/64536d015fde3c5b519b05b314ada4c64beb646f)
+
+The original BF16 model is the default for a 128 GB Mac. To compare memory use, latency and gameplay quality with 8-bit inference, make a local copy in MLX affine format. Allow space for both copies. Run once from the repository root into a new destination directory.
+
+```bash
+HF_HUB_OFFLINE=1 deploy/macos/.venv/bin/python -m mlx_vlm convert \
+    --hf-path "$HOME/models/Lumine2-EN" --mlx-path "$HOME/models/Lumine2-EN-8bit" \
+    --quantize --q-bits 8 --q-group-size 64
+```
+
+Select the converted model with `bash deploy/macos/start.sh --model-path "$HOME/models/Lumine2-EN-8bit"`. Repeat the same benchmark and game task for each precision. Quantization changes the weights and can change the chosen actions.
 
 Start on loopback. Leave this terminal open. The first startup loads weights and builds the action grammar.
 
@@ -32,10 +49,15 @@ In a second Mac terminal, run `curl --fail http://127.0.0.1:8000/health` after t
 
 Use a wired LAN when available. On macOS, open **System Settings → General → Sharing → Remote Login**, grant access to your Mac account and note its short account name. Find the Mac's LAN address in **Network → active interface → Details → TCP/IP**. Reserve the IP in DHCP if it changes often. With this route, only SSH needs LAN access and the model listener stays on Mac loopback.
 
-In a dedicated Windows PowerShell window, replace the example Mac account and IP. First connect interactively and compare the displayed host-key fingerprint with the matching host key on the Mac, for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Set up SSH public-key authentication for your Mac account and unlock the corresponding Windows private key in your SSH agent if it has a passphrase. The second command checks that authentication works without a prompt. The third starts the reconnecting tunnel.
+In a dedicated Windows PowerShell window, replace the example Mac account and IP. First connect interactively and compare the displayed host-key fingerprint with the matching host key on the Mac, for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
 
 ```powershell
 ssh macuser@192.168.1.40 exit
+```
+
+For automatic reconnection, authorize a Windows SSH key. If you need a key, run `ssh-keygen -t ed25519` on Windows and choose an unused key path. On the Mac run `install -d -m 700 ~/.ssh`, then append the single line from the Windows **.pub** file to `~/.ssh/authorized_keys` and run `chmod 600 ~/.ssh/authorized_keys`. For a passphrase-protected key, start the Windows OpenSSH Authentication Agent service and run `ssh-add` with the private key path. An existing key listed in the Windows agent works too. The following first verifies noninteractive login, then opens the tunnel.
+
+```powershell
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes macuser@192.168.1.40 exit
 powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\tunnel.ps1 -MacHost 192.168.1.40 -MacUser macuser
 ```
@@ -80,7 +102,7 @@ Pass `-ServerUrl $server` to each Windows launcher command in the next section. 
 
 ## 3. Install and check Windows
 
-Use x64 Windows 10 or 11 with an interactive desktop. In a new PowerShell window, run the following from the repository root. The process-scoped execution policy applies to this PowerShell window. The installer reuses or provisions x64 CPython 3.13, creates `client/.venv` and installs the pinned Windows client dependencies.
+Use x64 Windows 10 or 11 with an interactive desktop. Run the following from the repository root in the PowerShell window you will use for the client. The process-scoped execution policy applies to this window. The installer reuses or provisions x64 CPython 3.13, creates `client/.venv` and installs the pinned Windows client dependencies.
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
@@ -100,7 +122,7 @@ In your Windows client PowerShell window, start a supervised five-observation ru
 .\deploy\windows\start.ps1 -MaxSteps 5 -Instruction 'Walk toward the current quest marker'
 ```
 
-The English profile focuses `GenshinImpact.exe`. Use `-Language cn` for the Chinese prompt and `YuanShen.exe`. Override the executable with `-ProcessName` if the HUD language differs from the executable's region. Use `-MonitorIndex 2` for the second display. Verify that the game responds on screen and that controls release when focus changes. Press **Ctrl+F12** globally or **Ctrl+C** in the client terminal to stop. Exercise the hotkey early in a bounded run before starting a long session. Choose an account and game mode where you have permission to use automation.
+The English profile focuses `GenshinImpact.exe`. Use `-Language cn` for the Chinese prompt and `YuanShen.exe`. Override the executable with `-ProcessName` if the HUD language differs from the executable's region. Use `-MonitorIndex 2` for the second display. Verify that the game responds on screen and that controls release when focus changes. Press **Ctrl+F12** globally or **Ctrl+C** in the client terminal to stop. Exercise the hotkey early in a bounded run before starting a long session.
 
 After verification, `-MaxSteps 0` runs until stopped. The launcher logs actions, timings, instructions and server settings under `client/execution_data/`. Add `-LogFrames` to retain screenshot data during a short diagnostic run. Check disk usage and handle saved captures as private data. Stop the Windows client first, then the tunnel, and press Ctrl+C in the Mac service terminal to release model memory.
 
@@ -134,6 +156,7 @@ For physical acceptance, keep the Mac chip model, macOS version, checkpoint revi
 | HTTPS certificate, 401 or bind error | Match the IP used in the URL to the certificate and to the Mac interface. Check the CA path and token file in the same PowerShell process. For a direct connectivity test run `Test-NetConnection 192.168.1.40 -Port 8000`. |
 | Session already active or slot busy | Stop other clients and benchmarks. A disconnected client can leave a lease until its idle timeout (default 60 s). Wait for the current request to finish, then retry after expiry. |
 | Client cannot capture or focus | Confirm the game process in Task Manager, select its monitor, and restore the game on the local interactive desktop. Check focus during the countdown and that the game accepts normal keyboard and mouse input. |
+| Screen check succeeds but Windows reports an input press or release failure | Windows limits input across process integrity levels. Check the client and game are running in the same interactive user session with matching privilege levels. Confirm a normal keystroke reaches the focused game before retrying. |
 | Valid check but poor gameplay response | Compare the saved-image latency with the live JSONL actions. Check HUD language, model path, controls, focus, observation age and timing. Try the history and capture options above with a short supervised task. |
 
 See `bash deploy/macos/start.sh --help` and `.\client\.venv\Scripts\python.exe -m lumine2_client --help` for all runtime switches. [Windows configuration and logs](../client/docs/CONFIGURATION.md)

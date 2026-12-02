@@ -23,6 +23,28 @@ The official BF16 checkpoint occupies about 19.3 GB on disk. Runtime memory also
 - `--history-frames` includes the current frame. `--history-trim 1` slides one frame at a time. For a longer window, increasing the trim removes older frames together and gives subsequent turns a chance to reuse the language cache. Benchmark at a full window as well as immediately after startup.
 - Windows still schedules six input slices per action over about 200 ms. Network, vision encoding, language prefill and decoding all consume time before an action is available. The RTX timings in the project README were measured on different hardware.
 
+## Recorded checks
+
+| Check | Result |
+|---|---|
+| Actual Windows graphics and input | A hosted Windows Server 2025 runner installed the client, captured an owned window, delivered a native W press and release, and captured the resulting colour change. [Windows job](https://github.com/EdDiboi/Lumine2/actions/runs/46985335315/job/143837394023) |
+| Cross-platform network and scheduler | The client sent Genshin-prompted JPEGs through the real HTTP service. A simulated game changed screen colour in response to actions. A proxy dropped a reply after generation and delayed a subsequent response. The scheduler discarded the lost action, resumed from a new frame and released keys. Additional checks exercised TLS trust, credentials, ownership, stale frame rejection and replay. [Network tests](../tests/lan/) |
+| Language and vision correctness | A tiny MLX Qwen3.5 with both GatedDeltaNet and full attention processed multiple images. Cached and cold language outputs agreed within the test tolerance of 0.0003, including after a history slide. Both Instant and Adaptive Thinking produced parseable actions. [Model tests](../server/tests/test_apple_backend.py) |
+| Original checkpoint structure | The immutable Lumine2 and Lumine2-EN shard headers contain 775 tensors and 19,306,208,736 bytes of weight data per model. Checking all inferred shapes and names against the pinned loader accounted for 760 inference tensors and 15 CUDA speculative-draft tensors. |
+| Trained weights on Linux CPU | MLX loaded a complete, digest-checked 8-bit Lumine2-EN checkpoint. On a 64 × 32 downsample of the room image with a reduced image-processing budget and an empty system prompt, it returned a valid six-slice no-op action. Load took 11 s and the observation plus generation took 342 s. This run used the stock Linux CPU operators. [Tested model revision](https://huggingface.co/audiohacking/Lumine2-EN-8bit-mlx/tree/a136309907760a014c34d4ce12de5f1f6b34fe93) |
+
+### Transport benchmark
+
+The benchmark alternated the room and corridor screenshots, resized them to 1280 × 720, encoded at JPEG quality 95, and parsed every returned action. These runs used a deterministic image-dependent model and a loopback socket on each host. They measure encoding, service and protocol overhead. A live run against the Mac includes actual model latency and your network.
+
+| Host | Measured turns at 5 Hz | Frame to parsed action p50 | p95 | p99 | Over 200 ms |
+|---|---:|---:|---:|---:|---:|
+| Linux x86_64 cloud workspace | 300 | 10.07 ms | 37.85 ms | 101.82 ms | 0 |
+| GitHub Windows Server 2025 | 50 | 7.83 ms | 8.54 ms | 11.95 ms | 0 |
+| GitHub Ubuntu 24.04 | 50 | 7.85 ms | 8.40 ms | 17.82 ms | 0 |
+
+The workspace run averaged 127,793 JPEG bytes per turn and 5.08 Mbit/s at 4.96 completed turns/s. Actual scene detail, JPEG quality, processor, LAN and chip determine the numbers on the gaming setup. Reproduce the fixture benchmark with `python tests/lan/benchmark.py --samples 300 --warmup 10 --rate-hz 5` in an environment with the client dependencies, Pillow, Starlette and Uvicorn. [Hosted benchmark artifacts](https://github.com/EdDiboi/Lumine2/actions/runs/46985335315) · [Benchmark source](../tests/lan/benchmark.py)
+
 ## What to measure on the two computers
 
 1. Use the Windows launcher's screenshot check before opening the game. It exercises authentication, JPEG transport, real model generation and client parsing without sending input.

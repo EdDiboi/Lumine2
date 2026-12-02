@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from sash import special_tokens as st
 from sash.apple_backend import AppleBackend, InputBudgetError, _Prefix
+from sash.protocol.action_only import ActionOnlyViolation
 
 
 class PrefixTests(unittest.TestCase):
@@ -81,6 +82,9 @@ class TinyQwenTests(unittest.TestCase):
                             "max_position_embeddings": 2048, "rope_parameters": {"type": "default",
                                 "rope_theta": 10000, "partial_rotary_factor": 1.0, "mrope_section": [3, 3, 2]}}
         })
+        device = mx.gpu if mx.is_available(mx.gpu) else mx.cpu
+        mx.set_default_device(device)
+        print(f"Tiny Qwen image and language model using {device}", flush=True)
         mx.random.seed(14)
         cls.model = Model(config)
         # The mouse header is one token in this fixture. Give separators and
@@ -143,6 +147,8 @@ class TinyQwenTests(unittest.TestCase):
         self.assertEqual(backend.last_reasoning_context["history"], [])
         backend.generate("x", self.images[1], 32, action_only=False)
         self.assertEqual(backend.last_reasoning_context["history"][0][1]["content"], reply)
+        with self.assertRaises(ActionOnlyViolation):
+            backend.generate("x", self.images[1], 32, action_only=True)
         with self.assertRaises(InputBudgetError):
             backend.generate("x", self.images[1], 2)
         with self.assertRaises(InputBudgetError):

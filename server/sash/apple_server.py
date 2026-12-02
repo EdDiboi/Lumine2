@@ -24,9 +24,10 @@ from PIL import Image, UnidentifiedImageError
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from sash.apple_backend import HistoryModeConflict, InputBudgetError
 from sash.config import model_api_key
 from sash.protocol.action_validation import validate_action_reply
 from sash.protocol.reasoning_history import check_thought_format
@@ -164,7 +165,7 @@ class Session:
         self.reset_id = self.reset_owner = self.reset_system = None
         self.last_used = 0.0
         self.last_index = -1
-        self.last_signature = self.last_result = None
+        self.last_signature = self.last_body = None
 
     def dispatch(self, path, data, headers, owner, secure_cookie):
         if self.session_id and time.monotonic() - self.last_used >= self.idle_seconds:
@@ -224,7 +225,9 @@ class Session:
         if not changed_prompt and turn.index <= self.last_index:
             if turn.index == self.last_index and signature == self.last_signature:
                 self.last_used = time.monotonic()
-                return self.last_result
+                return Response(self.last_body, media_type="application/json", headers={
+                    "X-Evaluation-Timing": '{"replayed":true,"generate_ms":0.0}',
+                })
             raise HTTPException(409, "Stale or conflicting frame index")
         started = time.perf_counter()
         frame = _decode_jpeg(turn.frame)
@@ -232,9 +235,10 @@ class Session:
         if changed_prompt:
             self.backend.reset()
             self.last_index = -1
-            self.last_signature = self.last_result = None
+            self.last_signature = self.last_body = None
             self.system = turn.system
         try:
+            generation_started = time.perf_counter()
             reply = self.backend.generate(turn.system, frame, turn.max_tokens,
                                           action_only=turn.action_only, observation_index=turn.index)
             generated = time.perf_counter()
@@ -254,27 +258,28 @@ class Session:
             finished = time.perf_counter()
             response.headers["X-Evaluation-Timing"] = json.dumps({
                 "image_decode_ms": round((decoded - started) * 1000, 3),
-                "generate_ms": round((generated - decoded) * 1000, 3),
+                "generate_ms": round((generated - generation_started) * 1000, 3),
                 "server_total_ms": round((finished - started) * 1000, 3),
             }, separators=(",", ":"))
+        except HistoryModeConflict as exc:
+            raise HTTPException(409, str(exc)) from None
         except Exception as exc:
             # Generation can fail after a backend mutates its history. Fail the
             # lease closed so retrying the frame starts from a known state.
             if not one_shot:
                 self.clear()
                 self.backend.reset()
-            from sash.apple_backend import InputBudgetError
             if isinstance(exc, InputBudgetError):
                 raise HTTPException(400, str(exc)) from None
             log.exception("Apple inference failed")
-            raise HTTPException(502, "Model generation failed; reset the session") from None
+            raise HTTPException(502, "Model generation failed. Reset the session.") from None
         finally:
             if one_shot:
                 self.clear()
                 self.backend.reset()
         if not one_shot:
             self.last_used = time.monotonic()
-            self.last_index, self.last_signature, self.last_result = turn.index, signature, response
+            self.last_index, self.last_signature, self.last_body = turn.index, signature, response.body
         return response
 
 
@@ -338,7 +343,12 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
                 executor, session.dispatch, path, data, request.headers, owner, request.url.scheme == "https",
             )
             future.add_done_callback(release_slot)
-            return await asyncio.shield(future)
+            response = await asyncio.shield(future)
+            response.headers["Cache-Control"] = "no-store"
+            request_id = request.headers.get("x-evaluation-request-id")
+            if request_id:
+                response.headers["X-Evaluation-Request-Id"] = request_id
+            return response
         finally:
             if future is None:
                 busy = False
@@ -385,9 +395,10 @@ def main(argv=None):
     if not address.is_loopback and not (api_key and args.tls_certfile):
         parser.error("LAN binding requires MODEL_API_KEY, --tls-certfile and --tls-keyfile")
     if args.history_frames < 1 or args.max_len < 1 or min(args.reasoning_history_rounds, args.force_thinking_steps) < 0:
-        parser.error("History window and max length must be positive; reasoning settings must be nonnegative")
-    if not 1 <= args.history_trim <= max(1, args.history_frames - 1):
-        parser.error("--history-trim must be from 1 to max(1, history-frames - 1)")
+        parser.error("History window and max length must be positive and reasoning settings must be nonnegative")
+    max_trim = max(1, args.history_frames - 1)
+    if not 1 <= args.history_trim <= max_trim:
+        parser.error(f"--history-trim must be between 1 and {max_trim} for this window")
     if not math.isfinite(args.session_idle_seconds) or args.session_idle_seconds <= 0:
         parser.error("--session-idle-seconds must be positive and finite")
     rounds = args.reasoning_history_rounds if args.reasoning else 0

@@ -2,7 +2,9 @@ name: Genshin LAN validation
 
 on:
   push:
+    paths-ignore: ["**/*.md"]
   pull_request:
+    paths-ignore: ["**/*.md"]
   workflow_dispatch:
 
 permissions:
@@ -68,8 +70,8 @@ jobs:
           exit $LASTEXITCODE
 
   apple:
-    name: Apple Silicon model runtime
-    runs-on: macos-15
+    name: Apple Silicon model runtime on macOS 26
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -100,3 +102,5 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: python -m unittest tests.test_apple_backend -v
+      - name: Verify released checkpoint vision projection on both screenshots
+        run: python tests/lan/checkpoint_projection.py

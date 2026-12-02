@@ -7,6 +7,8 @@ Capture the current game screen, request the next action from the model server, 
 
 **Requirements:** Windows · Python 3.10+ · An open game · A reachable model server.
 
+For Genshin Impact with inference on a separate Apple Silicon Mac, use the [two-computer setup and launchers](../docs/genshin-lan.md).
+
 <table align="center" width="100%" style="display: table; width: 100%; table-layout: fixed;">
   <tr>
     <td width="33%" align="center" valign="top"><p align="center"><sub>01</sub><br><a href="#step-1"><strong>Install&nbsp;Client</strong></a><br><sub>Python&nbsp;environment</sub></p></td>
