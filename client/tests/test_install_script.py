@@ -21,7 +21,7 @@ class PowerShellInstallerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name) / "Lumine space's 中文"
+        self.root = Path(self.tmp.name).resolve() / "Lumine space's 中文"
         self.client = self.root / 'client'
         self.client.mkdir(parents=True)
         shutil.copy2(ROOT / 'client/install.ps1', self.client / 'install.ps1')

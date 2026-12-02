@@ -18,7 +18,7 @@ class LauncherTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.repo = Path(temp.name) / "Checkout with spaces"
+        self.repo = Path(temp.name).resolve() / "Checkout with spaces"
         self.deploy = self.repo / "deploy"
         self.log = self.repo / "calls.jsonl"
         self.env = {**os.environ, "COMMAND_LOG": str(self.log)}

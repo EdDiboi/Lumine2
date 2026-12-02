@@ -88,6 +88,8 @@ jobs:
           python -m pip check
       - name: Report Metal availability
         run: |
+          sysctl hw.model hw.memsize
+          df -h .
           python - <<'PY'
           import os
           import mlx.core as mx
@@ -96,8 +98,10 @@ jobs:
           device = mx.gpu if gpu else mx.cpu
           mx.set_default_device(device)
           assert (mx.array([2]) * 3).item() == 6
+          result = f"MLX device for arithmetic on this runner: {device}. Metal available: {gpu}."
+          print(result)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              print(f"MLX device for arithmetic on this runner: {device}. Metal available: {gpu}.", file=summary)
+              print(result, file=summary)
           PY
       - name: Test the model backend with a tiny local checkpoint
         working-directory: server
