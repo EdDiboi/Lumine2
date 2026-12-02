@@ -34,6 +34,9 @@ if sys.version_info[:2] != (3, 12) or platform.machine() != "arm64":
 if int(platform.mac_ver()[0].split(".")[0]) < 15:
     sys.exit("The pinned Apple environment targets macOS 15 or later.")
 PY
+# CPython 3.12 can bundle pip 25.0.1, whose marker evaluator rejects
+# mlx-audio's "stt" extra before it can install the pinned packages.
+"$venv_python" -m pip install --only-binary=:all: "pip==26.3"
 "$venv_python" -m pip install --only-binary=:all: -r "$here/requirements.txt"
 "$venv_python" -m pip check
 HF_HUB_OFFLINE=1 "$venv_python" - <<'PY'
