@@ -1,0 +1,39 @@
+name: Full trained checkpoint on hosted Metal
+on:
+  push:
+    branches: [validation/metal-full-checkpoint]
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      PYTHONUNBUFFERED: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Inspect hosted capacity and install deployment versions
+        run: |
+          sysctl hw.model hw.memsize
+          df -h .
+          python -m pip install --only-binary=:all: -r deploy/macos/requirements.txt
+          python -m pip install -e ./client
+          python -m pip check
+          python -c 'import mlx.core as mx; assert mx.is_available(mx.gpu); print(mx.device_info()); print(mx.default_device())'
+      - name: Download and verify original released English checkpoint
+        timeout-minutes: 12
+        run: python experiment/fetch_checkpoint.py "$RUNNER_TEMP/source"
+      - name: Convert complete vision and language weights from BF16 to 4-bit in bounded memory
+        timeout-minutes: 10
+        run: python experiment/quantize_checkpoint.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/affine4"
+      - name: Exercise real Genshin client and Metal inference service on a 640 by 360 observation
+        timeout-minutes: 20
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: python -u experiment/full_metal_turn.py "$RUNNER_TEMP/affine4"
