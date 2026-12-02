@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sash import special_tokens as st
-from sash.apple_backend import AppleBackend, InputBudgetError, _Prefix
+from sash.apple_backend import AppleBackend, InputBudgetError, _Prefix, _sample_token, sampling_settings
 from sash.protocol.action_only import ActionOnlyViolation
 
 
@@ -22,6 +22,62 @@ class PrefixTests(unittest.TestCase):
         self.assertTrue(prefix.matches([1, st.IMAGE_PAD_ID, 2, 3], (1, 2)))
         self.assertFalse(prefix.matches([1, st.IMAGE_PAD_ID, 2, 3], (2, 3)))
         self.assertFalse(prefix.matches([1, st.IMAGE_PAD_ID, 4, 3], (1, 2)))
+
+
+class SamplingSettingsTests(unittest.TestCase):
+    def test_defaults_greedy_and_seed(self):
+        self.assertEqual(sampling_settings(), {"action_temperature": 1.0, "action_top_p": 0.99,
+                         "reasoning_temperature": 1.0, "reasoning_top_p": 0.95, "seed": None})
+        config = sampling_settings(action_temperature=0, seed=2**32 - 1)
+        self.assertEqual(config["action_temperature"], 0)
+        self.assertEqual(config["reasoning_temperature"], 1)
+        self.assertEqual(config["seed"], 2**32 - 1)
+
+    def test_invalid_sampling_parameters(self):
+        for name, values in {"action_temperature": [-1, float("nan"), True],
+                             "reasoning_temperature": [float("inf"), "1"],
+                             "action_top_p": [0, 1.01, float("nan")],
+                             "reasoning_top_p": [-.5, float("inf")],
+                             "seed": [-1, 2**32, 12.5, False]}.items():
+            for value in values:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    sampling_settings(**{name: value})
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
+class NativeSamplingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import mlx.core as mx
+        mx.set_default_device(mx.gpu if mx.is_available(mx.gpu) else mx.cpu)
+        cls.mx = mx
+
+    def draws(self, logits, legal, temperature, top_p):
+        mx = self.mx
+        keys = mx.random.split(mx.random.key(104), 4096)
+        return mx.vmap(lambda key: _sample_token(mx, logits, legal, temperature, top_p, key))(keys).tolist()
+
+    def test_mask_before_normalization_temperature_before_nucleus(self):
+        mx = self.mx
+        # The otherwise dominant fourth entry is illegal. At T=1 the first two
+        # legal tokens reach p=.84. At T=2 all three are in the nucleus.
+        logits = mx.log(mx.array([0.55, 0.30, 0.15, 500])).astype(mx.bfloat16)
+        legal = mx.array([True, True, True, False])
+        for temperature, expected in [(1, [0.55 / 0.85, 0.30 / 0.85]),
+                                      (2, [0.442, 0.327, 0.231])]:
+            samples = self.draws(logits, legal, temperature, 0.84)
+            self.assertEqual(set(samples), set(range(len(expected))))
+            for token, probability in enumerate(expected):
+                self.assertAlmostEqual(samples.count(token) / len(samples), probability, delta=0.035)
+
+    def test_cutoff_ties_greedy_and_empty_mask(self):
+        mx = self.mx
+        logits, legal = mx.zeros((4,)), mx.ones((4,), dtype=mx.bool_)
+        self.assertEqual(set(self.draws(logits, legal, 1, 0.5)), {0, 1})
+        self.assertEqual(set(self.draws(logits, legal, 1, 1)), {0, 1, 2, 3})
+        self.assertEqual(_sample_token(mx, logits, legal, 0, 1, None).item(), 0)
+        for temperature, top_p in [(0, 1), (1, 1), (1, 0.99)]:
+            self.assertEqual(_sample_token(mx, logits, ~legal, temperature, top_p, None).item(), -1)
 
 
 class _TinyTokenizer:
@@ -112,7 +168,25 @@ class TinyQwenTests(unittest.TestCase):
 
     def setUp(self):
         self.backend = AppleBackend.__new__(AppleBackend)
-        self.backend._setup(self.model, self.processor, 2, 1, 0, 2048)
+        self.backend._setup(self.model, self.processor, 2, 1, 0, 2048,
+                            sampling=sampling_settings(action_temperature=0, reasoning_temperature=0))
+
+    def test_seeded_action_sampling_replays_complete_varied_actions(self):
+        from sash.protocol.action_validation import parse_output
+
+        backend, mx = self.backend, self.mx
+        backend.sampling = sampling_settings(seed=74)
+        backend.reset()
+        # Give the tiny model's optional X key the same bias as a separator.
+        bias = backend._head_rows["bias"]
+        key_column = int(backend.grammar.token_to_column[3])
+        backend._head_rows["bias"] = mx.where(mx.arange(bias.size) == key_column, 1000, bias)
+        replies = [backend.generate("x", image, 16) for image in self.images]
+        self.assertGreater(len(set(replies)), 1)
+        for reply in replies:
+            self.assertEqual(len(parse_output(reply)[1]), 6)
+        backend.reset()
+        self.assertEqual(replies, [backend.generate("x", image, 16) for image in self.images])
 
     def test_images_cache_and_cold_reference(self):
         from sash.protocol.action_validation import parse_output
@@ -203,7 +277,10 @@ class TinyQwenTests(unittest.TestCase):
 
     def test_adaptive_thought_and_budget(self):
         backend = self.backend
-        reply = backend.generate("x", self.images[0], 32, action_only=False, force_thought=True)
+        with patch.object(backend, "_sample", wraps=backend._sample) as sample:
+            reply = backend.generate("x", self.images[0], 32, action_only=False, force_thought=True)
+        self.assertEqual({(call.args[2], call.args[0].size) for call in sample.call_args_list},
+                         {("reasoning", backend.grammar.vocab_size), ("action", len(backend.grammar.token_ids))})
         self.assertTrue(reply.startswith(st.THOUGHT_START))
         self.assertIn(st.THOUGHT_END + st.ACTION_START, reply)
         self.assertEqual(backend.last_reasoning_context["history"], [])

@@ -188,7 +188,7 @@ class ModelClient:
             rounds = config["reasoning_history_rounds"]
             if type(rounds) is not int or rounds < 0:
                 raise RuntimeError("Server /health must expose reasoning_history_rounds >= 0")
-        sampling_keys = ["action_temperature", "action_top_p"]
+        sampling_keys = ["action_temperature", "action_top_p", "seed"]
         if reasoning:
             sampling_keys = ["reasoning_temperature", "reasoning_top_p", *sampling_keys]
         for key in sampling_keys:

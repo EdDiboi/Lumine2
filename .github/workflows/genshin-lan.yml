@@ -82,11 +82,13 @@ jobs:
         with:
           python-version: "3.12"
           architecture: arm64
-      - name: Install pinned Apple environment
+      - name: Install pinned Apple environment with its deployment script
         run: |
-          test "$(uname -m)" = arm64
-          python -m pip install --only-binary=:all: -r deploy/macos/requirements.txt
-          python -m pip check
+          PYTHON="$(command -v python)" HF_HUB_OFFLINE=1 bash deploy/macos/setup.sh
+          echo "$GITHUB_WORKSPACE/deploy/macos/.venv/bin" >> "$GITHUB_PATH"
+      - name: Check installed Mac launcher from outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: bash "$GITHUB_WORKSPACE/deploy/macos/start.sh" --help
       - name: Report Metal availability
         run: |
           sysctl hw.model hw.memsize

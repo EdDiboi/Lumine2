@@ -1,5 +1,6 @@
 """Exercise the client CLI and a complete game loop across real TCP connections."""
 
+import ast
 from contextlib import closing, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -128,6 +129,35 @@ class LoopbackTests(unittest.TestCase):
                         self.assertIn("401", p.stdout + p.stderr)
             self.assertEqual([size for _, size, _ in backend.inputs], [(1280, 720), (640, 360)])
             self.assertIn("Progress through the main storyline", backend.inputs[0][0])
+
+    @unittest.skipUnless(sys.platform == "win32" and (ROOT / "client/.venv/Scripts/python.exe").is_file(),
+                         "Requires the Windows deployment installer")
+    def test_installed_windows_launcher_checks_saved_image(self):
+        from PIL import Image
+
+        backend = ColorModel()
+        key = secrets.token_urlsafe(24)
+        instruction = "Walk to the blue door."
+        with tempfile.TemporaryDirectory() as tmp, serve(fixture_app(backend, key)) as url:
+            screenshot = Path(tmp) / "blue scene.png"
+            Image.new("RGB", (160, 90), "blue").save(screenshot)
+            env = {**os.environ, "MODEL_API_KEY": key, "MODEL_TIMEOUT": "5"}
+            env.pop("PYTHONPATH", None)
+            result = subprocess.run([
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(ROOT / "deploy/windows/start.ps1"),
+                "-CheckServer", "-Screenshot", str(screenshot), "-ServerUrl", url,
+                "-Language", "cn", "-Instruction", instruction, "-FrameHeight", "360",
+                "-ProcessName", "LumineProbeFixture.exe", "-MaxSteps", "1",
+            ], env=env, cwd=tmp, capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Received 6 action slices", result.stdout)
+        self.assertEqual(ast.literal_eval(result.stdout.splitlines()[-1]), [((0, 0, 0), ["w"])] * 6)
+        self.assertEqual(len(backend.inputs), 1)
+        prompt, size, key_seen = backend.inputs[0]
+        self.assertIn("原神", prompt)
+        self.assertIn(instruction, prompt)
+        self.assertEqual((size, key_seen), ((640, 360), "W"))
 
     def test_private_tls_certificate_must_be_trusted(self):
         key = secrets.token_urlsafe(24)

@@ -27,10 +27,10 @@ def serve(model_path):
         raise RuntimeError(f"Expected native Metal, found {mx.default_device()}")
     # Bound recycled allocations on the 7 GiB guest. Live weights and compute are unchanged.
     mx.set_cache_limit(32 * 1024**2)
-    main(["--model-path", model_path, "--host", "127.0.0.1", "--port", str(PORT)])
+    main(["--model-path", model_path, "--host", "127.0.0.1", "--port", str(PORT), "--seed", "42"])
 
 
-def cli(frame_height):
+def cli(frame_height, screenshot):
     import requests
     from lumine2_client.run import main
 
@@ -49,7 +49,7 @@ def cli(frame_height):
 
     requests.Session = ObservedSession
     sys.argv = ["lumine2_client", "--server-url", URL, "--game", "genshin_impact_en",
-                "--check-server", str(SCREENSHOT), "--frame-height", str(frame_height)]
+                "--check-server", str(screenshot), "--frame-height", str(frame_height)]
     main()
 
 
@@ -103,8 +103,12 @@ def trial(args):
         if (health["transport"] != "jpeg-v1" or runtime["framework"] != "MLX"
                 or "gpu" not in runtime["device"].lower() or runtime.get("output_weight_bits") != 4):
             raise RuntimeError(f"Expected the full converted 4-bit Metal service, got {runtime}")
+        expected_sampling = {"action_temperature": 1.0, "action_top_p": 0.99,
+                             "reasoning_temperature": 1.0, "reasoning_top_p": 0.95, "seed": 42}
+        if {k: health.get(k) for k in expected_sampling} != expected_sampling:
+            raise RuntimeError(f"Unexpected sampler settings in health response: {health}")
         with tempfile.TemporaryFile() as log:
-            cmd = [sys.executable, str(SCRIPT), "--client", str(args.frame_height)]
+            cmd = [sys.executable, str(SCRIPT), "--client", str(args.frame_height), str(args.screenshot.resolve())]
             client = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
             deadline = time.monotonic() + args.turn_timeout + 5
             try:
@@ -131,11 +135,12 @@ def trial(args):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--serve":
         serve(sys.argv[2])
-    elif len(sys.argv) == 3 and sys.argv[1] == "--client":
-        cli(int(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--client":
+        cli(int(sys.argv[2]), sys.argv[3])
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("model_path", type=Path)
+        parser.add_argument("--screenshot", type=Path, default=SCREENSHOT)
         parser.add_argument("--frame-height", type=int, choices=[360, 540, 720], default=360)
         parser.add_argument("--load-timeout", type=int, default=420, help="Maximum seconds to wait for the model")
         parser.add_argument("--turn-timeout", type=int, default=900, help="Maximum seconds for the request")

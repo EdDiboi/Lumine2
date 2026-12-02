@@ -6,7 +6,12 @@ permissions:
   contents: read
 jobs:
   metal:
-    runs-on: macos-26
+    name: Full checkpoint on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
       PYTHONUNBUFFERED: '1'
@@ -25,15 +30,20 @@ jobs:
           python -m pip install -e ./client
           python -m pip check
           python -c 'import mlx.core as mx; assert mx.is_available(mx.gpu); print(mx.device_info()); print(mx.default_device())'
+      - name: Download and verify the Genshin combat screenshot
+        run: |
+          curl --fail --location --retry 3 --max-time 60 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp --output "$RUNNER_TEMP/gi08.webp"
+          cd "$RUNNER_TEMP"
+          echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | shasum -a 256 -c -
       - name: Download and verify original released English checkpoint
         timeout-minutes: 12
         run: python experiment/fetch_checkpoint.py "$RUNNER_TEMP/source"
       - name: Convert complete vision and language weights from BF16 to 4-bit in bounded memory
         timeout-minutes: 10
         run: python experiment/quantize_checkpoint.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/affine4"
-      - name: Exercise real Genshin client and Metal inference service on a 640 by 360 observation
+      - name: Exercise real Genshin client and Metal inference service on a 640 by 360 Genshin combat observation
         timeout-minutes: 20
         env:
           HF_HUB_OFFLINE: '1'
           TRANSFORMERS_OFFLINE: '1'
-        run: python -u experiment/full_metal_turn.py "$RUNNER_TEMP/affine4"
+        run: python -u experiment/full_metal_turn.py "$RUNNER_TEMP/affine4" --screenshot "$RUNNER_TEMP/gi08.webp"

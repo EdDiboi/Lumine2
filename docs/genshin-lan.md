@@ -124,6 +124,13 @@ In your Windows client PowerShell window, start a supervised five-observation ru
 
 The English profile focuses `GenshinImpact.exe`. Use `-Language cn` for the Chinese prompt and `YuanShen.exe`. Override the executable with `-ProcessName` if the HUD language differs from the executable's region. Use `-MonitorIndex 2` for the second display. Verify that the game responds on screen and that controls release when focus changes. Press **Ctrl+F12** globally or **Ctrl+C** in the client terminal to stop. Exercise the hotkey early in a bounded run before starting a long session.
 
+The Mac starts in Instant mode with a two-frame window. To try a quest with planning and episodic memory, stop the client, restart the Mac service with Adaptive Thinking and reconnect the client. For example, this configuration gives the model up to six recent frames and two retained reasoning episodes. Measure its response time with your chip and your game scene.
+
+```bash
+bash deploy/macos/start.sh --reasoning --history-frames 6 --history-trim 2 \
+    --reasoning-history-rounds 2 --max-len 16384
+```
+
 After verification, `-MaxSteps 0` runs until stopped. The launcher logs actions, timings, instructions and server settings under `client/execution_data/`. Add `-LogFrames` to retain screenshot data during a short diagnostic run. Check disk usage and handle saved captures as private data. Stop the Windows client first, then the tunnel, and press Ctrl+C in the Mac service terminal to release model memory.
 
 ## 5. Measure and tune
@@ -137,6 +144,8 @@ From the Windows repository root, run a timed replay against the Mac while the g
 For direct TLS, pass `--server-url $server`. The benchmark alternates two saved images and reports JPEG encode time, request latency, frame-to-parsed-action p50/p95/p99, completed Hz, bytes transferred and turns exceeding 200 ms. Use `--rate-hz 0` for unpaced throughput. The 5 Hz observation target leaves 200 ms per turn and the six action slices span that interval. Windows capture, physical input and Genshin progression require a separate live trial. Throughput at any given latency depends on the Mac and your LAN.
 
 Windows uses a 60 s request timeout and a 512-token output budget by default. Set `$env:MODEL_TIMEOUT = '120'` for a slow diagnostic run or `$env:MODEL_MAX_TOKENS = '96'` for a smaller output budget. These settings apply to subsequent launcher and benchmark processes in the same PowerShell window. The Mac enforces a maximum of 512 generated tokens. A smaller budget gives a thought less room before the decoder must complete the action. The model usually ends an Instant reply well before the default cap.
+
+The Mac uses the upstream sampling defaults. Action tokens use temperature 1.0 and top-p 0.99. Thought tokens use temperature 1.0 and top-p 0.95. The client prints the active settings at connection. Use `--seed 42` on Mac startup to repeat a replay with the same model, settings and observation sequence. To compare greedy decisions, start with `--action-temperature 0 --reasoning-temperature 0`. To adjust the nucleus probability, use `--action-top-p` or `--reasoning-top-p`.
 
 | Observation | Adjustment to test |
 |---|---|
