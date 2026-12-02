@@ -28,7 +28,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from sash.apple_backend import HistoryModeConflict, InputBudgetError
+from sash.apple_backend import HistoryModeConflict, InputBudgetError, sampling_settings
 from sash.config import model_api_key
 from sash.protocol.action_validation import validate_action_reply
 from sash.protocol.reasoning_history import check_thought_format
@@ -327,6 +327,7 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
             return JSONResponse({
                 "status": "ok", "engine": "apple", "transport": "jpeg-v1", "busy": busy,
                 "runtime": getattr(session.backend, "runtime_info", {}),
+                **getattr(session.backend, "sampling", {}),
                 "reasoning": reasoning, "force_thinking_steps": force_thinking_steps,
                 "action_window_frames": history_frames, "reasoning_history_rounds": reasoning_history_rounds,
                 "max_len": session.backend.max_len, "max_output_tokens": MAX_OUTPUT_TOKENS,
@@ -390,6 +391,18 @@ def main(argv=None):
     parser.add_argument("--reasoning-history-rounds", type=int, default=2)
     parser.add_argument("--force-thinking-steps", type=int, default=0)
     parser.add_argument("--session-idle-seconds", type=float, default=60.0)
+    sampling_options = parser.add_argument_group("decoding")
+    sampling_options.add_argument("--action-temperature", type=float,
+                                  help="Action temperature (default %(default)s). Set to 0 for greedy actions.")
+    sampling_options.add_argument("--action-top-p", type=float,
+                                  help="Action nucleus probability (default %(default)s).")
+    sampling_options.add_argument("--reasoning-temperature", type=float,
+                                  help="Thought temperature (default %(default)s). Set to 0 for greedy thoughts.")
+    sampling_options.add_argument("--reasoning-top-p", type=float,
+                                  help="Thought nucleus probability (default %(default)s).")
+    sampling_options.add_argument("--seed", type=int, help="Optional unsigned 32-bit sampling seed.")
+    defaults = sampling_settings()
+    parser.set_defaults(**defaults)
     args = parser.parse_args(argv)
     if args.host == "localhost":
         args.host = "127.0.0.1"
@@ -415,13 +428,18 @@ def main(argv=None):
         parser.error(f"--history-trim must be between 1 and {max_trim} for this window")
     if not math.isfinite(args.session_idle_seconds) or args.session_idle_seconds <= 0:
         parser.error("--session-idle-seconds must be positive and finite")
+    try:
+        sampling = sampling_settings(**{name: getattr(args, name) for name in defaults})
+    except ValueError as exc:
+        parser.error(str(exc))
     rounds = args.reasoning_history_rounds if args.reasoning else 0
     force_steps = args.force_thinking_steps if args.reasoning else 0
 
     def load_backend():
         from sash.apple_backend import AppleBackend
         return AppleBackend(args.model_path, args.history_frames, reasoning_history_rounds=rounds,
-                            force_thinking_steps=force_steps, max_len=args.max_len, history_trim=args.history_trim)
+                            force_thinking_steps=force_steps, max_len=args.max_len, history_trim=args.history_trim,
+                            **sampling)
 
     app = create_app(backend_factory=load_backend, api_key=api_key, history_frames=args.history_frames,
                      reasoning=args.reasoning, reasoning_history_rounds=rounds, force_thinking_steps=force_steps,

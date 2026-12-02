@@ -277,6 +277,35 @@ class ServiceTest(unittest.TestCase):
             main(base)
             self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")
 
+    def test_sampling_options_reach_model_and_health(self):
+        defaults = dict(action_temperature=1.0, action_top_p=0.99, reasoning_temperature=1.0,
+                        reasoning_top_p=0.95, seed=None)
+
+        def make_backend(*args, **kwargs):
+            backend = ColorModel()
+            backend.sampling = {name: kwargs[name] for name in defaults}
+            return backend
+
+        custom = ["--action-temperature", "0", "--action-top-p", "1", "--reasoning-temperature", "0.8",
+                  "--reasoning-top-p", "0.91", "--seed", "42"]
+        for flags, expected in [
+            ([], defaults),
+            (custom, dict(action_temperature=0.0, action_top_p=1.0, reasoning_temperature=0.8,
+                          reasoning_top_p=0.91, seed=42)),
+        ]:
+            with self.subTest(flags=flags), patch("sash.apple_backend.AppleBackend", make_backend), \
+                    patch("uvicorn.run") as run, patch.dict(os.environ, {"MODEL_API_KEY": self.key}):
+                main(["--model-path", "unused", *flags])
+                with serve(run.call_args.args[0]) as url:
+                    self.url = urlsplit(url)
+                    status, health, _ = self.request("/health", method="GET")
+                    self.assertEqual(status, 200)
+                    self.assertEqual({name: health[name] for name in defaults}, expected)
+
+        for option, value in [("--action-temperature", "nan"), ("--reasoning-top-p", "0"), ("--seed", "-1")]:
+            with self.subTest(option=option), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(["--model-path", "unused", option, value])
+
 
 if __name__ == "__main__":
     unittest.main()

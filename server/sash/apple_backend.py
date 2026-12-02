@@ -1,6 +1,8 @@
 """Single-session, native MLX inference for the Lumine2 Qwen3.5 checkpoint."""
 
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Integral, Real
 from pathlib import Path
 from time import perf_counter
 
@@ -20,6 +22,51 @@ class InputBudgetError(ValueError):
 
 class HistoryModeConflict(ActionOnlyViolation):
     """An Instant request follows an Adaptive Thinking episode in this session."""
+
+
+def sampling_settings(*, action_temperature=1.0, action_top_p=0.99,
+                      reasoning_temperature=1.0, reasoning_top_p=0.95, seed=None):
+    """Validate the two target distributions before loading the checkpoint."""
+    settings = {}
+    for name, value in (("action_temperature", action_temperature), ("action_top_p", action_top_p),
+                        ("reasoning_temperature", reasoning_temperature), ("reasoning_top_p", reasoning_top_p)):
+        if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+        if name.endswith("_top_p") and not 0 < value <= 1:
+            raise ValueError(f"{name} must be in (0, 1]")
+        if value < 0:
+            raise ValueError(f"{name} must be nonnegative")
+        settings[name] = float(value)
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= seed < 2**32):
+        raise ValueError("seed must be an integer between 0 and 4294967295")
+    settings["seed"] = None if seed is None else int(seed)
+    return settings
+
+
+def _sample_token(mx, logits, legal, temperature, top_p, key):
+    """Return a single token column, or -1 when the grammar has no finite candidate."""
+    logits = logits.reshape(-1).astype(mx.float32)
+    masked = mx.where(legal & mx.isfinite(logits), logits, -float("inf"))
+    if temperature == 0:
+        column = mx.argmax(masked)
+    else:
+        scores = masked - mx.max(masked)
+        if temperature != 1:
+            # Keep very small positive temperatures meaningful for tied maxima.
+            limits = np.finfo(np.float32)
+            scores = scores / min(max(temperature, float(limits.tiny)), float(limits.max))
+        if top_p < 1:
+            # MLX argsort is stable. Both heads use ascending token IDs, so ties
+            # break by token ID as in the CUDA sparse nucleus kernel.
+            order = mx.argsort(-scores)
+            ordered = scores[order]
+            before = mx.cumsum(mx.softmax(ordered), inclusive=False)
+            keep = before < max(top_p, float(np.finfo(np.float32).tiny))
+            rank = mx.random.categorical(mx.where(keep, ordered, -float("inf")), key=key)
+            column = order[rank]
+        else:
+            column = mx.random.categorical(scores, key=key)
+    return mx.where(mx.isfinite(masked[column]), column.astype(mx.int32), -1)
 
 
 @dataclass(eq=False)
@@ -63,7 +110,12 @@ class AppleBackend:
     """One caller at a time. All model and image processing stays on this host."""
 
     def __init__(self, model_path, history_frames=2, *, reasoning_history_rounds=0,
-                 force_thinking_steps=0, max_len=8192, history_trim=1):
+                 force_thinking_steps=0, max_len=8192, history_trim=1,
+                 action_temperature=1.0, action_top_p=0.99,
+                 reasoning_temperature=1.0, reasoning_top_p=0.95, seed=None):
+        sampling = sampling_settings(action_temperature=action_temperature, action_top_p=action_top_p,
+                                     reasoning_temperature=reasoning_temperature, reasoning_top_p=reasoning_top_p,
+                                     seed=seed)
         from mlx_vlm import load
 
         path = Path(model_path).expanduser()
@@ -71,10 +123,10 @@ class AppleBackend:
             raise ValueError(f"Expected a local Lumine2 checkpoint directory at {path}")
         model, processor = load(str(path.resolve()), strict=True, local_files_only=True, trust_remote_code=False)
         self._setup(model, processor, history_frames, reasoning_history_rounds,
-                    force_thinking_steps, max_len, history_trim)
+                    force_thinking_steps, max_len, history_trim, sampling=sampling)
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
-               force_thinking_steps, max_len, history_trim=1):
+               force_thinking_steps, max_len, history_trim=1, *, sampling=None):
         import mlx.core as mx
 
         if model.config.model_type != "qwen3_5":
@@ -95,6 +147,7 @@ class AppleBackend:
         self.history = AppleHistory(history_frames, reasoning_history_rounds, history_trim=history_trim)
         self.force_thinking_steps = force_thinking_steps
         self.max_len = max_len
+        self.sampling = sampling_settings() if sampling is None else sampling
         self._serial = 0
 
         # The action vocabulary is sparse. Project the last hidden state only
@@ -124,6 +177,8 @@ class AppleBackend:
         self.reset()
 
     def reset(self):
+        seed = self.sampling["seed"]
+        self._sampling_key = None if seed is None else self.mx.random.key(seed)
         self.history.reset()
         self.last_reasoning_context = None
         self.last_metrics = {}
@@ -216,6 +271,16 @@ class AppleBackend:
             logits = hidden @ rows["weight"].T
         return logits + rows["bias"] if "bias" in rows else logits
 
+    def _sample(self, logits, legal, phase):
+        temperature = self.sampling[phase + "_temperature"]
+        key = None
+        if temperature and self._sampling_key is not None:
+            self._sampling_key, key = self.mx.random.split(self._sampling_key)
+        column = _sample_token(self.mx, logits, legal, temperature, self.sampling[phase + "_top_p"], key).item()
+        if column < 0:
+            raise ValueError(f"MLX {phase} sampling has no finite legal token")
+        return column
+
     def _decode(self, hidden, cache, next_position, budget, action_only, force_thought):
         mx, grammar = self.mx, self.grammar
         tokens = []
@@ -232,7 +297,7 @@ class AppleBackend:
                     mask = self._thought_mask if has_thought_text else self._ordinary
                     if not has_thought_text and budget - index == self._action_budget + 2:
                         mask = self._nonblank
-                    token = mx.argmax(mx.where(mask, logits, -float("inf"))).item()
+                    token = self._sample(logits, mask, "reasoning")
                     if not has_thought_text:
                         content = self.tokenizer.decode(tokens[1:] + [token], skip_special_tokens=False)
                         # A replacement glyph can be a pending byte of a UTF-8
@@ -240,10 +305,9 @@ class AppleBackend:
                         has_thought_text = bool(content.replace("\ufffd", "").strip())
             else:
                 logits = self._compact_logits(hidden)
-                # Keep candidates that can reach ACTION_END within the remaining
-                # budget. Greedy selection is unchanged whenever a choice fits.
+                # Apply the remaining output budget before the nucleus cutoff.
                 legal = self._costs[state] <= budget - index - 1
-                column = mx.argmax(mx.where(legal, logits, -float("inf"))).item()
+                column = self._sample(logits, legal, "action")
                 token = int(grammar.token_ids[column])
             state = grammar.next_state(state, token)
             if state < 0:

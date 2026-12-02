@@ -145,6 +145,8 @@ For direct TLS, pass `--server-url $server`. The benchmark alternates two saved 
 
 Windows uses a 60 s request timeout and a 512-token output budget by default. Set `$env:MODEL_TIMEOUT = '120'` for a slow diagnostic run or `$env:MODEL_MAX_TOKENS = '96'` for a smaller output budget. These settings apply to subsequent launcher and benchmark processes in the same PowerShell window. The Mac enforces a maximum of 512 generated tokens. A smaller budget gives a thought less room before the decoder must complete the action. The model usually ends an Instant reply well before the default cap.
 
+The Mac uses the upstream sampling defaults. Action tokens use temperature 1.0 and top-p 0.99. Thought tokens use temperature 1.0 and top-p 0.95. The client prints the active settings at connection. Use `--seed 42` on Mac startup to repeat a replay with the same model, settings and observation sequence. To compare greedy decisions, start with `--action-temperature 0 --reasoning-temperature 0`. To adjust the nucleus probability, use `--action-top-p` or `--reasoning-top-p`.
+
 | Observation | Adjustment to test |
 |---|---|
 | Request time varies on Wi-Fi or JPEG sizes are large | Use Ethernet, then compare `-JpegQuality 85` with the default of 95 in a bounded game run. Check HUD text remains legible. |
