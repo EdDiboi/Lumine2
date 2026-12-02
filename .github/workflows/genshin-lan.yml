@@ -62,12 +62,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python tests/lan/windows_desktop.py
-          if ($LASTEXITCODE -eq 77) {
+          python -X faulthandler tests/lan/windows_desktop.py
+          $testExit = $LASTEXITCODE
+          Write-Host "Windows desktop check exit code: $testExit"
+          if ($testExit -eq 77) {
             "Native capture and input unavailable on this hosted desktop. See the step log." >> $env:GITHUB_STEP_SUMMARY
             exit 0
           }
-          exit $LASTEXITCODE
+          exit $testExit
 
   apple:
     name: Apple Silicon model runtime on macOS 26

@@ -117,18 +117,17 @@ class LoopbackTests(unittest.TestCase):
                 "--check-server", str(SCREENSHOTS / "room.png"), "--server-url", url,
                 "--execution-data-path", str(Path(tmp) / "probe.jsonl"),
             ]
-            for token, success in [(key, True), ("wrong", False)]:
-                with self.subTest(success=success):
+            for token, extra, success in [(key, [], True), (key, ["--frame-height", "360"], True),
+                                          ("wrong", [], False)]:
+                with self.subTest(success=success, extra=extra):
                     env = {**os.environ, "MODEL_API_KEY": token, "PYTHONPATH": str(ROOT / "client")}
-                    p = subprocess.run(arguments, env=env, cwd=tmp, capture_output=True,
+                    p = subprocess.run(arguments + extra, env=env, cwd=tmp, capture_output=True,
                                        text=True, timeout=30)
                     self.assertEqual(p.returncode == 0, success, p.stdout + p.stderr)
                     if not success:
                         self.assertIn("401", p.stdout + p.stderr)
-            self.assertEqual(len(backend.inputs), 1)
-            prompt, size, _ = backend.inputs[0]
-            self.assertIn("Progress through the main storyline", prompt)
-            self.assertEqual(size, (1280, 720))
+            self.assertEqual([size for _, size, _ in backend.inputs], [(1280, 720), (640, 360)])
+            self.assertIn("Progress through the main storyline", backend.inputs[0][0])
 
     def test_private_tls_certificate_must_be_trusted(self):
         key = secrets.token_urlsafe(24)

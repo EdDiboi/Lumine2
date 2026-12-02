@@ -17,7 +17,7 @@ The Apple backend renders the checkpoint's chat template with the same assistant
 
 The official BF16 checkpoint occupies about 19.3 GB on disk. Runtime memory also includes activations, the visual encoder, the language caches and retained image features. The Mac loads one model for the session and the server schedules one generation at a time. The context limit, image window and episode count bound retained state. A Mac with 128 GB can hold the original weights while leaving room for these buffers. Available memory alone does not establish the speed of the particular chip.
 
-- Each Windows observation is resized to 1280 × 720 and JPEG-encoded once. The Mac's negotiated frame endpoint takes the JPEG body directly. The prompt is sent at session setup. An upstream CUDA endpoint still receives its existing JSON completion request.
+- Each Windows observation is JPEG-encoded once at 1280 × 720 by default. Windows also supports 960 × 540 and 640 × 360 observations for comparison on slower machines. The Mac's negotiated frame endpoint takes the JPEG body directly. The prompt is sent at session setup. An upstream CUDA endpoint still receives its existing JSON completion request.
 - Each retained observation stores image features on the Mac. The decoder reuses its previous language cache when the token sequence and image identities match. A prompt change or window slide invalidates the corresponding prefix. This matters for Qwen3.5's recurrent state as well as its attention cache.
 - The Apple backend projects the last hidden state onto grammar-relevant output rows during action generation. It uses the full output head during a thought. Cold and sliding prefill run in chunks to limit transient allocations.
 - `--history-frames` includes the current frame. `--history-trim 1` slides one frame at a time. For a longer window, increasing the trim removes older frames together and gives subsequent turns a chance to reuse the language cache. Benchmark at a full window as well as immediately after startup.
@@ -43,7 +43,27 @@ The benchmark alternated the room and corridor screenshots, resized them to 1280
 | GitHub Windows Server 2025 | 50 | 7.83 ms | 8.54 ms | 11.95 ms | 0 |
 | GitHub Ubuntu 24.04 | 50 | 7.85 ms | 8.40 ms | 17.82 ms | 0 |
 
-The workspace run averaged 127,793 JPEG bytes per turn and 5.08 Mbit/s at 4.96 completed turns/s. Actual scene detail, JPEG quality, processor, LAN and chip determine the numbers on the gaming setup. Reproduce the fixture benchmark with `python tests/lan/benchmark.py --samples 300 --warmup 10 --rate-hz 5` in an environment with the client dependencies, Pillow, Starlette and Uvicorn. [Hosted benchmark artifacts](https://github.com/EdDiboi/Lumine2/actions/runs/46985335315) · [Benchmark source](../tests/lan/benchmark.py)
+The workspace run averaged 127,793 JPEG bytes per turn and 5.08 Mbit/s at 4.96 completed turns/s. The compatible JSON transport averaged 176,054 body bytes for the same pictures and Genshin prompt. Sending raw JPEG saved 27.4% per turn. Actual scene detail, JPEG quality, processor, LAN and chip determine the numbers on the gaming setup. [Hosted benchmark artifacts](https://github.com/EdDiboi/Lumine2/actions/runs/46985335315) · [Benchmark source](../tests/lan/benchmark.py)
+
+### Reproduce the checks
+
+For the portable checks, use a separate CPython 3.12 or 3.13 virtual environment at the repository root. Install the client and the small HTTP test service, then run the suites and the benchmark. Windows uses the same Python commands. The deployment guide includes the pinned Windows installer and live Mac benchmark command.
+
+```sh
+python -m pip install -e ./client pillow starlette uvicorn httpx
+python -m unittest discover -s client/tests -v
+python -m unittest discover -s tests/lan -v
+python tests/lan/benchmark.py --samples 300 --warmup 10 --rate-hz 5
+```
+
+After native Mac setup, run the local model and history tests from the repository root. These tests use small fixtures and can run offline. The separate trained projection test downloads a digest-checked byte range from the pinned English checkpoint.
+
+```bash
+(cd server && ../deploy/macos/.venv/bin/python -m unittest tests.test_apple_backend tests.test_apple_history -v)
+deploy/macos/.venv/bin/python tests/lan/checkpoint_projection.py
+```
+
+The live Apple benchmark reports vision, language prefill and decoding times. `cached_prefix_tokens` shows how much language state a turn reused. The optional peak-memory measurement is the MLX allocator's process high-water mark in bytes. Use Activity Monitor to check total system memory pressure and swap during a session.
 
 ## What to measure on the two computers
 

@@ -2,10 +2,13 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
+
+import numpy as np
 
 from sash import special_tokens as st
 from sash.apple_history import AppleHistory
-from sash.protocol.action_grammar import build_from_tokenizer
+from sash.protocol.action_grammar import ALLOWED_KEYS, ActionDFA, compile_token_table, tokenizer_token_bytes
 from sash.protocol.action_only import ActionOnlyViolation, validate_clean_history, validated_decoder_policy
 from sash.protocol.action_validation import validate_action_reply
 from sash.protocol.reasoning_history import check_thought_format
@@ -38,6 +41,24 @@ class _Prefix:
                 and observations[:len(self.observations)] == self.observations)
 
 
+def _completion_costs(grammar):
+    """Minimum tokens to finish after each candidate edge in the sparse grammar."""
+    edges = grammar.transitions
+    # The final element also serves as the lookup for the INVALID (-1) edge.
+    unreachable = np.iinfo(np.int32).max // 2
+    distance = np.full(len(edges) + 1, unreachable, dtype=np.int32)
+    distance[np.flatnonzero(grammar.complete_states)] = 0
+    while True:
+        shortest = np.minimum(distance[:-1], 1 + distance[edges].min(axis=1))
+        if np.array_equal(shortest, distance[:-1]):
+            break
+        distance[:-1] = shortest
+    action_state = grammar.next_state(grammar.initial_state, st.ACTION_START_ID)
+    if distance[action_state] == unreachable:
+        raise ValueError("Tokenizer cannot express a complete Lumine action")
+    return distance[edges], int(distance[action_state]) + 1
+
+
 class AppleBackend:
     """One caller at a time. All model and image processing stays on this host."""
 
@@ -68,7 +89,9 @@ class AppleBackend:
         self.processor = processor
         self.tokenizer = processor.tokenizer
         st.validate(self.tokenizer)
-        self.grammar = build_from_tokenizer(self.tokenizer, vocab_size=model.config.text_config.vocab_size)
+        pieces, reserved, markers, digest = tokenizer_token_bytes(self.tokenizer)
+        self.grammar = compile_token_table(ActionDFA(ALLOWED_KEYS), pieces, reserved, markers,
+                                           model.config.text_config.vocab_size, digest)
         self.history = AppleHistory(history_frames, reasoning_history_rounds, history_trim=history_trim)
         self.force_thinking_steps = force_thinking_steps
         self.max_len = max_len
@@ -78,20 +101,26 @@ class AppleBackend:
         # onto rows that have a legal action transition, including the markers.
         # Preserve packed quantization scales and biases alongside their rows.
         self._columns = mx.array(self.grammar.token_ids)
-        self._legal = mx.array(self.grammar.transitions >= 0)
+        costs, self._action_budget = _completion_costs(self.grammar)
+        self._costs = mx.array(costs)
         self._ordinary = mx.array(self.grammar.ordinary_token_mask)
+        # At the final available thought-body position, require a standalone
+        # nonblank UTF-8 token. Partial bytes and spaces can still occur earlier.
+        nonblank = self.grammar.ordinary_token_mask.copy()
+        for token in np.flatnonzero(nonblank):
+            nonblank[token] = bool(pieces[token].decode("utf-8", errors="ignore").replace("\ufffd", "").strip())
+        self._nonblank = mx.array(nonblank)
         self._thought_mask = mx.array(self.grammar.allowed_token_mask(self.grammar.thought_state))
         head = self.lm.lm_head
         self._head_rows = {key: weight[self._columns] for key, weight in head.items()
                            if key in {"weight", "scales", "biases", "bias"}}
-        mx.eval(self._head_rows, self._legal, self._thought_mask)
-        min_action = f"{st.ACTION_START}0 0 0{st.ACTION_SEP * 6}{st.ACTION_END}"
-        self._action_budget = len(self.tokenizer.encode(min_action, add_special_tokens=False))
+        mx.eval(self._head_rows, self._costs, self._thought_mask, self._nonblank)
         self.reset()
 
     def reset(self):
         self.history.reset()
         self.last_reasoning_context = None
+        self.last_metrics = {}
         self._system_prefix = None
         self._turn_prefix = None
 
@@ -153,12 +182,14 @@ class AppleBackend:
 
         previous, self._turn_prefix = self._turn_prefix, None
         if previous is not None and previous.matches(token_ids, serials):
-            return previous.cache, len(previous.ids)
+            return previous.cache, len(previous.ids), len(previous.ids)
         del previous
         # Recurrent GDN state cannot be truncated. After a slide, restore the
         # common text prefix and rebuild retained pairs from their vision features.
         system_ids = token_ids[:first_image]
+        cached_tokens = first_image
         if self._system_prefix is None or self._system_prefix.ids != system_ids:
+            cached_tokens = 0
             cache = self.lm.make_cache()
             self._prefill(ids, None, positions, cache, 0, first_image)
             self._system_prefix = _Prefix(system_ids, (), cache)
@@ -166,7 +197,7 @@ class AppleBackend:
         cache = [clone_cache_entry(entry, min_capacity_tokens=0, eval_targets=pending)
                  for entry in self._system_prefix.cache]
         self.mx.eval(pending)
-        return cache, first_image
+        return cache, first_image, cached_tokens
 
     def _compact_logits(self, hidden):
         rows = self._head_rows
@@ -193,13 +224,20 @@ class AppleBackend:
                 else:
                     logits = self.lm.lm_head(hidden)
                     mask = self._thought_mask if has_thought_text else self._ordinary
+                    if not has_thought_text and budget - index == self._action_budget + 2:
+                        mask = self._nonblank
                     token = mx.argmax(mx.where(mask, logits, -float("inf"))).item()
                     if not has_thought_text:
-                        has_thought_text = bool(self.tokenizer.decode(tokens[1:] + [token],
-                                                                     skip_special_tokens=False).strip())
+                        content = self.tokenizer.decode(tokens[1:] + [token], skip_special_tokens=False)
+                        # A replacement glyph can be a pending byte of a UTF-8
+                        # character, including whitespace when the token completes.
+                        has_thought_text = bool(content.replace("\ufffd", "").strip())
             else:
                 logits = self._compact_logits(hidden)
-                column = mx.argmax(mx.where(self._legal[state], logits, -float("inf"))).item()
+                # Keep candidates that can reach ACTION_END within the remaining
+                # budget. Greedy selection is unchanged whenever a choice fits.
+                legal = self._costs[state] <= budget - index - 1
+                column = mx.argmax(mx.where(legal, logits, -float("inf"))).item()
                 token = int(grammar.token_ids[column])
             state = grammar.next_state(state, token)
             if state < 0:
@@ -228,7 +266,9 @@ class AppleBackend:
                 validate_clean_history({"role": "assistant", "content": reply} for _, reply in entries)
             except ActionOnlyViolation as exc:
                 raise HistoryModeConflict(str(exc)) from exc
+        vision_started = perf_counter()
         current = self._observe(frame, max_tokens)
+        prefill_started = perf_counter()
         while True:
             token_ids, starts, observations = self._prompt(system, entries, current)
             if len(token_ids) + max_tokens <= self.max_len:
@@ -244,7 +284,7 @@ class AppleBackend:
         grid = mx.array([obs.grid for obs in observations], dtype=mx.int32)
         positions, delta = self.lm.get_rope_index(ids, grid)
         serials = tuple(obs.serial for obs in observations)
-        cache, start = self._resume(token_ids, serials, starts[0], ids, positions)
+        cache, start, cached_tokens = self._resume(token_ids, serials, starts[0], ids, positions)
         # Slice before embedding so a cache hit consumes only the new suffix.
         pieces = []
         cursor = start
@@ -258,8 +298,11 @@ class AppleBackend:
         pieces.append(self.lm.model.embed_tokens(ids[:, cursor:]))
         embeddings = mx.concatenate(pieces, axis=1)
         hidden = self._prefill(ids[:, start:], embeddings, positions[..., start:], cache, 0, len(token_ids) - start)
-        tokens = self._decode(hidden, cache, len(token_ids) + delta.item(), max_tokens, action_only, force_thought)
+        next_position = len(token_ids) + delta.item()
+        decode_started = perf_counter()
+        tokens = self._decode(hidden, cache, next_position, max_tokens, action_only, force_thought)
         reply = self.tokenizer.decode(tokens, skip_special_tokens=False)
+        decoded = perf_counter()
         validate_action_reply(reply)
         thought = check_thought_format(reply)
         if thought and not thought["accepted"]:
@@ -269,4 +312,17 @@ class AppleBackend:
         self.history.append(system, current, reply, observation_index)
         # The last sampled token has not been fed back through the language model.
         self._turn_prefix = _Prefix(token_ids + tokens[:-1], serials, cache)
+        self.last_metrics = {
+            "vision_ms": round((prefill_started - vision_started) * 1000, 3),
+            "prefill_ms": round((decode_started - prefill_started) * 1000, 3),
+            "decode_ms": round((decoded - decode_started) * 1000, 3),
+            "input_tokens": len(token_ids),
+            "cached_prefix_tokens": cached_tokens,
+            "output_tokens": len(tokens),
+        }
+        # MLX reports its process-wide high-water mark. Keep it across resets.
+        try:
+            self.last_metrics["peak_memory_bytes"] = int(mx.get_peak_memory())
+        except (AttributeError, RuntimeError):
+            pass
         return reply

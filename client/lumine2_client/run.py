@@ -74,7 +74,7 @@ def _execute_batch(game, action, timing, release_keys, next_response=None):
 
 
 def run_loop(game, model_client, args, fout, *, system_prompt):
-    from lumine2_client.model.action_protocol import parse_output
+    from lumine2_client.model.action_protocol import frame_dimensions, parse_output
     from lumine2_client.model.inference import infer_action, error_details, process_frame, cancelled_record
 
     instruction = args.instruction
@@ -92,7 +92,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     recovery_record = None
     retry = RetryBackoff()
     started = time.perf_counter()
-    encode_frame = partial(process_frame, quality=args.jpeg_quality)
+    encode_frame = partial(process_frame, quality=args.jpeg_quality, frame_height=args.frame_height)
+    encoded_resolution = frame_dimensions(args.frame_height)
 
     def flush_records():
         # Preserve observation order for history/video readers, including an
@@ -113,7 +114,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             obs, metadata = game.observe(captured_after=time.monotonic())
         else:
             obs, metadata = game.observe()
-        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
+        observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction,
+                                      encoded_resolution=encoded_resolution)
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": system_prompt},

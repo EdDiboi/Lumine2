@@ -257,6 +257,7 @@ class Session:
             response = JSONResponse(result)
             finished = time.perf_counter()
             response.headers["X-Evaluation-Timing"] = json.dumps({
+                **getattr(self.backend, "last_metrics", {}),
                 "image_decode_ms": round((decoded - started) * 1000, 3),
                 "generate_ms": round((generated - generation_started) * 1000, 3),
                 "server_total_ms": round((finished - started) * 1000, 3),

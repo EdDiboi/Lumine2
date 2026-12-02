@@ -14,7 +14,9 @@ import cv2
 
 from support import ColorModel, SCREENSHOTS, fixture_app, serve
 from lumine2_client.cli import build_system_prompt, load_prompt
-from lumine2_client.model.action_protocol import OBS_FPS, parse_output
+from lumine2_client.model.action_protocol import (
+    DEFAULT_FRAME_HEIGHT, FRAME_HEIGHTS, OBS_FPS, frame_dimensions, parse_output,
+)
 from lumine2_client.model.client import make_model_client
 from lumine2_client.model.inference import process_frame
 
@@ -37,7 +39,10 @@ def benchmark(args):
     else:
         endpoint = serve(fixture_app(ColorModel(), os.environ.get("MODEL_API_KEY")))
     totals, requests, encode, sizes = [], [], [], []
-    model_ms = []
+    server_metrics = {key: [] for key in (
+        "server_total_ms", "generate_ms", "image_decode_ms", "vision_ms", "prefill_ms", "decode_ms",
+        "input_tokens", "cached_prefix_tokens", "output_tokens", "peak_memory_bytes",
+    )}
     misses = 0
     with endpoint as url, make_model_client(url) as client:
         config = client.check_server_config()
@@ -50,7 +55,8 @@ def benchmark(args):
             if i == args.warmup:
                 measured_start = time.perf_counter()
             start = time.perf_counter()
-            image = process_frame(images[i % len(images)], quality=args.jpeg_quality)
+            image = process_frame(images[i % len(images)], quality=args.jpeg_quality,
+                                  frame_height=args.frame_height)
             encoded = time.perf_counter()
             reply = client.complete_frame(image, system, observation_index=i)
             _, slices = parse_output(reply)
@@ -65,9 +71,11 @@ def benchmark(args):
                 encode.append((encoded - start) * 1000)
                 sizes.append(timing["request_bytes"])
                 misses += latency > 1000 / OBS_FPS
-                duration = timing.get("server_timing", {}).get("generate_ms")
-                if duration is not None:
-                    model_ms.append(duration)
+                stages = timing.get("server_timing", {})
+                for key, values in server_metrics.items():
+                    value = stages.get(key)
+                    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                        values.append(value)
             if args.rate_hz:
                 time.sleep(max(0, 1 / args.rate_hz - (time.perf_counter() - start)))
         elapsed = time.perf_counter() - measured_start
@@ -81,7 +89,7 @@ def benchmark(args):
             "transport": config.get("transport", "json"),
             "mode": client.mode,
             "images": ["room.png", "corridor.png"],
-            "encoded_resolution": [1280, 720],
+            "encoded_resolution": list(frame_dimensions(args.frame_height)),
             "samples": args.samples,
             "warmup": args.warmup,
             "jpeg_quality": args.jpeg_quality,
@@ -95,8 +103,10 @@ def benchmark(args):
             "mean_request_body_bytes": round(fmean(sizes)),
             "request_body_mbit_per_second": round(sum(sizes) * 8 / elapsed / 1e6, 3),
         }
-        if model_ms:
-            result["server_generate_ms"] = percentiles(model_ms)
+        for key, values in server_metrics.items():
+            if values:
+                label = key if key.startswith("server_") else "server_" + key
+                result[label] = max(values) if key == "peak_memory_bytes" else percentiles(values)
         return result
 
 
@@ -107,6 +117,7 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--rate-hz", type=float, default=5, help="Target frequency, or 0 for unpaced throughput")
     parser.add_argument("--jpeg-quality", type=int, default=95, choices=range(1, 101), metavar="1-100")
+    parser.add_argument("--frame-height", type=int, default=DEFAULT_FRAME_HEIGHT, choices=FRAME_HEIGHTS)
     args = parser.parse_args()
     if args.samples < 1 or args.warmup < 0 or not math.isfinite(args.rate_hz) or args.rate_hz < 0:
         parser.error("samples must be positive and warmup and rate-hz must be nonnegative")

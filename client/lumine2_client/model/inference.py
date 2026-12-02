@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import requests
 
-from lumine2_client.model.action_protocol import empty_action_batch
+from lumine2_client.model.action_protocol import DEFAULT_FRAME_HEIGHT, empty_action_batch, frame_dimensions
 
 
 def error_details(exc, phase):
@@ -116,12 +116,12 @@ def infer_action(model_client, frame, instruction, system_message,
     return thought, action, record
 
 
-def process_frame(frame, quality=95):
+def process_frame(frame, quality=95, *, frame_height=DEFAULT_FRAME_HEIGHT):
     if frame is None:
         raise ValueError("No frame was captured")
     if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
         frame = np.asarray(np.clip(frame, 0, 255), dtype=np.uint8)
-    resized = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR)
+    resized = cv2.resize(frame, frame_dimensions(frame_height), interpolation=cv2.INTER_LINEAR)
     ok, encoded = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise RuntimeError("Failed to JPEG-encode captured frame")

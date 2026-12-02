@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+import cv2
 import numpy as np
 import requests
 
@@ -51,6 +52,15 @@ class LocalService(requests.adapters.BaseAdapter):
 
 
 class LanClientTests(unittest.TestCase):
+    def test_jpeg_encoder_supports_three_16_by_9_sizes(self):
+        frame = np.zeros((90, 160, 3), dtype=np.uint8)
+        for height, width in ((360, 640), (540, 960), (720, 1280)):
+            with self.subTest(height=height):
+                jpeg = inference.process_frame(frame, frame_height=height)
+                decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                self.assertEqual(decoded.shape, (height, width, 3))
+        self.assertEqual(inference.process_frame(frame), inference.process_frame(frame, frame_height=720))
+
     def connect(self, handle):
         service = LocalService(handle)
         model = client.ModelClient("https://mac/v1/chat/completions", "Lumine2",
@@ -199,7 +209,7 @@ class LanClientTests(unittest.TestCase):
         game.step.side_effect = step
         model = Mock(last_request_timing=None, last_reasoning_context=None, mode="instant")
         model.complete_frame.return_value = ACTION
-        args = cli.parse_args(["--game", "genshin_impact_en", "--max-steps", "3",
+        args = cli.parse_args(["--game", "genshin_impact_en", "--max-steps", "3", "--frame-height", "540",
                                "--capture-after-action", "--no-frame-log"])
         args.instruction = "game"
         args.handoff_release_keys = frozenset()
@@ -209,6 +219,10 @@ class LanClientTests(unittest.TestCase):
         self.assertEqual([name for name, _ in order], ["observe", "action"] * 3)
         records = [json.loads(line) for line in log.getvalue().splitlines()]
         self.assertEqual(len(records), 3)
+        for call in model.complete_frame.call_args_list:
+            frame = cv2.imdecode(np.frombuffer(call.args[0], dtype=np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(frame.shape[:2], (540, 960))
         for record in records:
+            self.assertEqual(record["encoded_resolution"], [960, 540])
             self.assertIsNone(record["processed_frame"])
             self.assertEqual(record["action_status"], "executed")

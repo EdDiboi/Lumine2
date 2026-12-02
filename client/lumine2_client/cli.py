@@ -6,7 +6,9 @@ from pathlib import Path
 
 from lumine2_client.config import CONFIG_PATH, apply_config
 from lumine2_client.env.stop_hotkey import StopController
-from lumine2_client.model.action_protocol import ACTION_FPS, OBS_FPS
+from lumine2_client.model.action_protocol import (
+    ACTION_FPS, DEFAULT_FRAME_HEIGHT, FRAME_HEIGHTS, OBS_FPS, frame_dimensions,
+)
 from lumine2_client.model.interruptible import InterruptibleModel
 from lumine2_client.paths import PROMPT_ROOT
 
@@ -32,7 +34,9 @@ def parse_args(argv=None):
     parser.add_argument("--check-server", metavar="IMAGE", type=Path,
                         help="Run one inference using this image and print the parsed action. No game input.")
     parser.add_argument("--jpeg-quality", type=int, default=95, metavar="1-100",
-                        help="JPEG quality for 1280 x 720 observations (default: %(default)s)")
+                        help="JPEG quality for observations (default: %(default)s)")
+    parser.add_argument("--frame-height", type=int, choices=FRAME_HEIGHTS, default=DEFAULT_FRAME_HEIGHT,
+                        help="Height of the 16:9 JPEG observation in pixels (default: %(default)s)")
     parser.add_argument("--capture-after-action", action="store_true",
                         help="Wait for the action to finish, then send a fresh frame. Useful for slow inference.")
     parser.add_argument("--config", type=Path,
@@ -134,7 +138,7 @@ def _check_server(args):
     image = cv2.imdecode(np.frombuffer(args.check_server.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"Could not decode image: {args.check_server}")
-    jpeg = process_frame(image, args.jpeg_quality)
+    jpeg = process_frame(image, args.jpeg_quality, frame_height=args.frame_height)
     with make_model_client(args.server_url) as client:
         prompt = _system_prompt(args, client, client.check_server_config())
         client.reset(system=prompt)
@@ -142,7 +146,9 @@ def _check_server(args):
         _, action = parse_output(raw)
         elapsed = client.last_request_timing
         latency_ms = (elapsed["response_received_monotonic"] - elapsed["request_started_monotonic"]) * 1000
-        print(f"Received {len(action)} action slices in {latency_ms:.0f} ms. Game input disabled.", flush=True)
+        width, height = frame_dimensions(args.frame_height)
+        print(f"Sent a {width} x {height} JPEG. Received {len(action)} action slices in {latency_ms:.0f} ms. "
+              "Game input disabled.", flush=True)
         print(action, flush=True)
 
 

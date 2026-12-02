@@ -26,8 +26,8 @@ class _TinyTokenizer:
     def __init__(self):
         specials = {s: n for s, n in st._EXPECTED.items() if s != "\n"}
         specials.update({st.ACTION_SEP: 248079, "<|im_start|>": 248045})
-        ordinary = {"0Ġ0Ġ0": 1, "x": 2, "Ċ": st.NEWLINE_ID}
-        self.ids = {"0 0 0": 1, "x": 2, "\n": st.NEWLINE_ID, **specials}
+        ordinary = {"0Ġ0Ġ0": 1, "x": 2, "ĠX": 3, "Ċ": st.NEWLINE_ID}
+        self.ids = {"0 0 0": 1, "x": 2, " X": 3, "\n": st.NEWLINE_ID, **specials}
         self.strings = {v: k for k, v in self.ids.items()}
         self.pattern = re.compile("|".join(re.escape(k) for k in sorted(self.ids, key=len, reverse=True)) + "|.")
         self.all_special_ids = list(specials.values())
@@ -138,6 +138,57 @@ class TinyQwenTests(unittest.TestCase):
         self.assertIsNone(backend._turn_prefix)
         self.assertIsNone(backend._system_prefix)
         self.assertEqual(backend.history.entries("x"), [])
+
+    def test_metrics_distinguish_cold_warm_and_sliding_prefill(self):
+        backend = self.backend
+        metrics = []
+        for image in self.images:
+            reply = backend.generate("x", image, 32)
+            row = backend.last_metrics
+            self.assertEqual(json.loads(json.dumps(row, allow_nan=False)), row)
+            self.assertEqual(row["output_tokens"], len(self.processor.tokenizer.encode(reply)))
+            self.assertGreater(row["input_tokens"], row["cached_prefix_tokens"])
+            for stage in ("vision_ms", "prefill_ms", "decode_ms"):
+                self.assertGreaterEqual(row[stage], 0)
+            if "peak_memory_bytes" in row:
+                self.assertGreater(row["peak_memory_bytes"], 0)
+            metrics.append(row)
+        cold, warm, slide = metrics
+        self.assertEqual(cold["cached_prefix_tokens"], 0)
+        self.assertEqual(warm["cached_prefix_tokens"], cold["input_tokens"] + cold["output_tokens"] - 1)
+        self.assertEqual(slide["cached_prefix_tokens"], len(backend._system_prefix.ids))
+        backend.reset()
+        self.assertEqual(backend.last_metrics, {})
+
+    def test_exact_fit_while_model_prefers_more_keys_or_whitespace(self):
+        backend = self.backend
+        mx = self.mx
+        # Continually adding another held key is a legal grammar loop.
+        # Its very high score should affect only the spare positions.
+        head_bias = backend._head_rows["bias"]
+        key_column = int(backend.grammar.token_to_column[3])
+        backend._head_rows["bias"] = mx.where(mx.arange(head_bias.size) == key_column, 2000, head_bias)
+        action_min = backend._action_budget
+        self.assertEqual(action_min, 9)  # start, header, six separators, end
+        reply = backend.generate("x", self.images[0], action_min)
+        self.assertEqual(reply.count(st.ACTION_SEP), 6)
+        self.assertNotIn(" X", reply)
+        reply = backend.generate("x", self.images[1], action_min + 1)
+        self.assertEqual(reply.count(" X"), 1)
+        with self.assertRaises(InputBudgetError):
+            backend.generate("x", self.images[2], action_min - 1)
+
+        # With one body position available, a blank thought cannot be completed.
+        full_head = self.model.language_model.lm_head
+        old_bias = full_head.bias
+        try:
+            full_head.bias = mx.where(mx.arange(old_bias.size) == st.NEWLINE_ID, 3000, old_bias)
+            reply = backend.generate("x", self.images[0], action_min + 3,
+                                     action_only=False, force_thought=True)
+        finally:
+            full_head.bias = old_bias
+        self.assertIn(st.THOUGHT_START + "x" + st.THOUGHT_END, reply)
+        self.assertTrue(reply.endswith(st.ACTION_END))
 
     def test_adaptive_thought_and_budget(self):
         backend = self.backend

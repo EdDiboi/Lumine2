@@ -1,6 +1,6 @@
 # Run Genshin on Windows and Lumine 2 on an Apple Silicon Mac
 
-Windows captures the selected display, resizes each observation to a 1280 × 720 JPEG and sends it over the LAN. The Mac runs the vision encoder and language model with MLX on Metal. It returns six keyboard and mouse action slices, which Windows validates and plays in the game. A normal session has one client and one loaded model.
+Windows captures the selected display, encodes a 16:9 JPEG at 1280 × 720 by default and sends it over the LAN. The Mac runs the vision encoder and language model with MLX on Metal. It returns six keyboard and mouse action slices, which Windows validates and plays in the game. A normal session has one client and one loaded model.
 
 Install the **same revision of this fork on both computers**, then open a terminal in the repository root on each. Use `git rev-parse HEAD` on both to compare. Internet access is needed to obtain the checkout, packages and official model. With those installed, the agent can start and perform inference with only the LAN available. Genshin itself requires access to its game servers. The saved-image check below can run with the WAN disconnected.
 
@@ -139,12 +139,15 @@ For direct TLS, pass `--server-url $server`. The benchmark alternates two saved 
 | Observation | Adjustment to test |
 |---|---|
 | Request time varies on Wi-Fi or JPEG sizes are large | Use Ethernet, then compare `-JpegQuality 85` with the default of 95 in a bounded game run. Check HUD text remains legible. |
+| Vision processing takes too long | Benchmark at `--frame-height 720`, `540` and `360`, holding JPEG quality and history fixed. Compare p95 frame-to-action time and turns exceeding 200 ms. The corresponding JPEG sizes are 1280 × 720, 960 × 540 and 640 × 360. |
 | Inference dominates or the agent acts on an old scene | Start with Instant mode and `--history-frames 2`. Try `--history-frames 1` for a speed baseline. Try the Windows `-CaptureAfterAction` option to take a fresh observation after action execution. |
 | The game needs longer context | Increase `--history-frames` and measure p95 again. On a longer window `--history-trim N` drops N old action frames at overflow, permitting more steps between cache rebuilds. A larger trim temporarily retains fewer frames. |
 | The task needs planning or remembering older events | Restart with `--reasoning --reasoning-history-rounds 2`. The default thinking interval of 0 lets the model choose when to think. A positive `--force-thinking-steps` schedules an occasional thought. Compare warm and reasoning turns separately. |
 | Slow first result, log growth, memory pressure or swap | Keep the loaded Mac process running between sessions, close other memory-heavy apps, watch Activity Monitor's Memory Pressure over a sustained run and track free disk space on Windows. Adjust history before increasing the default 8192-token context limit. |
 
 For physical acceptance, keep the Mac chip model, macOS version, checkpoint revision, mode, history, Windows display settings and connection type with the results. Run saved-image checks on both hosts' normal network settings, then a bounded live run. Check focus loss, Ctrl+F12, recovery after closing the tunnel, and two consecutive fresh sessions. Re-run the benchmark at thermal steady state and record completed Hz, latency percentiles and deadline misses. A short run showing six valid slices establishes connectivity and decoding. A sustained supervised game session establishes whether its actions advance the intended task.
+
+To assess a lower resolution, run `.\deploy\windows\start.ps1 -FrameHeight 540 -MaxSteps 100 -LogFrames` from the same in-game starting point as your 720-pixel baseline. Give both runs the same short task, such as walking to a quest marker and selecting a named dialogue option. Compare the fine HUD text and quest-marker detail in the saved frames, whether the agent selects the correct option and how long it takes. Compact logs also include the JPEG width and height in `encoded_resolution`. Use `-FrameHeight` with `-CheckServer` to compare saved images without controlling the game.
 
 ## Troubleshooting
 
