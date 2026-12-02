@@ -18,6 +18,12 @@
 <a id="overview"></a>
 <a id="highlights"></a>
 
+## Play Genshin on Windows with inference on an Apple Silicon Mac
+
+This fork includes a local MLX/Metal server for the Lumine2 and Lumine2-EN vision-language checkpoints. Windows runs Genshin Impact, captures the screen and executes validated keyboard and mouse actions. The Mac owns the model, visual history and decoding. The default deployment uses an encrypted SSH tunnel on your LAN. After installation and checkpoint download, the inference loop works offline. Genshin Impact still needs its normal connection to the game servers.
+
+Start with the [two-computer setup and troubleshooting guide](docs/genshin-lan.md). It includes separate launchers, a screenshot test that sends no game input, a five-step gameplay check, and a benchmark you can run on your LAN. See the [Apple architecture and validation results](docs/apple-validation.md) for hardware coverage and performance measurements.
+
 ## Overview
 
 - **First Agent to Complete Full AAA Main Storylines:** Completes the entire main storylines of *Cyberpunk 2077* (**23.7 h**, faster than the average human player) and *Marvel’s Spider-Man 2* (**~23 h**) autonomously from start to finish. Starting from a fresh account, it completes the Mondstadt storyline of *Genshin Impact* in **14.3 h** (Adventure Rank 19) and levels a new *World of Warcraft* character to **Level 31 in 21 h**.
@@ -45,8 +51,9 @@
 
 | Component | OS | Python | Hardware & Runtime |
 |---|---|---|---|
-| **Server** (`server/`) | Linux `x86_64` (Ubuntu 22.04/24.04 or WSL2) | 3.13 | NVIDIA **RTX 5090** or **H100** (currently the only GPUs adapted and tested; other GPUs are not guaranteed to work); CUDA **13.0 / 13.3**; ≥16 GB VRAM (24 GB+ recommended). |
-| **Client** (`client/`) | Windows 10 / 11 | 3.10+ | Running PC game + reachable Server (`localhost` via WSL2 or remote Linux host). |
+| **Apple server** (`deploy/macos/`) | macOS 15+ on Apple Silicon | 3.12 arm64 | MLX/Metal, local Lumine2 weights. Deployment targets a Mac with 128 GB unified memory. |
+| **CUDA server** (`server/`) | Linux `x86_64` (Ubuntu 22.04/24.04 or WSL2) | 3.13 | NVIDIA **RTX 5090** or **H100** (currently the only GPUs adapted and tested for this engine; other GPUs are not guaranteed to work); CUDA **13.0 / 13.3**; ≥16 GB VRAM (24 GB+ recommended). |
+| **Client** (`client/`) | Windows 10 / 11 | 3.10+ | Running PC game and a reachable Apple or CUDA server. |
 
 **Real-Time Inference Speed & VRAM** (one new frame every 200 ms; routine actions must respond within **200 ms**):
 

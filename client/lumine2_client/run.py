@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from functools import partial
 import time
 
 from lumine2_client.step_log import StepLogger
@@ -91,6 +92,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     recovery_record = None
     retry = RetryBackoff()
     started = time.perf_counter()
+    encode_frame = partial(process_frame, quality=args.jpeg_quality)
 
     def flush_records():
         # Preserve observation order for history/video readers, including an
@@ -107,12 +109,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     def submit_observation():
         nonlocal requests
         game._check_stop()
-        obs, metadata = game.observe()
+        if args.capture_after_action and requests:
+            obs, metadata = game.observe(captured_after=time.monotonic())
+        else:
+            obs, metadata = game.observe()
         observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
         future = inference_executor.submit(
             infer_action, model_client, obs,
             instruction, {"role": "system", "content": system_prompt},
-            requests, process_frame, parse_output,
+            requests, encode_frame, parse_output, log_frames=not args.no_frame_log,
         )
         requests += 1
         return future
@@ -180,10 +185,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     if invalid_output:
                         invalid_actions += 1
                         record["consecutive_invalid_actions"] = invalid_actions
-                        if invalid_actions >= INVALID_ACTION_RESET_THRESHOLD:
-                            recovery_record = record
-                            record.update(context_recovery_status="pending",
-                                          context_recovery_attempts=[])
+                    if invalid_actions >= INVALID_ACTION_RESET_THRESHOLD or record.get("reset_before_retry"):
+                        recovery_record = record
+                        record.update(context_recovery_status="pending", context_recovery_attempts=[])
                     record["retry_delay_seconds"] = retry.defer()
                     failure_kind = "invalid model action" if invalid_output else "inference request failed"
                     print(f"Observation {record['observation_index']}: {failure_kind}; "
@@ -195,14 +199,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                 # reply ends the idle wait immediately. In both cases sample
                 # NOW, before dispatching the returned action, not at reply
                 # arrival or batch completion if the other is still pending.
-                if (args.max_steps == 0 or requests < args.max_steps) and retry.remaining() == 0:
+                if ((args.max_steps == 0 or requests < args.max_steps) and retry.remaining() == 0
+                        and (queued is None or not args.capture_after_action)):
                     if recovery_record is not None:
                         # Both workers are idle; no request or action can race
                         # the server reset. Capture a new frame only afterwards.
                         game._execute_no_op_action()
                         attempt = {"started_at_unix": time.time()}
                         recovery_record["context_recovery_attempts"].append(attempt)
-                        print("Repeated invalid actions; clearing model history and KV cache.", flush=True)
+                        print("Recovering model session before the next observation.", flush=True)
                         try:
                             model_client.reset_context()
                         except Exception as exc:

@@ -227,6 +227,11 @@ if len(BY_NAME) != len(SETTINGS):
 
 # ── reading ──────────────────────────────────────────────────────────────────
 
+def model_api_key(environ=None) -> str | None:
+    """Read the Apple service's credential separately from publishable settings."""
+    return (os.environ if environ is None else environ).get("MODEL_API_KEY")
+
+
 def _raw(name: str, environ) -> str | None:
     try:
         setting = BY_NAME[name]
@@ -344,8 +349,8 @@ _DOC_SECTIONS = (
      "Action-frame windows, retained thoughts and cache maintenance. Frame counts here are distinct from the token capacity set by MAX_LEN.",
      "控制动作帧窗口、保留的思考轮数和缓存整理。这里的帧数窗口与 MAX_LEN 的 token 容量是不同的限制。"),
     (SAMPLING, "sampling", "Sampling", "采样",
-     "Target-model temperature and top-p settings for thoughts and actions. Draft proposal temperatures are listed under [MTP](#mtp).",
-     "分别设置目标模型生成思考和动作时的温度与 top-p；草稿提议温度见 [MTP](#mtp) 章节。"),
+     "Target-model temperature and top-p settings for thoughts and actions. You can try adjusting them yourself for better results in a particular game. Draft proposal temperatures are listed under [MTP](#mtp).",
+     "分别设置目标模型生成思考和动作时的温度与 top-p，可以尝试自行调节以在具体游戏中获得更好的效果；草稿提议温度见 [MTP](#mtp) 章节。"),
     (MTP, "mtp", "Speculative Decoding (MTP)", "推测解码（MTP）",
      "Draft vocabularies, proposal temperatures, draft hops and MTP cache management.",
      "查询草稿词表、提议温度、草稿跳数和 MTP 缓存管理参数。"),

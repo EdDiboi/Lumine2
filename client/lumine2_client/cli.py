@@ -26,6 +26,15 @@ def parse_args(argv=None):
     parser.add_argument("--monitor-index", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+F12")
     parser.add_argument("--execution-data-path", type=Path)
+    parser.add_argument("--no-frame-log", action="store_true",
+                        help="Omit screenshot data from the execution log. Actions and timing are still recorded.")
+    parser.add_argument("--server-url", help="Lumine server URL, overrides MODEL_API_URL and MODEL_BASE_URL")
+    parser.add_argument("--check-server", metavar="IMAGE", type=Path,
+                        help="Run one inference using this image and print the parsed action. No game input.")
+    parser.add_argument("--jpeg-quality", type=int, default=95, metavar="1-100",
+                        help="JPEG quality for 1280 x 720 observations (default: %(default)s)")
+    parser.add_argument("--capture-after-action", action="store_true",
+                        help="Wait for the action to finish, then send a fresh frame. Useful for slow inference.")
     parser.add_argument("--config", type=Path,
                         help=f"JSON config file (default: {CONFIG_PATH.name} in the client directory)")
     args = parser.parse_args(argv)
@@ -39,6 +48,8 @@ def parse_args(argv=None):
         parser.error("--start-delay must be finite and >= 0")
     if args.monitor_index < 1 or args.max_steps < 0:
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
+    if not 1 <= args.jpeg_quality <= 100:
+        parser.error("--jpeg-quality must be between 1 and 100")
     return args
 
 
@@ -108,11 +119,40 @@ def build_system_prompt(template, instruction, history_rounds=None):
     return template.replace("<instruction>", instruction)
 
 
+def _system_prompt(args, client, config):
+    template = load_prompt(args.game, client.mode)
+    return build_system_prompt(template, args.instruction, config.get("reasoning_history_rounds"))
+
+
+def _check_server(args):
+    import cv2
+    import numpy as np
+    from lumine2_client.model.action_protocol import parse_output
+    from lumine2_client.model.client import make_model_client
+    from lumine2_client.model.inference import process_frame
+
+    image = cv2.imdecode(np.frombuffer(args.check_server.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f"Could not decode image: {args.check_server}")
+    jpeg = process_frame(image, args.jpeg_quality)
+    with make_model_client(args.server_url) as client:
+        prompt = _system_prompt(args, client, client.check_server_config())
+        client.reset(system=prompt)
+        raw = client.complete_frame(jpeg, {"role": "system", "content": prompt}, observation_index=0)
+        _, action = parse_output(raw)
+        elapsed = client.last_request_timing
+        latency_ms = (elapsed["response_received_monotonic"] - elapsed["request_started_monotonic"]) * 1000
+        print(f"Received {len(action)} action slices in {latency_ms:.0f} ms. Game input disabled.", flush=True)
+        print(action, flush=True)
+
+
 def run_evaluation(run_loop, argv=None):
     args = parse_args(argv)
     games = list_games()
     select_game(args, games)
     apply_config(args, games)
+    if args.check_server is not None:
+        return _check_server(args)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
     from lumine2_client.env.game_env import GeneralGameEnv
@@ -124,12 +164,10 @@ def run_evaluation(run_loop, argv=None):
     print(f"Execution log: {save_path.resolve()}", flush=True)
     print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
     try:
-        with StopController() as stop, make_model_client() as client:
+        with StopController() as stop, make_model_client(args.server_url) as client:
             server_config = stop.call(client.check_server_config, log_path=save_path)
-            prompt = load_prompt(args.game, client.mode)
-            system_prompt = build_system_prompt(
-                prompt, args.instruction, server_config.get("reasoning_history_rounds"))
-            model = InterruptibleModel(client, stop)
+            system_prompt = _system_prompt(args, client, server_config)
+            model = InterruptibleModel(client, stop, system=system_prompt)
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()
             if args.process_name:

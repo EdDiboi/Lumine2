@@ -222,14 +222,13 @@ class GeneralGameEnv(gym.Env):
                 raise RuntimeError(f"No fresh screenshot received within {timeout:g} seconds")
             self._wait(0.01)
 
-    def observe(self):
+    def observe(self, *, captured_after=None):
         """Return the newest healthy game frame and its capture timestamps."""
         self._check_stop()
         focus_changed = self.refocus_game_window() is True
         while True:
             focus_changed = (self._assert_game_focus() is True) or focus_changed
             after_frame_id = None
-            captured_after = None
             if focus_changed:
                 captured_after = time.monotonic()
                 with self.frame_lock:
@@ -413,6 +412,12 @@ class GeneralGameEnv(gym.Env):
     def _check_realtime_input(self):
         self._check_stop()
         if self._executing_realtime:
+            if self.capture_closed.is_set():
+                raise RuntimeError("Screen capture stopped during action execution") from self.capture_error
+            with self.frame_lock:
+                captured = self.frame_captured_monotonic
+            if captured is None or time.monotonic() - captured > self.max_frame_age_seconds:
+                raise RuntimeError("Screen capture stalled during action execution")
             self._assert_game_focus()
 
     def _execute_one_step(self, action):

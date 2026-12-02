@@ -1,0 +1,149 @@
+"""Test the MLX image tower, GDN, attention, grammar and cache without downloading weights."""
+
+import importlib.util
+import json
+import re
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sash import special_tokens as st
+from sash.apple_backend import AppleBackend, InputBudgetError, _Prefix
+
+
+class PrefixTests(unittest.TestCase):
+    def test_equal_tokens_with_different_frames(self):
+        prefix = _Prefix([1, st.IMAGE_PAD_ID, 2], (1,), [])
+        self.assertTrue(prefix.matches([1, st.IMAGE_PAD_ID, 2, 3], (1, 2)))
+        self.assertFalse(prefix.matches([1, st.IMAGE_PAD_ID, 2, 3], (2, 3)))
+        self.assertFalse(prefix.matches([1, st.IMAGE_PAD_ID, 4, 3], (1, 2)))
+
+
+class _TinyTokenizer:
+    """Small ByteLevel vocabulary with the checkpoint's actual reserved IDs."""
+
+    def __init__(self):
+        specials = {s: n for s, n in st._EXPECTED.items() if s != "\n"}
+        specials.update({st.ACTION_SEP: 248079, "<|im_start|>": 248045})
+        ordinary = {"0Ġ0Ġ0": 1, "x": 2, "Ċ": st.NEWLINE_ID}
+        self.ids = {"0 0 0": 1, "x": 2, "\n": st.NEWLINE_ID, **specials}
+        self.strings = {v: k for k, v in self.ids.items()}
+        self.pattern = re.compile("|".join(re.escape(k) for k in sorted(self.ids, key=len, reverse=True)) + "|.")
+        self.all_special_ids = list(specials.values())
+        spec = {"model": {"type": "BPE", "vocab": ordinary}, "decoder": {"type": "ByteLevel"},
+                "added_tokens": [{"id": n, "content": s, "special": True} for s, n in specials.items()]}
+        self.backend_tokenizer = SimpleNamespace(to_str=lambda: json.dumps(spec))
+
+    def encode(self, text, **kwargs):
+        return [self.ids.get(s, 2) for s in self.pattern.findall(text)]
+
+    def decode(self, ids, **kwargs):
+        return "".join(self.strings[token] for token in ids)
+
+    def convert_tokens_to_ids(self, text):
+        return self.ids[text]
+
+
+class _TinyProcessor:
+    tokenizer = _TinyTokenizer()
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+        assert not tokenize and not add_generation_prompt
+        text = ""
+        for msg in messages:
+            content = msg["content"]
+            if isinstance(content, list):
+                content = st.VISION_START + st.IMAGE_PAD + st.VISION_END
+            text += f"<|im_start|>{msg['role']}\n{content}{st.IM_END}\n"
+        return text
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
+class TinyQwenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import mlx.core as mx
+        from mlx_vlm.models.qwen3_5 import Model, ModelConfig
+        from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLImageProcessor
+        from PIL import Image
+
+        config = ModelConfig.from_dict({
+            "model_type": "qwen3_5", "image_token_id": st.IMAGE_PAD_ID,
+            "vision_start_token_id": st.VISION_START_ID, "vision_end_token_id": st.VISION_END_ID,
+            "vision_config": {"depth": 1, "hidden_size": 32, "out_hidden_size": 32,
+                              "intermediate_size": 48, "num_heads": 4, "num_position_embeddings": 16,
+                              "patch_size": 16, "spatial_merge_size": 2},
+            "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 2, "hidden_size": 32,
+                            "intermediate_size": 48, "head_dim": 16, "num_attention_heads": 2,
+                            "num_key_value_heads": 1, "linear_num_value_heads": 1, "linear_num_key_heads": 1,
+                            "linear_key_head_dim": 32, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+                            "full_attention_interval": 2, "rms_norm_eps": 1e-6, "vocab_size": 248320,
+                            "max_position_embeddings": 2048, "rope_parameters": {"type": "default",
+                                "rope_theta": 10000, "partial_rotary_factor": 1.0, "mrope_section": [3, 3, 2]}}
+        })
+        mx.random.seed(14)
+        cls.model = Model(config)
+        # The mouse header is one token in this fixture. Give separators and
+        # closing markers precedence over optional keys for predictable replies.
+        bias = mx.zeros((config.text_config.vocab_size,))
+        for marker in (st.ACTION_SEP, st.ACTION_END, st.THOUGHT_END, st.ACTION_START):
+            bias[_TinyProcessor.tokenizer.convert_tokens_to_ids(marker)] = 1000
+        bias[2] = 500  # One nonempty ordinary token for a forced thought.
+        cls.model.language_model.lm_head.bias = bias
+        cls.processor = _TinyProcessor()
+        cls.processor.image_processor = Qwen3VLImageProcessor(min_pixels=1024, max_pixels=8192)
+        cls.images = [Image.new("RGB", (64, 32), color) for color in ("red", "blue", "green")]
+        cls.mx = mx
+
+    def setUp(self):
+        self.backend = AppleBackend.__new__(AppleBackend)
+        self.backend._setup(self.model, self.processor, 2, 1, 0, 2048)
+
+    def test_images_cache_and_cold_reference(self):
+        from sash.protocol.action_validation import parse_output
+
+        mx, backend = self.mx, self.backend
+        records = []
+        decode = backend._decode
+
+        def capture(hidden, *args):
+            records.append(hidden)
+            return decode(hidden, *args)
+
+        with patch.object(backend, "_decode", side_effect=capture), patch.object(
+                backend, "_resume", wraps=backend._resume) as resume:
+            for step, image in enumerate(self.images):
+                history = backend.history.entries("x")
+                frames = [*self.images[step - len(history):step], image]
+                with patch.object(backend, "_observe", wraps=backend._observe) as observe:
+                    reply = backend.generate("x", image, 32, observation_index=step)
+                    self.assertEqual(observe.call_count, 1)
+                self.assertEqual(len(parse_output(reply)[1]), 6)
+                # Full mlx-vlm prefill recomputes every image and layer cache.
+                ids = mx.array([resume.call_args.args[0]], dtype=mx.int32)
+                pixels = self.processor.image_processor(images=frames)
+                full = self.model.get_input_embeddings(
+                    ids, mx.array(pixels["pixel_values"]), image_grid_thw=mx.array(pixels["image_grid_thw"]))
+                reference = self.model.language_model.model(
+                    ids, inputs_embeds=full.inputs_embeds, position_ids=full.position_ids,
+                    cache=self.model.language_model.make_cache())
+                self.assertTrue(mx.allclose(reference[:, -1:, :], records[-1], atol=3e-4, rtol=3e-4).item(),
+                                f"cached prefill differs from full prefill on turn {step}")
+        self.assertFalse(mx.allclose(records[0], records[1]).item())
+        backend.reset()
+        self.assertIsNone(backend._turn_prefix)
+        self.assertIsNone(backend._system_prefix)
+        self.assertEqual(backend.history.entries("x"), [])
+
+    def test_adaptive_thought_and_budget(self):
+        backend = self.backend
+        reply = backend.generate("x", self.images[0], 32, action_only=False, force_thought=True)
+        self.assertTrue(reply.startswith(st.THOUGHT_START))
+        self.assertIn(st.THOUGHT_END + st.ACTION_START, reply)
+        self.assertEqual(backend.last_reasoning_context["history"], [])
+        backend.generate("x", self.images[1], 32, action_only=False)
+        self.assertEqual(backend.last_reasoning_context["history"][0][1]["content"], reply)
+        with self.assertRaises(InputBudgetError):
+            backend.generate("x", self.images[1], 2)
+        with self.assertRaises(InputBudgetError):
+            backend.generate("x" * 2100, self.images[1], 16)
