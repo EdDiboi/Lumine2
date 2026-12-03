@@ -4,10 +4,10 @@ Windows captures the selected display, encodes a 16:9 JPEG at 1280 × 720 by def
 
 Install the **same revision of this fork on both computers**, then open a terminal in the repository root on each. Use `git rev-parse HEAD` on both to compare. Internet access is needed to obtain the checkout, packages and official model. With those installed, the agent can start and perform inference with only the LAN available. Genshin itself requires access to its game servers. The saved-image check below can run with the WAN disconnected.
 
-Use the following commands for a fresh checkout of this feature branch on either machine.
+Use the following commands for a fresh checkout on either machine.
 
 ```sh
-git clone --branch feature/apple-silicon-lan https://github.com/EdDiboi/Lumine2.git
+git clone https://github.com/EdDiboi/Lumine2.git
 cd Lumine2
 ```
 
