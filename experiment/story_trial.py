@@ -85,7 +85,11 @@ def trial(args):
     started = time.monotonic()
     next_report = started
     with ExitStack() as cleanup:
-        server = subprocess.Popen(["bash", str(ROOT / "deploy/macos/start.sh"),
+        launcher = ["bash", str(ROOT / "deploy/macos/start.sh")]
+        if args.staged:
+            launcher = [sys.executable, str(ROOT / "experiment/story_staged.py")]
+            env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        server = subprocess.Popen([*launcher,
                 "--model-path", str(args.model_path.resolve()), "--port", "18328", "--reasoning",
                 "--max-len", "131072", "--history-frames", "120", "--reasoning-history-rounds", "15",
                 "--force-thinking-steps", "120", "--seed", "42"], env=env)
@@ -146,6 +150,7 @@ if __name__ == "__main__":
         parser.add_argument("model_path", type=Path)
         parser.add_argument("frames", type=Path)
         parser.add_argument("--precision", choices=["bf16", "4bit"], required=True)
+        parser.add_argument("--staged", action="store_true", help="Use the supported mlx-vlm per-layer load observer")
         parser.add_argument("--load-seconds", type=int, default=300)
         parser.add_argument("--turn-seconds", type=int, default=900)
         trial(parser.parse_args())

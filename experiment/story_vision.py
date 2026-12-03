@@ -46,8 +46,7 @@ def read_vision_weights(path):
     return weights
 
 
-def run(path, images):
-    assert mx.is_available(mx.gpu) and "gpu" in str(mx.default_device())
+def load_vision_backend(path):
     config = ModelConfig.from_dict(json.loads((path / "config.json").read_text()))
     tower = VisionModel(config.vision_config)
     model = SimpleNamespace(config=config, vision_tower=tower)
@@ -55,20 +54,29 @@ def run(path, images):
     tower.load_weights([(key.removeprefix("vision_tower."), value) for key, value in weights.items()], strict=True)
     del weights
     mx.eval(tower.parameters())
-    backend = SimpleNamespace(mx=mx, model=model, processor=load_processor(path, local_files_only=True,
-                              trust_remote_code=False), max_len=131072, _serial=0)
+    return SimpleNamespace(mx=mx, model=model, processor=load_processor(path, local_files_only=True,
+                           trust_remote_code=False), max_len=131072, _serial=0)
+
+
+def jpeg_pixels(image):
+    encoded = process_frame(cv2.imread(str(image)), 95, frame_height=720)
+    return Image.open(BytesIO(encoded)).convert("RGB")
+
+
+def run(path, images):
+    assert mx.is_available(mx.gpu) and "gpu" in str(mx.default_device())
+    backend = load_vision_backend(path)
     rows = []
     for image in images:
-        encoded = process_frame(cv2.imread(str(image)), 95, frame_height=720)
-        pixels = Image.open(BytesIO(encoded)).convert("RGB")
+        pixels = jpeg_pixels(image)
         started = time.monotonic()
         observation = AppleBackend._observe(backend, pixels, 512)
         features = observation.features
         row = np.asarray(features.astype(mx.float32))
-        assert features.dtype == mx.bfloat16 and row.shape == (880, config.text_config.hidden_size)
+        assert features.dtype == mx.bfloat16 and row.shape == (880, backend.model.config.text_config.hidden_size)
         assert np.isfinite(row).all() and row.std() > 0
         rows.append(row)
-        print(json.dumps(dict(image=image.name, layers=len(tower.blocks), grid=observation.grid,
+        print(json.dumps(dict(image=image.name, layers=len(backend.model.vision_tower.blocks), grid=observation.grid,
                               shape=row.shape, dtype=str(features.dtype), std=float(row.std()),
                               seconds=time.monotonic() - started, peak_bytes=mx.get_peak_memory())), flush=True)
     assert len(rows) == 2 and not np.array_equal(*rows)
