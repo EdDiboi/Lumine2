@@ -2,7 +2,7 @@
 
 import ast
 import asyncio
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 import os
 from pathlib import Path
 import secrets
@@ -102,7 +102,8 @@ async def verify(directory, model_port, token):
     version = subprocess.check_output([openssh / "ssh.exe", "-V"], stderr=subprocess.STDOUT, text=True)
     assert "OpenSSH_for_Windows" in version, version
     print(version.strip(), flush=True)
-    async with await listen(0) as server:
+    async with AsyncExitStack() as servers:
+        server = await servers.enter_async_context(await listen(0))
         ssh_port = server.get_port()
         with socket.socket() as available:
             available.bind((LOOPBACK, 0))
@@ -119,15 +120,14 @@ async def verify(directory, model_port, token):
                 await asyncio.to_thread(probe, directory, local_port, token, "blue", "w")
                 assert len(connections) == 1
                 server.close()
-                await server.wait_closed()
                 connections[0].abort()
-                await connections[0].wait_closed()
+                await asyncio.wait_for(server.wait_closed(), timeout=5)
                 await wait_listener(local_port, listening=False)
                 print("The local tunnel listener closed after the SSH disconnect.", flush=True)
-                async with await listen(ssh_port):
-                    await wait_listener(local_port, listening=True)
-                    await asyncio.to_thread(probe, directory, local_port, token, "red", "d")
-                    assert len(connections) == 2 and tunnel.poll() is None
+                await servers.enter_async_context(await listen(ssh_port))
+                await wait_listener(local_port, listening=True)
+                await asyncio.to_thread(probe, directory, local_port, token, "red", "d")
+                assert len(connections) == 2 and tunnel.poll() is None
             finally:
                 if tunnel.poll() is None:
                     subprocess.run(["taskkill.exe", "/PID", str(tunnel.pid), "/T", "/F"], check=True, timeout=10)
