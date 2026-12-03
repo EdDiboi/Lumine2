@@ -119,7 +119,7 @@ class _TinyProcessor:
         return text
 
 
-def _tiny_components():
+def _tiny_components(*, max_position_embeddings=2048):
     import mlx.core as mx
     from mlx_vlm.models.qwen3_5 import Model, ModelConfig
     from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLImageProcessor
@@ -135,7 +135,7 @@ def _tiny_components():
                         "num_key_value_heads": 1, "linear_num_value_heads": 1, "linear_num_key_heads": 1,
                         "linear_key_head_dim": 32, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
                         "full_attention_interval": 2, "rms_norm_eps": 1e-6, "vocab_size": 248320,
-                        "max_position_embeddings": 2048, "rope_parameters": {"type": "default",
+                        "max_position_embeddings": max_position_embeddings, "rope_parameters": {"type": "default",
                             "rope_theta": 10000, "partial_rotary_factor": 1.0, "mrope_section": [3, 3, 2]}}
     })
     device = mx.gpu if mx.is_available(mx.gpu) else mx.cpu
@@ -292,6 +292,59 @@ class TinyQwenTests(unittest.TestCase):
             backend.generate("x", self.images[1], 2)
         with self.assertRaises(InputBudgetError):
             backend.generate("x" * 2100, self.images[1], 16)
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
+class TinyQwenStoryTests(unittest.TestCase):
+    def test_full_window_forces_thought_and_replaces_oldest_episode(self):
+        from PIL import Image
+        from sash.protocol.action_validation import parse_output
+
+        model, processor = _tiny_components(max_position_embeddings=131072)
+        backend = AppleBackend.__new__(AppleBackend)
+        backend._setup(model, processor, history_frames=120, reasoning_history_rounds=15,
+                       force_thinking_steps=120, max_len=131072, sampling=sampling_settings(seed=42))
+        images = [Image.new("RGB", (64, 32), color) for color in ("red", "blue")]
+
+        def turn(index, *, force=False):
+            reply = backend.generate("game", images[index % 2], 512, action_only=False,
+                                     force_thought=force, observation_index=index)
+            thought, slices = parse_output(reply)
+            self.assertEqual(len(slices), 6)
+            self.assertEqual(reply.count(st.ACTION_SEP), 6)
+            return thought, reply
+
+        # Fill the episode window with real generated replies. The fixture
+        # normally chooses actions between scheduled thoughts.
+        episodes = {}
+        for index in range(15):
+            thought, reply = turn(index, force=True)
+            self.assertTrue(thought)
+            episodes[index] = reply
+        for index in range(15, 134):
+            thought, _ = turn(index)
+            self.assertFalse(thought, f"Unexpected thought at frame {index}")
+
+        # The 120th turn since the last thought uses all 135 images: fifteen
+        # episodes, 119 completed action turns and the current observation.
+        thought, reply = turn(134)
+        self.assertTrue(thought)
+        full = backend.last_reasoning_context
+        self.assertEqual(full["action_frames_before_current"], 119)
+        self.assertEqual([pair[0]["observation_index"] for pair in full["history"]], list(episodes))
+        self.assertEqual(backend._turn_prefix.observations, tuple(range(1, 136)))
+
+        del episodes[0]
+        episodes[134] = reply
+        thought, _ = turn(135)
+        self.assertFalse(thought)
+        compacted = backend.last_reasoning_context
+        self.assertEqual(compacted["action_frames_before_current"], 0)
+        self.assertEqual([(user["observation_index"], assistant["content"])
+                          for user, assistant in compacted["history"]], list(episodes.items()))
+        # Observation serials start at one. Check the vision features actually
+        # selected for inference as well as their log references.
+        self.assertEqual(backend._turn_prefix.observations, tuple(i + 1 for i in [*episodes, 135]))
 
 
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
