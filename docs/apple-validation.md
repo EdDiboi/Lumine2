@@ -66,6 +66,18 @@ Two Apple Silicon runners downloaded the official English BF16 checkpoint, verif
 
 Both returned the same six slices. Each had a relative mouse movement of +5 on the horizontal axis, with the A key held in the first four. The saved-image client parsed them with game input disabled. Each VM had 7.52 GB of memory, used swap and reported a recommended Metal working set of 5.01 GB. These are individual cold measurements. Use the live LAN benchmark on the 128 GB Mac to measure cold and sustained latency there. [macOS 15 log](https://github.com/EdDiboi/Lumine2/actions/runs/46994314002/job/143869436804) · [macOS 26 log](https://github.com/EdDiboi/Lumine2/actions/runs/46994314002/job/143869436553) · [Exact validation source](https://github.com/EdDiboi/Lumine2/tree/efc0bf39eda32bba905771c90c5fae5e8dc8afa9/experiment)
 
+### Original story checkpoint and long-session checks
+
+On macOS 15, all four original Lumine2 BF16 shard digests matched the release. Its complete vision encoder, including 333 trained tensors, 27 layers and the merger, processed the combat image and a riverbank frame at 1280 × 720. Each produced 880 feature vectors, each with 4,096 values. The two images took 7.22 s and 3.05 s respectively. Peak MLX allocation during this test was 1.53 GB. The deployment launcher then attempted the complete BF16 model. Metal reported a command-buffer timeout during weight loading after 21.1 s, before the service became ready. The runner had 7.52 GB of memory. This attempt produced no BF16 gameplay action. [Original BF16 job](https://github.com/EdDiboi/Lumine2/actions/runs/47016875355/job/143948419955)
+
+The complete original model converted to 4-bit ran the stock Mac service with the published story settings and the Chinese Genshin client. It became ready in 50.4 s. A 1280 × 720 combat observation produced six valid slices in 181.8 s, including a camera turn and an E press. The same service processed two consecutive riverbank frames in a fresh session in 185.7 s and 104.8 s. It returned six idle slices for each and reused 2,330 prefix tokens on the second frame. Peak MLX allocation was 6.33 GB. These three recorded observations verify the complete trained model and client at 4-bit on this 7.52 GB Mac. [Original 4-bit Metal job](https://github.com/EdDiboi/Lumine2/actions/runs/47016875355/job/143948420328)
+
+A separate Linux test used a tiny MLX model to check the published 131,072-token limit, 120-frame window and 15-episode history. Through the real client and HTTP service, 242 turns reached scheduled thoughts at turns 120 and 240. Replaying a duplicate preserved the history. A second sequence filled the episode window, replaced the oldest episodes, and compared the cached model output with independent cold inference at three turns. Maximum absolute error was 0.000000477. The permanent backend regression exercises the 135-image boundary, including the current observation, and checks which images survive the next turn. These tests measure state handling with synthetic weights. [Backend regression](../server/tests/test_apple_backend.py)
+
+On a cache hit the server now calculates multimodal rotary positions only for new tokens. With 120 image grids the median position calculation fell from 155.0 ms to 2.9 ms on Linux MLX CPU, and with 135 grids it fell from 200.5 ms to 3.3 ms. Each timing used 11 alternating repetitions and a 920-token new suffix. All 60 randomized layouts produced exactly the full calculation’s coordinates and next decode position. These timings cover one preprocessing step. To repeat on Metal, run `deploy/macos/.venv/bin/python experiment/benchmark_positions.py --device gpu`. [Benchmark](../experiment/benchmark_positions.py)
+
+On Windows Server 2025 with both Git and Windows OpenSSH installed, the PowerShell launcher selected the first SSH executable on PATH. Windows OpenSSH 9.5p2 forwarded a saved-image request to the token-authenticated test service. The client received six W slices for a blue image. After a forced disconnect the local port closed, the launcher reconnected on the same port, and the client received six D slices for a red image. The test confirmed that the tunnel process and listener closed on shutdown. It used a disposable SSH identity, a loopback SSH server and an image-dependent test model. [Native Windows tunnel job](https://github.com/EdDiboi/Lumine2/actions/runs/47018302668/job/143953290042)
+
 ### Transport benchmark
 
 The benchmark alternated the room and corridor screenshots, resized them to 1280 × 720, encoded at JPEG quality 95, and parsed every returned action. These runs used a deterministic image-dependent model and a loopback socket on each host. They measure encoding, service and protocol overhead. A live run against the Mac includes actual model latency and your network.
@@ -81,7 +93,21 @@ The workspace run averaged 127,793 JPEG bytes per turn and 5.11 Mbit/s at 5.00 c
 
 ### Reproduce the checks
 
-The fork includes two manually triggered full-checkpoint workflows under **Actions → Run workflow**. **Full English checkpoint on hosted Metal** verifies and converts Lumine2-EN and sends a saved 640 × 360 combat observation. **Original Genshin story configuration on Metal** uses the original Lumine2 checkpoint, Adaptive Thinking and a 1280 × 720 observation. It separately attempts released BF16 weights and a 4-bit conversion. The runner capacity and time limits apply to each attempt. Both workflows keep model weights on the runner and disable game input. [English workflow](../.github/workflows/full-metal-trial.yml) · [Original story workflow](../.github/workflows/original-metal-trial.yml)
+The fork includes manually triggered full-checkpoint workflows under **Actions → Run workflow**. **Full English checkpoint on hosted Metal** verifies and converts Lumine2-EN and sends a saved 640 × 360 combat observation. **Original Genshin story configuration on Metal** uses the original Lumine2 checkpoint, Adaptive Thinking and 1280 × 720 observations. Select `bf16` for the deployment launcher, `bf16-staged` for the layer-by-layer loading diagnostic, `4bit` for a local conversion, or `all`. Both workflows keep model weights on the runner, disable game input and report an error when a selected trial fails. [English workflow](../.github/workflows/full-metal-trial.yml) · [Original story workflow](../.github/workflows/original-metal-trial.yml)
+
+To repeat the stock BF16 story check on the 128 GB Mac, first complete the original checkpoint installation in the [deployment guide](genshin-lan.md#match-the-published-genshin-story-run). Run the following commands from the repository root in a fresh terminal with loopback port 18328 available. The setup commands install the test client, fetch the public images and verify their digests. The final command only uses local files, starts its own service and closes it afterward. The log includes startup time, precision, actions, per-stage latency, cache reuse and memory samples.
+
+```bash
+deploy/macos/.venv/bin/python -m pip install -e ./client
+frames="$(mktemp -d)"
+curl --fail --location --retry 3 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp -o "$frames/gi08.webp"
+(cd "$frames" && echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | shasum -a 256 -c -)
+deploy/macos/.venv/bin/python experiment/story_frames.py "$frames"
+PYTHONPATH="$PWD/server:$PWD/client" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    deploy/macos/.venv/bin/python experiment/story_trial.py "$HOME/models/Lumine2" "$frames" --precision bf16
+```
+
+A third workflow runs a stock Linux MLX CPU smoke test of the original BF16 weights with a small observation and greedy decoding. It verifies the checkpoint by digest, inspects the output-head precision and parses the action through the Windows client’s protocol code. It requests a standard disposable Ubuntu runner and provisions temporary disk swap. [Linux BF16 workflow](../.github/workflows/original-bf16-cpu.yml)
 
 For the portable checks, use a separate CPython 3.12 or 3.13 virtual environment at the repository root. Install the client and the small HTTP test service, then run the suites and the benchmark. Windows uses the same Python commands. The deployment guide includes the pinned Windows installer and live Mac benchmark command.
 
@@ -96,6 +122,7 @@ After native Mac setup, run the local model and history tests from the repositor
 
 ```bash
 (cd server && ../deploy/macos/.venv/bin/python -m unittest tests.test_apple_backend tests.test_apple_history -v)
+deploy/macos/.venv/bin/python -m unittest discover -s experiment -p 'test_*.py' -v
 deploy/macos/.venv/bin/python tests/lan/checkpoint_projection.py
 ```
 
@@ -103,7 +130,7 @@ The live Apple benchmark reports vision, language prefill and decoding times. `c
 
 ### Coverage limits
 
-The cloud workspace had four CPU cores available, a 17.18 GB memory limit and no Apple GPU. Its server suite passed 180 tests and skipped 41 requiring optional dependencies or hardware. All 19 client tests and all 19 portable LAN tests passed. GitHub's Windows runner provided an interactive test window. The installed Windows launcher also submitted a saved image through Windows PowerShell and verified all six action slices against the expected response. In the hosted validation run, the Mac reported a Metal GPU, 7.52 GB of unified memory and about 102 GB of free storage. The original BF16 weights alone occupy 19.3 GB. [Windows launcher test](https://github.com/EdDiboi/Lumine2/actions/runs/46996220031/job/143876239307) · [Native and portable CI](https://github.com/EdDiboi/Lumine2/actions/runs/46996220031)
+The cloud workspace had four CPU cores available, a 17.18 GB memory limit and no Apple GPU. The full server suite passed 181 tests and skipped 41 requiring optional dependencies or hardware. One skipped case also passed separately with the official tokenizer cached locally. All 21 client tests and all 19 portable LAN tests passed. GitHub's Windows runner provided an interactive test window. The installed Windows launcher also submitted a saved image through Windows PowerShell and verified all six action slices against the expected response. In the hosted validation run, the Mac reported a Metal GPU, 7.52 GB of unified memory and about 102 GB of free storage. The original BF16 weights alone occupy 19.3 GB. [Windows launcher test](https://github.com/EdDiboi/Lumine2/actions/runs/46996220031/job/143876239307) · [Native and portable CI](https://github.com/EdDiboi/Lumine2/actions/runs/46996220031)
 
 The two physical computers, their LAN and a signed-in Genshin session were unavailable. Cold and sustained latency with the original BF16 checkpoint on the 128 GB Mac, memory pressure over long play, control acceptance inside Genshin and actual task progression remain to be measured on that setup. The reported CUDA gameplay times in the root README apply to the upstream NVIDIA deployment.
 
