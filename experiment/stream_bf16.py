@@ -16,7 +16,6 @@ from mlx_vlm.utils import load_processor
 from PIL import Image
 
 from fetch_checkpoint import FILES, ORIGINAL_REVISION, ORIGINAL_SHARDS, verified
-from lumine2_client.model.action_protocol import NUM_CHUNK, parse_output
 from sash.apple_backend import AppleBackend, sampling_settings
 
 
@@ -193,6 +192,8 @@ class StreamedBackend(AppleBackend):
 
 
 def trial(path, screenshot):
+    from lumine2_client.model.action_protocol import NUM_CHUNK, parse_output
+
     if not mx.is_available(mx.gpu) or "gpu" not in str(mx.default_device()):
         raise RuntimeError("The original-checkpoint diagnostic requires Metal")
     for name, (size, digest) in (FILES | ORIGINAL_SHARDS).items():
