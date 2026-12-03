@@ -117,5 +117,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: python -m unittest tests.test_apple_backend -v
+      - name: Check safe checkpoint conversion and publication
+        run: python -m unittest discover -s experiment -p 'test_*.py' -v
       - name: Verify released checkpoint vision projection on both screenshots
         run: python tests/lan/checkpoint_projection.py

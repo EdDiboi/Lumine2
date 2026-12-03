@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import shutil
 import struct
+import tempfile
 
 import mlx.core as mx
 import numpy as np
@@ -53,6 +54,8 @@ def copy_exact(source, target, length):
 
 
 def convert_shard(path, dest):
+    if dest.exists() and path.samefile(dest):
+        raise ValueError(f'Output would overwrite source shard: {path}')
     with path.open('rb') as src, dest.open('w+b') as out:
         base, tensors = head(src)
         specs = {k: outputs(k, v) for k, v in tensors.items()}
@@ -109,18 +112,14 @@ def convert_shard(path, dest):
         return list(header), size, quantized, sum(len(s) == 0 for s in specs.values())
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('original', type=Path)
-    p.add_argument('destination', type=Path)
-    args = p.parse_args()
-    src, dest = args.original, args.destination
-    dest.mkdir(parents=True, exist_ok=True)
+def write_checkpoint(src, dest):
     mx.set_default_device(mx.cpu)
     index = json.loads((src / 'model.safetensors.index.json').read_text())
     assert len(index['weight_map']) == 775
     weight_map, total, quantized, draft = {}, 0, 0, 0
     for shard in sorted(set(index['weight_map'].values())):
+        if Path(shard).name != shard or not shard.endswith('.safetensors'):
+            raise ValueError(f'Invalid shard filename in checkpoint index: {shard!r}')
         print(f'Converting {shard}', flush=True)
         names, size, count, dropped = convert_shard(src / shard, dest / shard)
         assert not weight_map.keys() & set(names)
@@ -137,6 +136,28 @@ def main():
     (dest / 'config.json').write_text(json.dumps(config))
     (dest / 'model.safetensors.index.json').write_text(json.dumps(dict(metadata=dict(total_size=total), weight_map=weight_map)))
     print(f'Full official inference weights: {total:,} bytes, {len(weight_map)} output tensors, {quantized} matrices in 4-bit affine groups of 64. Omitted {draft} CUDA draft tensors.', flush=True)
+
+
+def convert_checkpoint(src, dest):
+    if dest.exists() and src.samefile(dest):
+        raise ValueError('The source and destination must be different directories.')
+    if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
+        raise ValueError('The destination must be a new or empty directory.')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # POSIX rename publishes the whole checkpoint and rejects a populated destination,
+    # including one a concurrent conversion finished while these shards were written.
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temporary:
+        staging = Path(temporary)
+        write_checkpoint(src, staging)
+        staging.rename(dest)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('original', type=Path)
+    p.add_argument('destination', type=Path, help='New or empty output directory')
+    args = p.parse_args()
+    convert_checkpoint(args.original, args.destination)
 
 
 if __name__ == '__main__':
