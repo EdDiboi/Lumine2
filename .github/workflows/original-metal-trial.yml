@@ -1,0 +1,80 @@
+name: Original Genshin story configuration on Metal
+on:
+  workflow_dispatch:
+    inputs:
+      precision:
+        description: Checkpoint loading trial
+        type: choice
+        default: all
+        options: [all, bf16, bf16-staged, 4bit]
+permissions:
+  contents: read
+jobs:
+  original:
+    name: Original model on macOS 15 (${{ matrix.precision }})
+    runs-on: macos-15
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        precision: ${{ fromJSON(inputs.precision == 'all' && '["bf16", "bf16-staged", "4bit"]' || format('["{0}"]', inputs.precision)) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUNBUFFERED: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Install deployment and inspect standard hosted Metal capacity
+        run: |
+          sysctl hw.model hw.memsize
+          df -h .
+          PYTHON=python bash deploy/macos/setup.sh
+          deploy/macos/.venv/bin/python -m pip install -e ./client
+          deploy/macos/.venv/bin/python -m pip check
+          deploy/macos/.venv/bin/python -c 'import mlx.core as mx; print(mx.device_info()); print(mx.default_device())'
+          echo "$PWD/deploy/macos/.venv/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$PWD/server:$PWD/client" >> "$GITHUB_ENV"
+      - name: Fetch and verify original BF16 source shards and metadata
+        timeout-minutes: 12
+        run: python experiment/fetch_checkpoint.py --original "$RUNNER_TEMP/source"
+      - name: Get digest-verified Chinese Genshin combat image and consecutive dataset frames
+        timeout-minutes: 4
+        run: |
+          mkdir -p "$RUNNER_TEMP/frames"
+          curl --fail --location --retry 3 --max-time 60 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp --output "$RUNNER_TEMP/frames/gi08.webp"
+          (cd "$RUNNER_TEMP/frames" && echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | shasum -a 256 -c -)
+          python experiment/story_frames.py "$RUNNER_TEMP/frames"
+      - name: Exercise the original BF16 vision tower at 720p before testing full server
+        if: matrix.precision == 'bf16'
+        id: vision
+        timeout-minutes: 6
+        continue-on-error: true
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: python experiment/story_vision.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames/gi08.webp" "$RUNNER_TEMP/frames/river-0.png"
+      - name: Launch stock BF16 server, check health, run production client and consecutive frames
+        if: matrix.precision == 'bf16'
+        timeout-minutes: 53
+        run: python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16
+      - name: Check original vision test result
+        if: always() && matrix.precision == 'bf16'
+        run: test "${{ steps.vision.outcome }}" = success
+      - name: Convert original weights to 4-bit affine on CPU
+        if: matrix.precision == '4bit'
+        timeout-minutes: 10
+        run: python experiment/quantize_checkpoint.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/affine4"
+      - name: Launch production server with converted weights, run Chinese client and consecutive frames
+        if: matrix.precision == '4bit'
+        timeout-minutes: 53
+        run: python experiment/story_trial.py "$RUNNER_TEMP/affine4" "$RUNNER_TEMP/frames" --precision 4bit
+      - name: Diagnose BF16 with mlx-vlm's documented per-layer load observer
+        if: matrix.precision == 'bf16-staged'
+        timeout-minutes: 53
+        run: python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16 --staged --load-seconds 300

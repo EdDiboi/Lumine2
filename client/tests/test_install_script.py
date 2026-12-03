@@ -21,7 +21,7 @@ class PowerShellInstallerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name) / "Lumine space's 中文"
+        self.root = Path(self.tmp.name).resolve() / "Lumine space's 中文"
         self.client = self.root / 'client'
         self.client.mkdir(parents=True)
         shutil.copy2(ROOT / 'client/install.ps1', self.client / 'install.ps1')
@@ -51,7 +51,7 @@ foreach ($name in @('UV_PYTHON_INSTALL_DIR', 'UV_CACHE_DIR', 'PIP_CACHE_DIR', 'T
     $oldStorage[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
-    & "$env:TEST_ROOT/client/install.ps1"
+    & "$env:TEST_ROOT/client/install.ps1" -GenshinLan:($env:TEST_GENSHIN_LAN -eq '1')
 } finally {
     if ($env:MODEL_API_URL -ne $oldApi) { throw 'API environment was not restored' }
     if ((Get-Location).Path -ne $oldLocation) { throw 'Working directory was not restored' }
@@ -84,6 +84,17 @@ try {
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(self.calls()), 1)
         self.assertNotIn('Client installation complete', result.stdout)
+
+    def test_lan_install_uses_platform_pins_and_checks_dependencies(self):
+        result = self.run_ps(TEST_GENSHIN_LAN='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [c['args'] for c in self.calls()]
+        install = next(args for args in calls if '--constraint' in args)
+        pins = Path(install[install.index('--constraint') + 1])
+        self.assertEqual(pins.resolve(), self.root / 'deploy/windows/requirements.txt')
+        self.assertIn('--only-binary=:all:', install)
+        self.assertEqual(install[-2:], ['-e', str(self.client)])
+        self.assertIn(['-m', 'pip', 'check'], calls)
 
     def test_first_install_creates_its_own_environment_with_uv(self):
         shutil.rmtree(self.client / '.venv')

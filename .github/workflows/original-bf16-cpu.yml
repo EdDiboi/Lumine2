@@ -1,0 +1,73 @@
+name: Original BF16 Genshin observation on Linux CPU
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  original:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      PYTHONUNBUFFERED: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      OPENBLAS_NUM_THREADS: '4'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Provision temporary swap and model storage on the hosted VM
+        shell: bash
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          free -h
+          df -h "$RUNNER_TEMP"
+          # Reserve 24 GiB of total swap and 24 GiB for weights and Python.
+          existing=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+          extra=$((24 * 1024 * 1024 - existing))
+          if (( extra < 0 )); then extra=0; fi
+          required=$((extra + 24 * 1024 * 1024))
+          available() { df -Pk "$RUNNER_TEMP" | awk 'END {print $4}'; }
+          for preinstalled in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL; do
+            if (( $(available) >= required )); then break; fi
+            sudo rm -rf -- "$preinstalled"
+          done
+          (( $(available) >= required ))
+          if (( extra > 0 )); then
+            swapfile="$RUNNER_TEMP/lumine-bf16.swap"
+            sudo install -m 600 /dev/null "$swapfile"
+            sudo fallocate -l "$((extra * 1024))" "$swapfile"
+            sudo mkswap "$swapfile"
+            sudo swapon "$swapfile"
+          fi
+          free -h
+          df -h "$RUNNER_TEMP"
+      - name: Install the deployment model stack with the matching MLX CPU wheel
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir 'mlx[cpu]==0.32.5' -r deploy/macos/requirements.in -c deploy/macos/requirements.txt
+          python -m pip check
+          python -c 'import mlx.core as mx; print(mx.default_device()); print((mx.ones((2, 2), dtype=mx.bfloat16) @ mx.ones((2, 2), dtype=mx.bfloat16)).tolist())'
+      - name: Fetch verified original checkpoint and combat image
+        timeout-minutes: 15
+        run: |
+          python experiment/fetch_checkpoint.py --original "$RUNNER_TEMP/original"
+          curl --fail --location --retry 3 --max-time 90 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp --output "$RUNNER_TEMP/gi08.webp"
+          (cd "$RUNNER_TEMP" && echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | sha256sum --check)
+      - name: Load the full BF16 checkpoint, generate locally and parse six slices
+        timeout-minutes: 75
+        env:
+          PYTHONPATH: server:client
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: |
+          vmstat -w 30 &
+          monitor=$!
+          trap 'kill "$monitor" || true' EXIT
+          /usr/bin/time -v python experiment/original_bf16_cpu.py "$RUNNER_TEMP/original" "$RUNNER_TEMP/gi08.webp"

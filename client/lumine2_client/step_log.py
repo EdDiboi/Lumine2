@@ -1,5 +1,6 @@
 """Bounded background JSONL logging; wall times use the local timezone with its UTC offset."""
 
+import base64
 from datetime import datetime
 import json
 import queue
@@ -14,6 +15,8 @@ def wall_time(timestamp):
 
 def format_record(record, step, action_observation_index):
     row = {key: value for key, value in record.items() if not key.endswith("_monotonic")}
+    if isinstance(row.get("processed_frame"), bytes):
+        row["processed_frame"] = base64.b64encode(row["processed_frame"]).decode("ascii")
     row.update(step=step, executed_action_observation_index=action_observation_index,
                log_timezone=datetime.now().astimezone().isoformat()[-6:])
     for key, value in list(row.items()):

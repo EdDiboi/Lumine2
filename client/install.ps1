@@ -3,7 +3,7 @@
 # 流程：准备 Python 环境 → 安装客户端 → 检查启动入口。
 # Steps: prepare Python → install Client → check the entry point.
 [CmdletBinding()]
-param()
+param([switch]$GenshinLan)
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Run client/install.ps1 in Windows PowerShell.' }
 
@@ -72,8 +72,15 @@ try {
     # 在 client/.venv 安装依赖与本地包；任一命令失败即停止，修复后可重新运行。
     # Install dependencies and the local package in client/.venv; stop on failure and allow a rerun.
     Write-Host '[2/3] 安装客户端 / Installing the client'
+    $installArgs = @('-m', 'pip', 'install')
+    if ($GenshinLan) {
+        Invoke-Checked $clientPython @('-c', "import platform, sys; assert sys.version_info[:2] == (3, 13) and platform.machine().lower() in ('amd64', 'x86_64'), 'The pinned LAN environment needs x64 CPython 3.13. Move the existing client/.venv aside and rerun setup.'")
+        $pins = Join-Path $PSScriptRoot '..\deploy\windows\requirements.txt'
+        $installArgs += @('--constraint', $pins, '--only-binary=:all:')
+    }
     Invoke-Checked $clientPython @('-m', 'pip', 'install', '--upgrade', 'pip')
-    Invoke-Checked $clientPython @('-m', 'pip', 'install', '-e', $PSScriptRoot)
+    Invoke-Checked $clientPython ($installArgs + @('-e', $PSScriptRoot))
+    if ($GenshinLan) { Invoke-Checked $clientPython @('-m', 'pip', 'check') }
     # 3/3 · 检查启动入口 / Check the entry point
     # 验证客户端可显示帮助；成功后先启动服务端，再按根 README「快速开始 › 3. 安装 Client 并运行游戏测试」运行 Python 命令。
     # Verify client help; then start Server and follow the Python command in root README "Quick Start › 3. Install Client and Run a Game Test".

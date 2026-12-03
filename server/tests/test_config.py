@@ -87,6 +87,11 @@ class GetterTests(unittest.TestCase):
     def test_snapshot_covers_every_setting(self):
         self.assertEqual(set(config.snapshot({})), set(config.BY_NAME))
 
+    def test_apple_bearer_is_excluded_from_settings_snapshot(self):
+        environ = {"MODEL_API_KEY": "test-credential"}
+        self.assertEqual(config.model_api_key(environ), "test-credential")
+        self.assertNotIn("MODEL_API_KEY", config.snapshot(environ))
+
 
 class RegistryTests(unittest.TestCase):
     def test_reference_doc_is_generated_from_the_registry(self):

@@ -7,7 +7,9 @@ Real-time inference and an OpenAI-compatible API for Lumine 2, built on Qwen3.5-
 
 <a id="deployment"></a>
 
-**Requirements:** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090 (SM120) / H100 (SM90); other GPUs are not guaranteed.
+For a Mac running local inference and a separate Windows game PC, use the [Apple Silicon setup](../docs/genshin-lan.md). The following instructions describe the CUDA server.
+
+**CUDA requirements:** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090 (SM120) / H100 (SM90); other GPUs are not guaranteed.
 
 <details>
 <summary>Deployment: local WSL2 or a separate Linux server</summary>

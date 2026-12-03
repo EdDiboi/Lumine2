@@ -1,0 +1,48 @@
+name: Full English checkpoint on hosted Metal
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metal:
+    name: Full checkpoint on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      PYTHONUNBUFFERED: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Inspect hosted capacity and install deployment versions
+        run: |
+          sysctl hw.model hw.memsize
+          df -h .
+          PYTHON="$(command -v python)" bash deploy/macos/setup.sh
+          deploy/macos/.venv/bin/python -m pip install -e ./client
+          deploy/macos/.venv/bin/python -m pip check
+          echo "$GITHUB_WORKSPACE/deploy/macos/.venv/bin" >> "$GITHUB_PATH"
+      - name: Download and verify the Genshin combat screenshot
+        run: |
+          curl --fail --location --retry 3 --max-time 60 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp --output "$RUNNER_TEMP/gi08.webp"
+          cd "$RUNNER_TEMP"
+          echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | shasum -a 256 -c -
+      - name: Download and verify original released English checkpoint
+        timeout-minutes: 12
+        run: python experiment/fetch_checkpoint.py "$RUNNER_TEMP/source"
+      - name: Convert complete vision and language weights from BF16 to 4-bit in bounded memory
+        timeout-minutes: 10
+        run: python experiment/quantize_checkpoint.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/affine4"
+      - name: Exercise real Genshin client and Metal inference service on a 640 by 360 Genshin combat observation
+        timeout-minutes: 20
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: python -u experiment/full_metal_turn.py "$RUNNER_TEMP/affine4" --screenshot "$RUNNER_TEMP/gi08.webp"

@@ -9,6 +9,15 @@ import re
 OBS_FPS = 5
 ACTION_FPS = 30
 NUM_CHUNK = ACTION_FPS // OBS_FPS
+FRAME_HEIGHTS = (360, 540, 720)
+DEFAULT_FRAME_HEIGHT = 720
+
+
+def frame_dimensions(height):
+    """Return the encoded observation size in pixels, preserving the training aspect ratio."""
+    if type(height) is not int or height not in FRAME_HEIGHTS:
+        raise ValueError(f"Frame height must be one of {FRAME_HEIGHTS}")
+    return height * 16 // 9, height
 
 
 def empty_action_batch():
