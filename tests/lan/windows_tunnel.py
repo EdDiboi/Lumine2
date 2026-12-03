@@ -12,6 +12,9 @@ import tempfile
 from urllib.parse import urlsplit
 
 import asyncssh
+import ntsecuritycon
+import win32api
+import win32security
 from PIL import Image
 
 from support import ColorModel, ROOT, fixture_app, serve
@@ -25,9 +28,13 @@ def ssh_config(directory, port, host_key, client_key):
     # Native OpenSSH locates the user's profile through Windows. Never overwrite
     # an existing config or use a real key, agent or known-hosts database.
     identity = directory / "identity"
+    identity.touch(exist_ok=False)
+    user_sid, _, _ = win32security.LookupAccountName(None, win32api.GetUserName())
+    acl = win32security.ACL()
+    acl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, user_sid)
+    flags = win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION
+    win32security.SetNamedSecurityInfo(str(identity), win32security.SE_FILE_OBJECT, flags, None, None, acl, None)
     client_key.write_private_key(identity)
-    user = subprocess.check_output(["whoami.exe"], text=True).strip()
-    subprocess.run(["icacls.exe", identity, "/inheritance:r", "/grant:r", f"{user}:(F)"], check=True)
     hosts = directory / "known_hosts"
     hosts.write_bytes(f"[{LOOPBACK}]:{port} ".encode() + host_key.export_public_key())
     config = Path.home() / ".ssh" / "config"
