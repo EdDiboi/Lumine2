@@ -229,7 +229,14 @@ if len(BY_NAME) != len(SETTINGS):
 
 def model_api_key(environ=None) -> str | None:
     """Read the Apple service's credential separately from publishable settings."""
-    return (os.environ if environ is None else environ).get("MODEL_API_KEY")
+    env = os.environ if environ is None else environ
+    key = env.get("MODEL_API_KEY")
+    key_file = env.get("MODEL_API_KEY_FILE")
+    if not key and key_file:
+        key = Path(key_file).read_text(encoding="utf-8-sig").strip()
+        if not key:
+            raise ValueError("MODEL_API_KEY_FILE is empty")
+    return key
 
 
 def _raw(name: str, environ) -> str | None:

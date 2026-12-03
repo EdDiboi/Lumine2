@@ -37,20 +37,34 @@ class LauncherTests(unittest.TestCase):
         scripts = self.deploy / "macos"
         scripts.mkdir()
         shutil.copy(ROOT / "deploy/macos/start.sh", scripts)
+        (self.repo / "server").symlink_to(ROOT / "server", target_is_directory=True)
         self.shim(scripts / ".venv/bin/python", """
 import json, os, sys
-print(json.dumps([sys.argv[1:], os.environ["HF_HUB_OFFLINE"], os.environ["MODEL_API_KEY"]]))
+from sash.config import model_api_key
+print(json.dumps([sys.argv[1:], os.environ["HF_HUB_OFFLINE"], model_api_key()]))
 """)
         key = self.repo / "token"
-        key.write_text("test-credential\n")
+        key.write_text("\ufeff \ttest-credential\r\n", encoding="utf-8")
         self.env.pop("MODEL_API_KEY", None)
         self.env.update(MODEL_API_KEY_FILE=str(key), LUMINE_MODEL_PATH="Local weights")
-        result = self.run_command(["bash", "deploy/macos/start.sh", "--port", "8999"])
+        command = ["bash", "deploy/macos/start.sh", "--port", "8999"]
+        result = self.run_command(command)
         self.assertEqual(result.returncode, 0, result.stderr)
         args, offline, api_key = json.loads(result.stdout)
         self.assertEqual(args, ["-P", "-m", "sash.apple_server", "--model-path", "Local weights",
                                 "--port", "8999"])
         self.assertEqual((offline, api_key), ("1", "test-credential"))
+        for contents in ("\n", " \t\r\n"):
+            with self.subTest(contents=contents):
+                key.write_text(contents, encoding="utf-8")
+                result = self.run_command(command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("MODEL_API_KEY_FILE is empty", result.stderr)
+        key.unlink()
+        self.env["MODEL_API_KEY"] = "explicit-test-key"
+        result = self.run_command(command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[2], "explicit-test-key")
 
     @unittest.skipUnless(PWSH, "Requires PowerShell")
     def test_windows_launches_configured_game_or_saved_image(self):

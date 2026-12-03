@@ -412,7 +412,10 @@ def main(argv=None):
         parser.error("--host must be localhost or a numeric IP address")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be from 1 to 65535")
-    api_key = model_api_key()
+    try:
+        api_key = model_api_key()
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     if api_key and (not api_key.isascii() or not api_key.isprintable() or any(c.isspace() for c in api_key)):
         parser.error("MODEL_API_KEY must contain printable ASCII characters without whitespace")
     if bool(args.tls_certfile) != bool(args.tls_keyfile):
