@@ -6,7 +6,7 @@ on:
         description: Checkpoint loading trial
         type: choice
         default: all
-        options: [all, bf16, bf16-staged, bf16-health, 4bit]
+        options: [all, bf16, bf16-staged, bf16-health, bf16-smoke, 4bit]
 permissions:
   contents: read
 jobs:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        precision: ${{ fromJSON(inputs.precision == 'all' && '["bf16", "bf16-staged", "bf16-health", "4bit"]' || format('["{0}"]', inputs.precision)) }}
+        precision: ${{ fromJSON(inputs.precision == 'all' && '["bf16", "bf16-staged", "bf16-health", "bf16-smoke", "4bit"]' || format('["{0}"]', inputs.precision)) }}
     defaults:
       run:
         shell: bash
@@ -43,14 +43,17 @@ jobs:
       - name: Fetch and verify original BF16 source shards and metadata
         timeout-minutes: 12
         run: python experiment/fetch_checkpoint.py --original "$RUNNER_TEMP/source"
-      - name: Get digest-verified Chinese Genshin combat image and consecutive dataset frames
+      - name: Get digest-verified Chinese Genshin combat image
         if: matrix.precision != 'bf16-health'
         timeout-minutes: 4
         run: |
           mkdir -p "$RUNNER_TEMP/frames"
           curl --fail --location --retry 3 --max-time 60 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp --output "$RUNNER_TEMP/frames/gi08.webp"
           (cd "$RUNNER_TEMP/frames" && echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | shasum -a 256 -c -)
-          python experiment/story_frames.py "$RUNNER_TEMP/frames"
+      - name: Decode consecutive Genshin dataset frames
+        if: matrix.precision != 'bf16-health' && matrix.precision != 'bf16-smoke'
+        timeout-minutes: 4
+        run: python experiment/story_frames.py "$RUNNER_TEMP/frames"
       - name: Exercise the original BF16 vision tower at 720p before testing full server
         if: matrix.precision == 'bf16'
         id: vision
@@ -85,3 +88,7 @@ jobs:
         run: |
           bash deploy/macos/start.sh --help | grep -F -- '--checkpoint-loading {auto,layerwise,eager}'
           python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16 --health-only --load-seconds 600
+      - name: Request one small combat action through the resident BF16 Metal service
+        if: matrix.precision == 'bf16-smoke'
+        timeout-minutes: 27
+        run: python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16 --smoke --load-seconds 600 --turn-seconds 900
