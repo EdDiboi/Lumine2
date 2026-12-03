@@ -75,6 +75,36 @@ def replay(paths):
                   slices=slices, timing=timing), ensure_ascii=False), flush=True)
 
 
+def resident_smoke(path):
+    from hashlib import sha256
+    from io import BytesIO
+    from PIL import Image
+    from lumine2_client.model.action_protocol import parse_output
+    from lumine2_client.model.client import make_model_client
+
+    with Image.open(path) as source:
+        image = source.convert("RGB").resize((64, 32), Image.Resampling.LANCZOS)
+    encoded = BytesIO()
+    image.save(encoded, format="JPEG", quality=95)
+    jpeg = encoded.getvalue()
+    prompt = "请继续游玩原神。"
+    with make_model_client(URL) as client:
+        client.check_server_config()
+        assert client.raw_frames and client.max_tokens == 16 and not client.reasoning_history
+        client.reset(system=prompt)
+        assert client.session_id
+        print("Session reset succeeded; submitting one 64 x 32 JPEG",
+              json.dumps(dict(bytes=len(jpeg), sha256=sha256(jpeg).hexdigest(),
+                              prompt=prompt, max_tokens=client.max_tokens), ensure_ascii=False), flush=True)
+        start = time.monotonic()
+        reply = client.complete_frame(jpeg, {"role": "system", "content": prompt}, observation_index=0)
+        thought, slices = parse_output(reply)
+        timing = client.last_request_timing["server_timing"]
+        assert not thought and len(slices) == 6 and 0 < timing["output_tokens"] <= client.max_tokens
+        print("Resident BF16 action", json.dumps(dict(seconds=time.monotonic() - start, raw=reply,
+              slices=slices, timing=timing), ensure_ascii=False), flush=True)
+
+
 def terminate(proc):
     if proc.poll() is not None:
         return
@@ -88,17 +118,22 @@ def terminate(proc):
 
 def trial(args):
     env = dict(os.environ, MODEL_FRAME_TIMEOUT=str(args.turn_seconds), PYTHONUNBUFFERED="1",
-               MODEL_MAX_TOKENS="512")
+               MODEL_MAX_TOKENS="16" if args.smoke else "512")
     started = time.monotonic()
     next_report = started
     with ExitStack() as cleanup:
         launcher = ["bash", str(ROOT / "deploy/macos/start.sh")]
         if args.checkpoint_loading:
             launcher.extend(["--checkpoint-loading", args.checkpoint_loading])
-        server = subprocess.Popen([*launcher,
-                "--model-path", str(args.model_path.resolve()), "--port", "18328", "--reasoning",
-                "--max-len", "131072", "--history-frames", "120", "--reasoning-history-rounds", "15",
-                "--force-thinking-steps", "120", "--seed", "42"], env=env)
+        mode = ["--reasoning", "--max-len", "131072", "--history-frames", "120",
+                "--reasoning-history-rounds", "15", "--force-thinking-steps", "120"]
+        expected = EXPECTED
+        if args.smoke:
+            mode = ["--action-temperature", "0"]
+            expected = dict(EXPECTED, reasoning=False, max_len=8192, action_window_frames=2,
+                            reasoning_history_rounds=0, force_thinking_steps=0, action_temperature=0)
+        server = subprocess.Popen([*launcher, "--model-path", str(args.model_path.resolve()), "--port", "18328",
+                                   *mode, "--seed", "42"], env=env)
         cleanup.callback(terminate, server)
         process = psutil.Process(server.pid)
 
@@ -107,9 +142,15 @@ def trial(args):
             now = time.monotonic()
             if now >= next_report:
                 rss = process.memory_info().rss if server.poll() is None else None
-                print("Host sample", json.dumps(dict(stage=stage, elapsed=round(now - started, 1),
-                      server_rss=rss, available=psutil.virtual_memory().available,
-                      swap_used=psutil.swap_memory().used)), flush=True)
+                sample = dict(stage=stage, elapsed=round(now - started, 1), server_rss=rss,
+                              available=psutil.virtual_memory().available, swap_used=psutil.swap_memory().used)
+                if stage == "smoke-turn":
+                    try:
+                        with urlopen(URL + "/health", timeout=1) as response:
+                            sample["server_busy"] = json.load(response)["busy"]
+                    except OSError:
+                        sample["server_busy"] = None
+                print("Host sample", json.dumps(sample), flush=True)
                 next_report = now + 10
             if server.poll() is not None:
                 raise RuntimeError(f"Service exited in {stage} after {now - started:.1f}s with code {server.returncode}")
@@ -125,7 +166,7 @@ def trial(args):
             except OSError:
                 time.sleep(1)
         print("Server ready", round(time.monotonic() - started, 2), json.dumps(health), flush=True)
-        assert {k: health.get(k) for k in EXPECTED} == EXPECTED, health
+        assert {k: health.get(k) for k in expected} == expected, health
         runtime = health["runtime"]
         assert runtime["framework"] == "MLX" and "gpu" in runtime["device"]
         if args.precision == "bf16":
@@ -144,6 +185,8 @@ def trial(args):
             return
         images = args.frames.resolve()
         stages = [("saved", [images / "gi08.webp"]), ("replay", [images / "river-0.png", images / "river-12.png"])]
+        if args.smoke:
+            stages = [("smoke-turn", [images / "gi08.webp"])]
         for name, files in stages:
             cmd = [sys.executable, str(Path(__file__).resolve()), name, *map(str, files)]
             proc = subprocess.Popen(cmd, env=env)
@@ -159,6 +202,8 @@ def trial(args):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "saved":
         saved_cli(Path(sys.argv[2]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "smoke-turn":
+        resident_smoke(Path(sys.argv[2]))
     elif len(sys.argv) > 1 and sys.argv[1] == "replay":
         replay([Path(value) for value in sys.argv[2:]])
     else:
@@ -170,7 +215,9 @@ if __name__ == "__main__":
         loading.add_argument("--checkpoint-loading", choices=["auto", "layerwise", "eager"])
         loading.add_argument("--staged", dest="checkpoint_loading", action="store_const", const="layerwise",
                              help="Alias for --checkpoint-loading layerwise")
-        parser.add_argument("--health-only", action="store_true", help="Validate model startup and reset a client session")
+        trial_mode = parser.add_mutually_exclusive_group()
+        trial_mode.add_argument("--smoke", action="store_true", help="Run one 64 x 32 greedy Instant frame")
+        trial_mode.add_argument("--health-only", action="store_true", help="Validate model startup and reset a client session")
         parser.add_argument("--load-seconds", type=int, default=300)
         parser.add_argument("--turn-seconds", type=int, default=900)
         trial(parser.parse_args())
