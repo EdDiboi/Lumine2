@@ -58,6 +58,13 @@ jobs:
         with:
           name: loopback-${{ matrix.os }}
           path: loopback.json
+      - name: Verify the Windows SSH tunnel and reconnect with saved images
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install asyncssh==2.24.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/lan/windows_tunnel.py
       - name: Exercise Windows capture and input on an owned window
         if: runner.os == 'Windows'
         shell: pwsh
