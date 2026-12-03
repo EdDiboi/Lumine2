@@ -1,15 +1,29 @@
-"""Compare disk-backed execution with the stock backend on a small HF-layout BF16 model."""
+"""Compare streamed and resident inference on a tiny HF-layout BF16 checkpoint.
+
+Run the self-contained suite from the repository root with the MLX environment:
+    python -m unittest discover -s experiment -p 'test_*.py' -v
+
+To repeat the comparison with the original tokenizer and processor, point this
+command at the local Lumine2 metadata directory (no weight shards required):
+    HF_HUB_OFFLINE=1 python experiment/test_stream_bf16.py --from-metadata /path/to/Lumine2
+"""
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
 import shutil
+import sys
 from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
 from mlx_vlm.models.qwen3_5 import Model, ModelConfig
 from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 from stream_bf16 import StreamedBackend
 from sash.apple_backend import AppleBackend
 
@@ -36,6 +50,10 @@ def write_tiny_checkpoint(metadata, destination):
     mx.set_default_device(mx.cpu)
     mx.random.seed(42)
     model = Model(ModelConfig.from_dict(config))
+    write_hf_weights(model, destination)
+
+
+def write_hf_weights(model, destination):
     weights = {}
     for name, tensor in tree_flatten(model.parameters()):
         name = (name.replace("language_model.model.", "model.language_model.")
@@ -75,6 +93,23 @@ def compare(path):
         assert mx.array_equal(stock, disk).item(), mx.max(mx.abs(stock - disk)).item()
     assert streamed.full_head_difference == 0, streamed.full_head_difference
     print(f"{len(runs[0][1])} exact per-token logit matches, identical dense head and action: {runs[0][0]}")
+
+
+class StreamedParityTests(unittest.TestCase):
+    def test_resident_and_streamed_logits_match(self):
+        from tests.test_apple_backend import _tiny_components
+
+        model, processor = _tiny_components(max_position_embeddings=8192)
+        # The test helper adds a bias for reasoning tests. The original LM head
+        # and its streamed projection are both bias-free.
+        del model.language_model.lm_head.bias
+        with TemporaryDirectory(prefix="lumine-stream-parity-") as temp:
+            path = Path(temp)
+            (path / "config.json").write_text(json.dumps(asdict(model.config)))
+            write_hf_weights(model, path)
+            with patch("mlx_vlm.utils.load_processor", return_value=processor), \
+                    patch("stream_bf16.load_processor", return_value=processor):
+                compare(path)
 
 
 if __name__ == "__main__":
