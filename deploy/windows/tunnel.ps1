@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$ssh = (Get-Command ssh.exe -CommandType Application).Source
+$ssh = (Get-Command ssh.exe -CommandType Application | Select-Object -First 1).Source
 $sshArgs = @(
     '-N', '-T',
     '-o', 'BatchMode=yes',

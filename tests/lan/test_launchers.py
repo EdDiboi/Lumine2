@@ -94,7 +94,9 @@ with log.open("a") as out:
     out.write(json.dumps(sys.argv[1:]) + "\\n")
 sys.exit(130 if retry else 255)
 """)
-        self.env["PATH"] = str(ssh.parent) + os.pathsep + self.env["PATH"]
+        second = self.repo / "other-bin/ssh.exe"
+        self.shim(second, "raise SystemExit(130)\n")
+        self.env["PATH"] = os.pathsep.join((str(ssh.parent), str(second.parent), self.env["PATH"]))
         result = self.run_command([PWSH, "-NoProfile", "-File", str(ROOT / "deploy/windows/tunnel.ps1"),
                                    "-MacHost", "192.168.1.40", "-MacUser", "test",
                                    "-LocalPort", "8800", "-ModelPort", "8001"])
