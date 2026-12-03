@@ -1,0 +1,49 @@
+name: Stream original BF16 layers on hosted Metal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  streamed-bf16:
+    runs-on: macos-15
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUNBUFFERED: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Install the deployment environment and inspect Metal capacity
+        run: |
+          sysctl hw.model hw.memsize
+          df -h "$RUNNER_TEMP"
+          PYTHON=python bash deploy/macos/setup.sh
+          deploy/macos/.venv/bin/python -m pip install -e ./client
+          deploy/macos/.venv/bin/python -m pip check
+          deploy/macos/.venv/bin/python -c 'import mlx.core as mx; print(mx.device_info()); print(mx.default_device())'
+          echo "$GITHUB_WORKSPACE/deploy/macos/.venv/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$GITHUB_WORKSPACE/server:$GITHUB_WORKSPACE/client" >> "$GITHUB_ENV"
+      - name: Fetch and verify the original Genshin checkpoint
+        timeout-minutes: 12
+        run: python experiment/fetch_checkpoint.py --original "$RUNNER_TEMP/source"
+      - name: Verify the Chinese Genshin combat screenshot
+        run: |
+          curl --fail --location --retry 3 --max-time 60 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp --output "$RUNNER_TEMP/gi08.webp"
+          cd "$RUNNER_TEMP"
+          echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | shasum -a 256 -c -
+      - name: Run a 64 by 32 Genshin observation with streamed BF16 layers
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: python experiment/stream_bf16.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/gi08.webp"

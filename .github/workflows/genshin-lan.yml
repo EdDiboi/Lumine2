@@ -117,7 +117,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: python -m unittest tests.test_apple_backend -v
-      - name: Check safe checkpoint conversion and publication
+      - name: Check conversion safety and compare streamed BF16 inference with resident weights
         run: python -m unittest discover -s experiment -p 'test_*.py' -v
       - name: Compare cached and full multimodal positions on long 720p histories
         run: python experiment/benchmark_positions.py --device gpu --repeats 5

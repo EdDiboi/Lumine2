@@ -380,6 +380,8 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", required=True)
+    parser.add_argument("--checkpoint-loading", choices=("auto", "layerwise", "eager"), default="auto",
+                        help="Auto evaluates dense checkpoint layers individually and quantized checkpoints together.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--tls-certfile")
@@ -442,7 +444,7 @@ def main(argv=None):
         from sash.apple_backend import AppleBackend
         return AppleBackend(args.model_path, args.history_frames, reasoning_history_rounds=rounds,
                             force_thinking_steps=force_steps, max_len=args.max_len, history_trim=args.history_trim,
-                            **sampling)
+                            checkpoint_loading=args.checkpoint_loading, **sampling)
 
     app = create_app(backend_factory=load_backend, api_key=api_key, history_frames=args.history_frames,
                      reasoning=args.reasoning, reasoning_history_rounds=rounds, force_thinking_steps=force_steps,
