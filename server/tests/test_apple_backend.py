@@ -18,7 +18,7 @@ from sash.protocol.action_only import ActionOnlyViolation
 
 class PrefixTests(unittest.TestCase):
     def test_equal_tokens_with_different_frames(self):
-        prefix = _Prefix([1, st.IMAGE_PAD_ID, 2], (1,), [])
+        prefix = _Prefix([1, st.IMAGE_PAD_ID, 2], (1,), [], next_position=3)
         self.assertTrue(prefix.matches([1, st.IMAGE_PAD_ID, 2, 3], (1, 2)))
         self.assertFalse(prefix.matches([1, st.IMAGE_PAD_ID, 2, 3], (2, 3)))
         self.assertFalse(prefix.matches([1, st.IMAGE_PAD_ID, 4, 3], (1, 2)))
@@ -192,33 +192,39 @@ class TinyQwenTests(unittest.TestCase):
         from sash.protocol.action_validation import parse_output
 
         mx, backend = self.mx, self.backend
-        records = []
-        decode = backend._decode
-
-        def capture(hidden, *args):
-            records.append(hidden)
-            return decode(hidden, *args)
-
-        with patch.object(backend, "_decode", side_effect=capture), patch.object(
-                backend, "_resume", wraps=backend._resume) as resume:
-            for step, image in enumerate(self.images):
-                history = backend.history.entries("x")
-                frames = [*self.images[step - len(history):step], image]
+        images = [self.images[0], self.images[1].resize((32, 64)),
+                  self.images[2].resize((64, 64)), self.images[0].resize((96, 64))]
+        # The first reply includes a thought and has more decoded tokens than
+        # the subsequent actions. It remains in context across the final slide.
+        frame_indices = [[0], [0, 1], [0, 1, 2], [0, 2, 3]]
+        with (patch.object(backend, "_decode", wraps=backend._decode) as decode,
+              patch.object(backend, "_prefill", wraps=backend._prefill) as prefill,
+              patch.object(backend, "_positions", wraps=backend._positions) as positions):
+            for step, indices in enumerate(frame_indices):
+                frames = [images[i] for i in indices]
                 with patch.object(backend, "_observe", wraps=backend._observe) as observe:
-                    reply = backend.generate("x", image, 32, observation_index=step)
+                    reply = backend.generate("x", images[step], 32, action_only=False,
+                                             force_thought=(step == 0), observation_index=step)
                     self.assertEqual(observe.call_count, 1)
-                self.assertEqual(len(parse_output(reply)[1]), 6)
+                thought, slices = parse_output(reply)
+                self.assertEqual(len(slices), 6)
+                self.assertEqual(bool(thought), step == 0)
+                # Two warm turns compute positions for the new image only.
+                self.assertEqual(len(positions.call_args.args[1]), [1, 1, 1, 3][step])
                 # Full mlx-vlm prefill recomputes every image and layer cache.
-                ids = mx.array([resume.call_args.args[0]], dtype=mx.int32)
+                ids = mx.array([backend._turn_prefix.ids[:backend.last_metrics["input_tokens"]]], dtype=mx.int32)
                 pixels = self.processor.image_processor(images=frames)
                 full = self.model.get_input_embeddings(
                     ids, mx.array(pixels["pixel_values"]), image_grid_thw=mx.array(pixels["image_grid_thw"]))
+                suffix = prefill.call_args.args[2]
+                self.assertTrue(mx.array_equal(suffix, full.position_ids[..., -suffix.shape[-1]:]).item())
+                self.assertEqual(decode.call_args.args[2], ids.shape[1] + full.rope_deltas.item())
                 reference = self.model.language_model.model(
                     ids, inputs_embeds=full.inputs_embeds, position_ids=full.position_ids,
                     cache=self.model.language_model.make_cache())
-                self.assertTrue(mx.allclose(reference[:, -1:, :], records[-1], atol=3e-4, rtol=3e-4).item(),
+                self.assertTrue(mx.allclose(reference[:, -1:, :], decode.call_args.args[0], atol=3e-4, rtol=3e-4).item(),
                                 f"cached prefill differs from full prefill on turn {step}")
-        self.assertFalse(mx.allclose(records[0], records[1]).item())
+        self.assertFalse(mx.allclose(decode.call_args_list[0].args[0], decode.call_args_list[1].args[0]).item())
         backend.reset()
         self.assertIsNone(backend._turn_prefix)
         self.assertIsNone(backend._system_prefix)

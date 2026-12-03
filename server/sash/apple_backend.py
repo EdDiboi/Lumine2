@@ -81,6 +81,7 @@ class _Prefix:
     ids: list[int]
     observations: tuple[int, ...]
     cache: list
+    next_position: int
 
     def matches(self, ids, observations):
         return (len(self.ids) < len(ids)
@@ -238,27 +239,39 @@ class AppleBackend:
             self.mx.eval(hidden, [entry.state for entry in cache])
         return hidden
 
-    def _resume(self, token_ids, serials, first_image, ids, positions):
+    def _positions(self, ids, observations):
+        grid = self.mx.array([obs.grid for obs in observations], dtype=self.mx.int32)
+        positions, delta = self.lm.get_rope_index(ids, grid)
+        return positions, ids.shape[1] + delta.item()
+
+    def _resume(self, token_ids, serials, first_image, ids, observations):
         from mlx_vlm.apc_adapters import clone_cache_entry
 
         previous, self._turn_prefix = self._turn_prefix, None
         if previous is not None and previous.matches(token_ids, serials):
-            return previous.cache, len(previous.ids), len(previous.ids)
+            # The cached prefix ends in assistant text, after complete image
+            # grids. Qwen's next text or image block starts at the previous
+            # maximum rotary coordinate plus one, independent of grid shape.
+            start = len(previous.ids)
+            positions, next_position = self._positions(ids[:, start:], observations[len(previous.observations):])
+            return (previous.cache, start, start, positions + previous.next_position,
+                    next_position + previous.next_position)
         del previous
         # Recurrent GDN state cannot be truncated. After a slide, restore the
         # common text prefix and rebuild retained pairs from their vision features.
         system_ids = token_ids[:first_image]
+        positions, next_position = self._positions(ids, observations)
         cached_tokens = first_image
         if self._system_prefix is None or self._system_prefix.ids != system_ids:
             cached_tokens = 0
             cache = self.lm.make_cache()
             self._prefill(ids, None, positions, cache, 0, first_image)
-            self._system_prefix = _Prefix(system_ids, (), cache)
+            self._system_prefix = _Prefix(system_ids, (), cache, first_image)
         pending = []
         cache = [clone_cache_entry(entry, min_capacity_tokens=0, eval_targets=pending)
                  for entry in self._system_prefix.cache]
         self.mx.eval(pending)
-        return cache, first_image, cached_tokens
+        return cache, first_image, cached_tokens, positions[..., first_image:], next_position
 
     def _compact_logits(self, hidden):
         rows = self._head_rows
@@ -347,14 +360,11 @@ class AppleBackend:
                 raise InputBudgetError("System, current image and output budget exceed the MLX context limit")
             entries = self.history.entries(system)
 
-        # Compute the same multimodal rotary positions as full Qwen3.5 prefill.
-        # A new image changes the spatial locations even at the same token count.
         mx = self.mx
         ids = mx.array([token_ids], dtype=mx.int32)
-        grid = mx.array([obs.grid for obs in observations], dtype=mx.int32)
-        positions, delta = self.lm.get_rope_index(ids, grid)
         serials = tuple(obs.serial for obs in observations)
-        cache, start, cached_tokens = self._resume(token_ids, serials, starts[0], ids, positions)
+        cache, start, cached_tokens, positions, next_position = self._resume(
+            token_ids, serials, starts[0], ids, observations)
         # Slice before embedding so a cache hit consumes only the new suffix.
         pieces = []
         cursor = start
@@ -367,8 +377,7 @@ class AppleBackend:
             cursor = offset + obs.features.shape[0]
         pieces.append(self.lm.model.embed_tokens(ids[:, cursor:]))
         embeddings = mx.concatenate(pieces, axis=1)
-        hidden = self._prefill(ids[:, start:], embeddings, positions[..., start:], cache, 0, len(token_ids) - start)
-        next_position = len(token_ids) + delta.item()
+        hidden = self._prefill(ids[:, start:], embeddings, positions, cache, 0, len(token_ids) - start)
         decode_started = perf_counter()
         tokens = self._decode(hidden, cache, next_position, max_tokens, action_only, force_thought)
         reply = self.tokenizer.decode(tokens, skip_special_tokens=False)
@@ -381,7 +390,7 @@ class AppleBackend:
         self.last_reasoning_context = self.history.snapshot(system)
         self.history.append(system, current, reply, observation_index)
         # The last sampled token has not been fed back through the language model.
-        self._turn_prefix = _Prefix(token_ids + tokens[:-1], serials, cache)
+        self._turn_prefix = _Prefix(token_ids + tokens[:-1], serials, cache, next_position + len(tokens) - 1)
         self.last_metrics = {
             "vision_ms": round((prefill_started - vision_started) * 1000, 3),
             "prefill_ms": round((decode_started - prefill_started) * 1000, 3),

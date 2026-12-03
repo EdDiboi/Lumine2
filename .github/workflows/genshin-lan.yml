@@ -119,5 +119,7 @@ jobs:
         run: python -m unittest tests.test_apple_backend -v
       - name: Check safe checkpoint conversion and publication
         run: python -m unittest discover -s experiment -p 'test_*.py' -v
+      - name: Compare cached and full multimodal positions on long 720p histories
+        run: python experiment/benchmark_positions.py --device gpu --repeats 5
       - name: Verify released checkpoint vision projection on both screenshots
         run: python tests/lan/checkpoint_projection.py
