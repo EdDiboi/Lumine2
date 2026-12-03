@@ -42,19 +42,26 @@ def saved_cli(path):
               "--check-server", str(path)])
 
 
+def reset_story(client):
+    from lumine2_client.cli import build_system_prompt, load_prompt
+
+    game = "genshin_impact_cn"
+    instruction = json.loads((ROOT / "client/config.json").read_text())["games"][game]["instruction"]
+    health = client.check_server_config()
+    prompt = build_system_prompt(load_prompt(game, client.mode), instruction, health["reasoning_history_rounds"])
+    client.reset(system=prompt)
+    assert client.session_id
+    return prompt
+
+
 def replay(paths):
     import cv2
-    from lumine2_client.cli import build_system_prompt, load_prompt
     from lumine2_client.model.action_protocol import parse_output
     from lumine2_client.model.client import make_model_client
     from lumine2_client.model.inference import process_frame
 
-    game = "genshin_impact_cn"
-    instruction = json.loads((ROOT / "client/config.json").read_text())["games"][game]["instruction"]
     with make_model_client(URL) as client:
-        health = client.check_server_config()
-        prompt = build_system_prompt(load_prompt(game, client.mode), instruction, health["reasoning_history_rounds"])
-        client.reset(system=prompt)
+        prompt = reset_story(client)
         for index, path in enumerate(paths):
             before = time.monotonic()
             jpeg = process_frame(cv2.imread(str(path)), 95, frame_height=720)
@@ -86,9 +93,8 @@ def trial(args):
     next_report = started
     with ExitStack() as cleanup:
         launcher = ["bash", str(ROOT / "deploy/macos/start.sh")]
-        if args.staged:
-            launcher = [sys.executable, str(ROOT / "experiment/story_staged.py")]
-            env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        if args.checkpoint_loading:
+            launcher.extend(["--checkpoint-loading", args.checkpoint_loading])
         server = subprocess.Popen([*launcher,
                 "--model-path", str(args.model_path.resolve()), "--port", "18328", "--reasoning",
                 "--max-len", "131072", "--history-frames", "120", "--reasoning-history-rounds", "15",
@@ -126,6 +132,16 @@ def trial(args):
             assert runtime["output_weight_dtype"] == "bfloat16" and "output_weight_bits" not in runtime
         else:
             assert runtime["output_weight_bits"] == 4
+        expected_loading = args.checkpoint_loading or "auto"
+        if expected_loading == "auto":
+            expected_loading = "layerwise" if args.precision == "bf16" else "eager"
+        assert runtime["checkpoint_loading"] == expected_loading
+        if args.health_only:
+            from lumine2_client.model.client import make_model_client
+            with make_model_client(URL) as client:
+                reset_story(client)
+                print("Production client established a Chinese Genshin session", flush=True)
+            return
         images = args.frames.resolve()
         stages = [("saved", [images / "gi08.webp"]), ("replay", [images / "river-0.png", images / "river-12.png"])]
         for name, files in stages:
@@ -150,7 +166,11 @@ if __name__ == "__main__":
         parser.add_argument("model_path", type=Path)
         parser.add_argument("frames", type=Path)
         parser.add_argument("--precision", choices=["bf16", "4bit"], required=True)
-        parser.add_argument("--staged", action="store_true", help="Use the supported mlx-vlm per-layer load observer")
+        loading = parser.add_mutually_exclusive_group()
+        loading.add_argument("--checkpoint-loading", choices=["auto", "layerwise", "eager"])
+        loading.add_argument("--staged", dest="checkpoint_loading", action="store_const", const="layerwise",
+                             help="Alias for --checkpoint-loading layerwise")
+        parser.add_argument("--health-only", action="store_true", help="Validate model startup and reset a client session")
         parser.add_argument("--load-seconds", type=int, default=300)
         parser.add_argument("--turn-seconds", type=int, default=900)
         trial(parser.parse_args())

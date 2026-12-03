@@ -1,6 +1,8 @@
 """Single-session, native MLX inference for the Lumine2 Qwen3.5 checkpoint."""
 
 from dataclasses import dataclass
+import json
+import logging
 from math import isfinite
 from numbers import Integral, Real
 from pathlib import Path
@@ -14,6 +16,25 @@ from sash.protocol.action_grammar import ALLOWED_KEYS, ActionDFA, compile_token_
 from sash.protocol.action_only import ActionOnlyViolation, validate_clean_history, validated_decoder_policy
 from sash.protocol.action_validation import validate_action_reply
 from sash.protocol.reasoning_history import check_thought_format
+
+
+def _checkpoint_loading(path, requested):
+    if requested in ("eager", "layerwise"):
+        return requested
+    if requested != "auto":
+        raise ValueError("checkpoint_loading must be auto, layerwise, or eager")
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    quantized = (config.get("quantization") or config.get("quantization_config")
+                 or (config.get("text_config") or {}).get("quantization_config")
+                 or (path / "hf_quant_config.json").is_file())
+    return "eager" if quantized else "layerwise"
+
+
+def _report_loading(snapshot):
+    # mlx-vlm materializes each language layer separately when an observer is supplied.
+    if snapshot["stage"] == "evaluating_layers":
+        logging.getLogger("uvicorn.error").info("Evaluated checkpoint layers %d/%d",
+                                               snapshot["completed_layers"], snapshot["total_layers"])
 
 
 class InputBudgetError(ValueError):
@@ -113,7 +134,7 @@ class AppleBackend:
     def __init__(self, model_path, history_frames=2, *, reasoning_history_rounds=0,
                  force_thinking_steps=0, max_len=8192, history_trim=1,
                  action_temperature=1.0, action_top_p=0.99,
-                 reasoning_temperature=1.0, reasoning_top_p=0.95, seed=None):
+                 reasoning_temperature=1.0, reasoning_top_p=0.95, seed=None, checkpoint_loading="auto"):
         sampling = sampling_settings(action_temperature=action_temperature, action_top_p=action_top_p,
                                      reasoning_temperature=reasoning_temperature, reasoning_top_p=reasoning_top_p,
                                      seed=seed)
@@ -122,9 +143,12 @@ class AppleBackend:
         path = Path(model_path).expanduser()
         if not path.is_dir():
             raise ValueError(f"Expected a local Lumine2 checkpoint directory at {path}")
-        model, processor = load(str(path.resolve()), strict=True, local_files_only=True, trust_remote_code=False)
+        loading = _checkpoint_loading(path, checkpoint_loading)
+        model, processor = load(str(path.resolve()), strict=True, local_files_only=True, trust_remote_code=False,
+                                progress_callback=_report_loading if loading == "layerwise" else None)
         self._setup(model, processor, history_frames, reasoning_history_rounds,
                     force_thinking_steps, max_len, history_trim, sampling=sampling)
+        self.runtime_info["checkpoint_loading"] = loading
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
                force_thinking_steps, max_len, history_trim=1, *, sampling=None):

@@ -7,7 +7,9 @@ import re
 import sys
 import threading
 import unittest
+from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -153,6 +155,50 @@ def _tiny_components(*, max_position_embeddings=2048):
     processor = _TinyProcessor()
     processor.image_processor = Qwen3VLImageProcessor(min_pixels=1024, max_pixels=8192)
     return model, processor
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
+class CheckpointLoadingTests(unittest.TestCase):
+    def test_real_dense_and_quantized_local_checkpoints(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten
+
+        model, processor = _tiny_components()
+        del model.language_model.lm_head.bias
+        model.set_dtype(mx.bfloat16)
+        config = asdict(model.config)
+        with TemporaryDirectory() as directory, patch("mlx_vlm.utils.load_processor", return_value=processor):
+            path = Path(directory)
+
+            def save():
+                (path / "config.json").write_text(json.dumps(config))
+                mx.save_safetensors(str(path / "model.safetensors"), dict(tree_flatten(model.parameters())))
+
+            save()
+            with self.assertLogs("uvicorn.error", level="INFO") as loading:
+                dense = AppleBackend(path, max_len=2048)
+            self.assertTrue(any("Evaluated checkpoint layers 2/2" in line for line in loading.output))
+            self.assertEqual(dense.runtime_info["checkpoint_loading"], "layerwise")
+            self.assertEqual(dense.runtime_info["output_weight_dtype"], "bfloat16")
+            with self.assertNoLogs("uvicorn.error", level="INFO"):
+                eager = AppleBackend(path, max_len=2048, checkpoint_loading="eager")
+            self.assertEqual(eager.runtime_info["checkpoint_loading"], "eager")
+            ids = mx.array([[1, 2]], dtype=mx.int32)
+            dense_hidden = dense.lm.model(ids, cache=dense.lm.make_cache())
+            eager_hidden = eager.lm.model(ids, cache=eager.lm.make_cache())
+            self.assertTrue(mx.array_equal(eager_hidden, dense_hidden).item())
+            self.assertTrue(mx.array_equal(eager._head_rows["weight"], dense._head_rows["weight"]).item())
+            del eager, dense
+
+            nn.quantize(model, group_size=32, bits=4,
+                        class_predicate=lambda name, _: name == "language_model.lm_head")
+            config["quantization"] = {"group_size": 32, "bits": 4}
+            save()
+            with self.assertNoLogs("uvicorn.error", level="INFO"):
+                quantized = AppleBackend(path, max_len=2048)
+            self.assertEqual(quantized.runtime_info["checkpoint_loading"], "eager")
+            self.assertEqual(quantized.runtime_info["output_weight_bits"], 4)
 
 
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX backend")
