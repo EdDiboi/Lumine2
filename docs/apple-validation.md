@@ -81,6 +81,8 @@ The workspace run averaged 127,793 JPEG bytes per turn and 5.11 Mbit/s at 5.00 c
 
 ### Reproduce the checks
 
+The fork includes two manually triggered full-checkpoint workflows under **Actions → Run workflow**. **Full English checkpoint on hosted Metal** verifies and converts Lumine2-EN and sends a saved 640 × 360 combat observation. **Original Genshin story configuration on Metal** uses the original Lumine2 checkpoint, Adaptive Thinking and a 1280 × 720 observation. It separately attempts released BF16 weights and a 4-bit conversion. The runner capacity and time limits apply to each attempt. Both workflows keep model weights on the runner and disable game input. [English workflow](../.github/workflows/full-metal-trial.yml) · [Original story workflow](../.github/workflows/original-metal-trial.yml)
+
 For the portable checks, use a separate CPython 3.12 or 3.13 virtual environment at the repository root. Install the client and the small HTTP test service, then run the suites and the benchmark. Windows uses the same Python commands. The deployment guide includes the pinned Windows installer and live Mac benchmark command.
 
 ```sh
