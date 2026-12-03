@@ -107,10 +107,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             logger.submit(record, record["observation_index"] + 1, action_index)
             records.popleft()
 
-    def submit_observation():
+    def submit_observation(*, wait_for_frame=False):
         nonlocal requests
         game._check_stop()
-        if args.capture_after_action and requests:
+        if wait_for_frame:
             obs, metadata = game.observe(captured_after=time.monotonic())
         else:
             obs, metadata = game.observe()
@@ -204,6 +204,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                 # arrival or batch completion if the other is still pending.
                 if ((args.max_steps == 0 or requests < args.max_steps) and retry.remaining() == 0
                         and (queued is None or not args.capture_after_action)):
+                    wait_for_frame = args.capture_after_action or recovery_record is not None
                     if recovery_record is not None:
                         # Both workers are idle; no request or action can race
                         # the server reset. Capture a new frame only afterwards.
@@ -232,7 +233,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                         finally:
                             attempt["finished_at_unix"] = time.time()
                     if recovery_record is None:
-                        pending = submit_observation()
+                        pending = submit_observation(wait_for_frame=wait_for_frame)
 
             if executing is None and queued is not None:
                 action, active_record = queued

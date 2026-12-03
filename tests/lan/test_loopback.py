@@ -86,13 +86,19 @@ def simulated_game():
         class Game(game_env.GeneralGameEnv):
             def _init_capture(self):
                 self.presses = []
-                self.fill((240, 0, 0))  # BGR, starts blue.
+                self.screen_bgr = (240, 0, 0)
+                self.capture_screen()
                 instances.append(self)
 
-            def fill(self, bgr):
+            def capture_screen(self):
                 frame = np.empty((90, 160, 3), dtype=np.uint8)
-                frame[:] = bgr
+                frame[:] = self.screen_bgr
                 self._store_frame(frame)
+
+            def observe(self, *, captured_after=None):
+                if captured_after is not None:
+                    self.capture_screen()
+                return super().observe(captured_after=captured_after)
 
             def reset(self, **kwargs):
                 return self._get_obs()
@@ -100,7 +106,8 @@ def simulated_game():
             def _set_key(self, key, pressed):
                 self.presses.append((key, pressed))
                 if pressed:
-                    self.fill((0, 0, 240) if key == "w" else (240, 0, 0))
+                    self.screen_bgr = (0, 0, 240) if key == "w" else (240, 0, 0)
+                    self.capture_screen()
                 return True
 
         instances = []
@@ -200,6 +207,9 @@ class LoopbackTests(unittest.TestCase):
             self.assertEqual([r["observation_index"] for r in rows], list(range(5)))
             self.assertEqual([r["action_status"] for r in rows], ["inference_error"] + ["executed"] * 4)
             self.assertTrue(rows[0]["retryable"])
+            reset_finished = rows[0]["context_recovery_attempts"][-1]["finished_at_unix"]
+            self.assertGreaterEqual(rows[1]["observation_captured_at_unix"], reset_finished)
+            self.assertGreater(rows[1]["observation_frame_id"], rows[0]["observation_frame_id"])
             self.assertEqual(frames, [(i, 200) for i in range(5)])
             self.assertGreaterEqual(rows[1]["inference_latency_ms"], 35)
             self.assertEqual({key for _, _, key in backend.inputs}, {"W", "D"})

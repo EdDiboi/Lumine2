@@ -355,11 +355,14 @@ class GeneralGameEnv(gym.Env):
                         if (not win32gui.IsWindow(self.game_hwnd) or
                                 win32gui.GetForegroundWindow() != self.game_hwnd):
                             break
+                        self._check_capture_health()
                         self.active_keys.add(key)
                         self._set_key(key, True)
                     else:
                         break
                 self._focus_wait_seconds += time.monotonic() - started
+                if self._executing_realtime:
+                    self._check_capture_health()
                 print("Game focus restored; resuming.", flush=True)
                 return True
         return False
@@ -409,15 +412,18 @@ class GeneralGameEnv(gym.Env):
             raise RuntimeError(f"Input {'press' if pressed else 'release'} failed for {key!r}")
         return result
 
+    def _check_capture_health(self):
+        if self.capture_closed.is_set():
+            raise RuntimeError("Screen capture stopped during action execution") from self.capture_error
+        with self.frame_lock:
+            captured = self.frame_captured_monotonic
+        if captured is None or time.monotonic() - captured > self.max_frame_age_seconds:
+            raise RuntimeError("Screen capture stalled during action execution")
+
     def _check_realtime_input(self):
         self._check_stop()
         if self._executing_realtime:
-            if self.capture_closed.is_set():
-                raise RuntimeError("Screen capture stopped during action execution") from self.capture_error
-            with self.frame_lock:
-                captured = self.frame_captured_monotonic
-            if captured is None or time.monotonic() - captured > self.max_frame_age_seconds:
-                raise RuntimeError("Screen capture stalled during action execution")
+            self._check_capture_health()
             self._assert_game_focus()
 
     def _execute_one_step(self, action):

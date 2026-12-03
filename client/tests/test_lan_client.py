@@ -209,6 +209,42 @@ class LanClientTests(unittest.TestCase):
         self.assertEqual(events, [("w", True), ("w", False)])
         self.assertFalse(game.active_keys)
 
+    def test_focus_recovery_does_not_restore_keys_after_capture_failure(self):
+        win_inputs = "lumine2_client.env.windows_input"
+        gui = Mock()
+        gui.IsWindow.return_value = True
+        with patch.dict(sys.modules, {win_inputs: types.ModuleType(win_inputs), "win32gui": gui}):
+            from lumine2_client.env.game_env import GeneralGameEnv
+            for failure in ("stopped", "stalled"):
+                with self.subTest(failure=failure), patch.object(GeneralGameEnv, "_init_capture"):
+                    game = GeneralGameEnv()
+                    self.addCleanup(game.close)
+                    game.game_hwnd = 1
+                    gui.GetForegroundWindow.return_value = game.game_hwnd
+                    game.frame_captured_monotonic = time.monotonic()
+                    events = []
+
+                    def set_key(key, pressed):
+                        events.append((key, pressed))
+                        if pressed:
+                            gui.GetForegroundWindow.return_value = 2
+                        return True
+
+                    def regain_focus(timeout):
+                        if failure == "stopped":
+                            game.capture_closed.set()
+                        else:
+                            game.frame_captured_monotonic -= game.max_frame_age_seconds + 1
+                        gui.GetForegroundWindow.return_value = game.game_hwnd
+                        return True
+
+                    with patch.object(game, "_set_key", side_effect=set_key), \
+                            patch.object(game, "_wait_for_game_focus", side_effect=regain_focus), \
+                            self.assertRaisesRegex(RuntimeError, f"capture {failure}"):
+                        game.step([((0, 0, 0), ["w"])])
+                    self.assertEqual(events, [("w", True), ("w", False)])
+                    self.assertFalse(game.active_keys)
+
     def test_post_action_observation_and_compact_log(self):
         order = []
         game = Mock(stop_event=threading.Event(), action_duration=1 / 30)
@@ -245,3 +281,37 @@ class LanClientTests(unittest.TestCase):
             self.assertEqual(record["encoded_resolution"], [960, 540])
             self.assertIsNone(record["processed_frame"])
             self.assertEqual(record["action_status"], "executed")
+
+    def test_recovered_session_starts_with_a_post_reset_frame_in_both_modes(self):
+        for options in ([], ["--capture-after-action"]):
+            with self.subTest(options=options):
+                game = Mock(stop_event=threading.Event(), action_duration=1 / 30)
+                model = Mock(raw_frames=True, mode="instant", last_request_timing=None,
+                             last_reasoning_context=None)
+                model.complete_frame.side_effect = [requests.ConnectionError("lost reply"), ACTION]
+                reset_times = []
+                model.reset_context.side_effect = lambda: reset_times.append(time.monotonic())
+
+                def observe(*, captured_after=None):
+                    if reset_times:
+                        self.assertGreaterEqual(captured_after, reset_times[-1])
+                    else:
+                        self.assertIsNone(captured_after)
+                    # A capture provider may still have the first frame buffered.
+                    value = 0 if captured_after is None else 255
+                    return np.full((9, 16, 3), value, dtype=np.uint8), {}
+
+                game.observe.side_effect = observe
+                args = cli.parse_args(["--max-steps", "2", "--no-frame-log", *options])
+                args.instruction = "game"
+                args.handoff_release_keys = frozenset()
+                with patch.object(run, "RETRY_BACKOFF_SECONDS", 0), redirect_stdout(io.StringIO()):
+                    run.run_loop(game, model, args, io.StringIO(), system_prompt=SYSTEM["content"])
+
+                model.reset_context.assert_called_once()
+                game.step.assert_called_once()
+                values = []
+                for call in model.complete_frame.call_args_list:
+                    frame = cv2.imdecode(np.frombuffer(call.args[0], dtype=np.uint8), cv2.IMREAD_COLOR)
+                    values.append(int(frame[0, 0, 0]))
+                self.assertEqual(values, [0, 255])
