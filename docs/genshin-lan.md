@@ -15,7 +15,7 @@ cd Lumine2
 
 The pinned environment targets an Apple Silicon Mac, macOS 15 or later and native arm64 CPython 3.12. The original checkpoint needs about 19.3 GB on disk for its weights alone. Allow additional space for dependencies, download caches and temporary files. The target machine has 128 GB of unified memory. Its exact chip, memory bandwidth and thermal conditions affect the attainable frame rate.
 
-If using Homebrew, install Python with `brew install python@3.12`. Then run the English setup once.
+If using Homebrew, install Python with `brew install python@3.12`. For the settings used in the published Genshin playthrough, use the [story-run setup](#match-the-published-genshin-story-run). For the short English connectivity check, run the English setup once.
 
 ```bash
 PYTHON="$(brew --prefix python@3.12)/bin/python3.12" bash deploy/macos/setup.sh --download en
@@ -42,6 +42,25 @@ bash deploy/macos/start.sh
 ```
 
 In a second Mac terminal, run `curl --fail http://127.0.0.1:8000/health` after the service starts listening. Check that the response reports `runtime.framework` as `MLX`, `runtime.device` as `Device(gpu, 0)` for Metal, and your chosen history settings. The Windows launcher also prints this configuration. For sustained operation on AC power, `caffeinate -i bash deploy/macos/start.sh` holds an idle-sleep assertion for the life of the server. Keep the Mac ventilated and its lid open if applicable.
+
+### Match the published Genshin story run
+
+The creators completed the Mondstadt storyline in 14.3 hours with Genshin on an RTX 3060 PC and the original `LumineResearch/Lumine2` model on a remote NVIDIA H100. The CUDA server used FP8 weights and a BF16 KV cache. The released CUDA launcher defaults to an FP8 cache, so use `KV_CACHE_DTYPE=bf16` to reproduce the evaluation on an H100. The 136 ms RTX 5090 D v2 result and the faster dual-H100 timings are separate performance benchmarks. [Evaluation setup](https://arxiv.org/html/2612.02332#S8.SS0.SSS0.Px1) · [Genshin outcome](https://arxiv.org/html/2612.02332#S8.SS1.SSS3) · [Latency benchmarks](https://arxiv.org/html/2612.02332#S6.SS2)
+
+For a 128 GB Apple Silicon Mac, use the original released BF16 weights and select the authors' gameplay settings. Run these commands from the repository root with native `python3.12` on PATH. The installer uses `cn` to select the original checkpoint. A previous English installation can keep its weights in `~/models/Lumine2-EN`.
+
+```bash
+LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/setup.sh --download cn
+bash deploy/macos/start.sh --model-path "$HOME/models/Lumine2" --reasoning \
+    --max-len 131072 --history-frames 120 --reasoning-history-rounds 15 \
+    --force-thinking-steps 120
+```
+
+The server samples actions at temperature 1.0 and top-p 0.99, and thoughts at temperature 1.0 and top-p 0.95. On the Mac, `curl --fail http://127.0.0.1:8000/health` should report `reasoning: true`, a 120-frame window, 15 reasoning episodes, and `runtime.output_weight_dtype` of `bfloat16`. For daily use, repeat the start command with the same model path and flags.
+
+After connecting the hosts and installing the Windows client below, launch with `.\deploy\windows\start.ps1 -Language en -FrameHeight 720 -MaxSteps 5` for an English HUD. Use `-Language cn` for a Chinese HUD, adding `-ProcessName GenshinImpact.exe` if using Chinese in the international client. The prompt language follows the HUD. Both Windows profiles connect to the same Mac checkpoint. Use `-MaxSteps 0` for ongoing play after checking the first actions.
+
+At the authors' target of five observations per second, 120 frames cover about 24 seconds. The Mac uses MLX/Metal and the published BF16 weights. Its sustained latency with these history settings and its ability to progress through the story require a live test on your Mac and PC. Section 5 includes the replay benchmark and the in-game checks.
 
 ## 2. Connect the two hosts
 
