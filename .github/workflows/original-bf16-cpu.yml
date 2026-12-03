@@ -12,12 +12,12 @@ permissions:
 jobs:
   original:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 65
     env:
       PYTHONUNBUFFERED: '1'
       HF_HUB_DISABLE_TELEMETRY: '1'
-      OPENBLAS_NUM_THREADS: '4'
-      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +35,16 @@ jobs:
           existing=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
           extra=$((24 * 1024 * 1024 - existing))
           if (( extra < 0 )); then extra=0; fi
+          # Prefer the separate temporary disk to keep swap I/O off the OS disk.
+          swapdir="$RUNNER_TEMP"
           required=$((extra + 24 * 1024 * 1024))
+          if [[ -d /mnt && $(stat -c %d /mnt) != $(stat -c %d "$RUNNER_TEMP") ]] &&
+             (( $(df -Pk /mnt | awk 'END {print $4}') >= extra + 1024 * 1024 )); then
+            swapdir=/mnt
+            required=$((24 * 1024 * 1024))
+          fi
+          lsblk -o NAME,TYPE,SIZE,MOUNTPOINT
+          stat -fc '%T' /sys/fs/cgroup
           available() { df -Pk "$RUNNER_TEMP" | awk 'END {print $4}'; }
           for preinstalled in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL; do
             if (( $(available) >= required )); then break; fi
@@ -43,11 +52,11 @@ jobs:
           done
           (( $(available) >= required ))
           if (( extra > 0 )); then
-            swapfile="$RUNNER_TEMP/lumine-bf16.swap"
+            swapfile="$swapdir/lumine-bf16.swap"
             sudo install -m 600 /dev/null "$swapfile"
             sudo fallocate -l "$((extra * 1024))" "$swapfile"
             sudo mkswap "$swapfile"
-            sudo swapon "$swapfile"
+            sudo swapon --priority 10 "$swapfile"
           fi
           free -h
           df -h "$RUNNER_TEMP"
@@ -62,14 +71,58 @@ jobs:
           python experiment/fetch_checkpoint.py --original "$RUNNER_TEMP/original"
           curl --fail --location --retry 3 --max-time 90 https://www.lumine2-ai.org/img/runs/genshin-impact/gi08.webp --output "$RUNNER_TEMP/gi08.webp"
           (cd "$RUNNER_TEMP" && echo "079d9245ed3f7876245ee36588caf4303c620c0e542ae3c0976641b6473f7127  gi08.webp" | sha256sum --check)
-      - name: Load the full BF16 checkpoint, generate locally and parse six slices
-        timeout-minutes: 75
-        env:
-          PYTHONPATH: server:client
-          HF_HUB_OFFLINE: '1'
-          TRANSFORMERS_OFFLINE: '1'
+      - name: Start the full BF16 process with reserved resources for Actions
+        shell: bash
         run: |
-          vmstat -w 30 &
-          monitor=$!
-          trap 'kill "$monitor" || true' EXIT
-          /usr/bin/time -v python experiment/original_bf16_cpu.py "$RUNNER_TEMP/original" "$RUNNER_TEMP/gi08.webp"
+          set -eu
+          mkdir -p "$RUNNER_TEMP/evidence"
+          # Limit only model inference. Leave 4 GiB of RAM and at least one vCPU for the runner.
+          mem=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+          max=$((mem - 4 * 1024 * 1024))
+          high=$((max - 512 * 1024))
+          (( high > 4 * 1024 * 1024 ))
+          sudo systemd-run --unit=lumine-bf16 --uid="$(id -u)" --gid="$(id -g)" \
+            --working-directory="$PWD" -p RemainAfterExit=yes -p RuntimeMaxSec=36min \
+            -p TimeoutStopSec=10s -p "MemoryHigh=${high}K" -p "MemoryMax=${max}K" \
+            -p MemorySwapMax=20G -p CPUQuota=200% -p IOWeight=30 -p Nice=5 -p OOMScoreAdjust=700 \
+            -p "StandardOutput=append:$RUNNER_TEMP/inference.log" -p StandardError=inherit \
+            -E HF_HUB_OFFLINE=1 -E TRANSFORMERS_OFFLINE=1 -E HF_HUB_DISABLE_TELEMETRY=1 \
+            -E OPENBLAS_NUM_THREADS=2 -E OMP_NUM_THREADS=2 -E PYTHONUNBUFFERED=1 \
+            -E "PYTHONPATH=$PWD/server:$PWD/client" -E "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+            "$(command -v python)" experiment/original_bf16_cpu.py "$RUNNER_TEMP/original" \
+            "$RUNNER_TEMP/gi08.webp" --progress-directory "$RUNNER_TEMP/evidence"
+          cat > "$RUNNER_TEMP/wait-bf16" <<'BASH'
+          set -eu
+          while [[ ! -f "$RUNNER_TEMP/evidence/$1.json" ]]; do
+            state=$(systemctl show -p SubState --value lumine-bf16)
+            systemctl show -p SubState -p MemoryCurrent -p MemorySwapCurrent -p CPUUsageNSec lumine-bf16
+            tail -n 3 "$RUNNER_TEMP/inference.log"
+            if [[ "$state" != running && "$state" != start ]]; then exit 1; fi
+            sleep 20
+          done
+          cat "$RUNNER_TEMP/evidence/$1.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          BASH
+      - name: Verify stock BF16 load on MLX CPU
+        timeout-minutes: 15
+        run: bash "$RUNNER_TEMP/wait-bf16" loaded
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bf16-cpu-load
+          path: ${{ runner.temp }}/evidence/loaded.json
+      - name: Verify cold inference and six parsed action slices
+        timeout-minutes: 34
+        run: bash "$RUNNER_TEMP/wait-bf16" generated
+      - name: Collect inference diagnostics and stop temporary service
+        if: always()
+        run: |
+          systemctl show -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p MemoryPeak -p MemorySwapPeak lumine-bf16 || true
+          cat "$RUNNER_TEMP/inference.log" || true
+          sudo systemctl stop lumine-bf16 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bf16-cpu-evidence
+          path: |
+            ${{ runner.temp }}/inference.log
+            ${{ runner.temp }}/evidence/
+          if-no-files-found: ignore
