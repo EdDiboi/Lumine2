@@ -6,7 +6,7 @@ on:
         description: Checkpoint loading trial
         type: choice
         default: all
-        options: [all, bf16, bf16-staged, 4bit]
+        options: [all, bf16, bf16-staged, bf16-health, 4bit]
 permissions:
   contents: read
 jobs:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        precision: ${{ fromJSON(inputs.precision == 'all' && '["bf16", "bf16-staged", "4bit"]' || format('["{0}"]', inputs.precision)) }}
+        precision: ${{ fromJSON(inputs.precision == 'all' && '["bf16", "bf16-staged", "bf16-health", "4bit"]' || format('["{0}"]', inputs.precision)) }}
     defaults:
       run:
         shell: bash
@@ -44,6 +44,7 @@ jobs:
         timeout-minutes: 12
         run: python experiment/fetch_checkpoint.py --original "$RUNNER_TEMP/source"
       - name: Get digest-verified Chinese Genshin combat image and consecutive dataset frames
+        if: matrix.precision != 'bf16-health'
         timeout-minutes: 4
         run: |
           mkdir -p "$RUNNER_TEMP/frames"
@@ -59,10 +60,10 @@ jobs:
           HF_HUB_OFFLINE: '1'
           TRANSFORMERS_OFFLINE: '1'
         run: python experiment/story_vision.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames/gi08.webp" "$RUNNER_TEMP/frames/river-0.png"
-      - name: Launch stock BF16 server, check health, run production client and consecutive frames
+      - name: Reproduce eager BF16 loading with the production client and consecutive frames
         if: matrix.precision == 'bf16'
         timeout-minutes: 53
-        run: python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16
+        run: python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16 --checkpoint-loading eager
       - name: Check original vision test result
         if: always() && matrix.precision == 'bf16'
         run: test "${{ steps.vision.outcome }}" = success
@@ -74,7 +75,13 @@ jobs:
         if: matrix.precision == '4bit'
         timeout-minutes: 53
         run: python experiment/story_trial.py "$RUNNER_TEMP/affine4" "$RUNNER_TEMP/frames" --precision 4bit
-      - name: Diagnose BF16 with mlx-vlm's documented per-layer load observer
+      - name: Exercise production layerwise BF16 loading and 720p gameplay frames
         if: matrix.precision == 'bf16-staged'
         timeout-minutes: 53
         run: python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16 --staged --load-seconds 300
+      - name: Verify default production launcher help, original BF16 health and a Chinese Genshin session
+        if: matrix.precision == 'bf16-health'
+        timeout-minutes: 12
+        run: |
+          bash deploy/macos/start.sh --help | grep -F -- '--checkpoint-loading {auto,layerwise,eager}'
+          python experiment/story_trial.py "$RUNNER_TEMP/source" "$RUNNER_TEMP/frames" --precision bf16 --health-only --load-seconds 600
