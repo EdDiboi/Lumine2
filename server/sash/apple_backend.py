@@ -277,6 +277,7 @@ class AppleBackend:
         self.last_reasoning_context = None
         self.last_metrics = {}
         self._recent_replies.clear()
+        self.last_draft_stats = None
         self._rng = np.random.default_rng(seed)
         self._system_prefix = None
         self._episode_prefix = None
