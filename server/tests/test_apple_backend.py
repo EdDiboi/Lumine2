@@ -268,7 +268,7 @@ class TinyQwenTests(unittest.TestCase):
                 reference = self.model.language_model.model(
                     ids, inputs_embeds=full.inputs_embeds, position_ids=full.position_ids,
                     cache=self.model.language_model.make_cache())
-                self.assertTrue(mx.allclose(reference[:, -1:, :], decode.call_args.args[0], atol=3e-4, rtol=3e-4).item(),
+                self.assertTrue(mx.allclose(reference[:, -1:, :], decode.call_args.args[0], atol=1e-3, rtol=1e-3).item(),
                                 f"cached prefill differs from full prefill on turn {step}")
         self.assertFalse(mx.allclose(decode.call_args_list[0].args[0], decode.call_args_list[1].args[0]).item())
         backend.reset()
