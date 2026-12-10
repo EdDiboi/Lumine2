@@ -17,7 +17,7 @@ class AppleHistory:
     """Own feature references for a single serialized model session."""
 
     def __init__(self, history_frames: int, reasoning_history_rounds: int = 0,
-                 *, history_trim: int = 1):
+                 *, history_trim: int = 1, episode_trim: int = 1):
         if history_frames < 1 or reasoning_history_rounds < 0:
             raise ValueError("history_frames must be positive and reasoning_history_rounds nonnegative")
         self.history_frames = history_frames
@@ -25,6 +25,11 @@ class AppleHistory:
         if not 1 <= history_trim <= max(1, history_frames - 1):
             raise ValueError("history_trim must fit the completed action window")
         self.history_trim = history_trim
+        if not 1 <= episode_trim <= max(1, reasoning_history_rounds):
+            raise ValueError("episode_trim must fit the episodic window")
+        # Evicting several episodes at once lets more thoughts resume from the
+        # cached episodic prefix before the recurrent state must be rebuilt.
+        self.episode_trim = episode_trim
         # The next observation occupies one position in the action window.
         self._actions: deque[_Turn] = deque(maxlen=history_frames - 1)
         self._episodes: deque[_Turn] = deque(maxlen=reasoning_history_rounds)
@@ -50,6 +55,9 @@ class AppleHistory:
         self._select_system(system)
         turn = _Turn(observation, reply.removesuffix(IM_END), observation_index)
         if turn.reply.startswith(THOUGHT_START):
+            if self.episode_trim > 1 and len(self._episodes) == self._episodes.maxlen:
+                for _ in range(self.episode_trim):
+                    self._episodes.popleft()
             self._episodes.append(turn)
             self._actions.clear()
             self._steps_since_thought = 0

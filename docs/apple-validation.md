@@ -106,6 +106,31 @@ The combat reply turned the camera left, held W and pressed E. Both riverbank re
 
 A longer 60-frame session on the same Mac, with a game running on the same GPU, showed the service growing to a 103 GB footprint and pushing 24 GB to swap. MLX keeps freed buffers for reuse, and its default cache bound on this machine is larger than physical memory. Each turn has a different context length, so the cache kept collecting buffers it could not reuse and macOS paged out the model weights. The service now bounds the cache at 4 GB by default (`--mlx-cache-gb`) and reports `active_memory_bytes` and `cache_memory_bytes` with each turn. Replaying the same 60 frames with seed 42 gave the same actions and thought turns. Swap stayed at 1.0 GB, the footprint stayed at 22 GB, and the 95th percentile for action turns fell from 3,182 ms to 1,394 ms. The median action turn was 1,030 ms: 157 ms vision, 396 ms prefill and 452 ms decode at 35 ms per token.
 
+### Faster turns on a 128 GB Mac
+
+The same M5 Max replayed 120 consecutive 5 Hz frames from a recorded Genshin session with Instant actions, a 135-frame window and sampling at temperature 1. Each configuration ran in process with a game running on the same GPU. Quality is the mean KL divergence of the grammar-legal next-token distribution from BF16 at 720p, measured by teacher-forcing the BF16 replies over 2,463 action tokens.
+
+| Configuration | Median turn | 95th percentile | Vision | Prefill | Decode | KL from BF16 |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16, previous decoder, 256-token prefill | 1,416 ms | 1,918 ms | 138 ms | 609 ms | 656 ms | 0 |
+| 8-bit affine | 1,128 ms | 1,482 ms | 139 ms | 579 ms | 405 ms | 0.0014 |
+| MXFP8 | 1,161 ms | 1,562 ms | 139 ms | 601 ms | 413 ms | 0.0029 |
+| Mixed 4/6-bit | 1,023 ms | 1,400 ms | 139 ms | 584 ms | 294 ms | 0.0114 |
+| 4-bit affine | 1,019 ms | 1,459 ms | 138 ms | 587 ms | 294 ms | 0.0130 |
+| BF16, copy drafts, 1,024-token prefill | 830 ms | 1,149 ms | 135 ms | 428 ms | 248 ms | 0 |
+| 8-bit, copy drafts, 1,024-token prefill | 739 ms | 1,030 ms | 138 ms | 407 ms | 198 ms | 0.0014 |
+| 4-bit, copy drafts, 1,024-token prefill | 725 ms | 983 ms | 137 ms | 405 ms | 171 ms | 0.0130 |
+| 8-bit as above, 960 × 540 frames | 483 ms | 636 ms | 76 ms | 224 ms | 193 ms | 0.0152 |
+| 8-bit as above, 640 × 360 frames | 310 ms | 437 ms | 37 ms | 95 ms | 179 ms | 0.0398 |
+
+Action replies repeat earlier text: the same key names, separators and often the same mouse values as recent turns. While sampling an action, the service now copies the longest continuation it finds in the current reply, the prompt or the last four replies, walks it through the action grammar and verifies up to 16 copied tokens in one forward pass. Each copied token is accepted with its probability under the grammar-masked, temperature-scaled nucleus distribution; a rejection samples from that distribution with the copied token removed. Emitted tokens therefore follow the same distribution as single-token sampling, and greedy output is identical. Recurrent layers roll back to the last accepted token. `--draft-tokens 0` restores single-token decoding. Prefill now runs 1,024 tokens per pass by default (`--prefill-chunk`), so a 720p frame enters in one pass instead of four.
+
+8-bit weights changed the top token at 1.1% of positions and are the best quality trade-off. With copy drafts, 4-bit saved only 14 ms per turn over 8-bit. Lower frame heights remove most of the vision and prefill time but drift further from 720p than 4-bit weights do, and their effect on task progress is unmeasured.
+
+With the published story settings and 8-bit weights, a 200-frame replay took a median of 952 ms per turn with the previous service and 703 ms with these changes (95th percentile 1,540 ms and 1,078 ms). A thought clears the action window but keeps earlier episodes, and the recurrent state cannot be truncated, so the turn after a thought previously rebuilt from the system prompt in 1.1 to 1.7 s. The service now keeps a copy of the language state after the retained episodes and resumes from it, taking 749 to 816 ms. When the episodic window is full, `--episode-trim` evicts several episodes at once so more thoughts can reuse that state.
+
+With Instant actions and no thoughts, the window slides on every turn once it is full, and each turn rebuilds about 123,000 tokens. That took 94 to 104 s per turn on this Mac. Use shorter histories or a larger `--history-trim` for long Instant sessions.
+
 ### Transport benchmark
 
 The benchmark alternated the room and corridor screenshots, resized them to 1280 × 720, encoded at JPEG quality 95, and parsed every returned action. These runs used a deterministic image-dependent model and a loopback socket on each host. They measure encoding, service and protocol overhead. A live run against the Mac includes actual model latency and your network.

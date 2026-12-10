@@ -256,7 +256,7 @@ class TinyQwenTests(unittest.TestCase):
                 self.assertEqual(len(slices), 6)
                 self.assertEqual(bool(thought), step == 0)
                 # Two warm turns compute positions for the new image only.
-                self.assertEqual(len(positions.call_args.args[1]), [1, 1, 1, 3][step])
+                self.assertEqual(len(positions.call_args.args[1]), [1, 1, 1, 2][step])
                 # Full mlx-vlm prefill recomputes every image and layer cache.
                 ids = mx.array([backend._turn_prefix.ids[:backend.last_metrics["input_tokens"]]], dtype=mx.int32)
                 pixels = self.processor.image_processor(images=frames)

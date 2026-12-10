@@ -393,6 +393,13 @@ def main(argv=None):
     parser.add_argument("--reasoning-history-rounds", type=int, default=2)
     parser.add_argument("--force-thinking-steps", type=int, default=0)
     parser.add_argument("--session-idle-seconds", type=float, default=60.0)
+    parser.add_argument("--episode-trim", type=int, default=1,
+                        help="Evict this many episodes when the episodic window is full (default %(default)s)")
+    parser.add_argument("--draft-tokens", type=int, default=16,
+                        help="Longest copied draft verified per forward pass while sampling an action; "
+                             "0 samples one token per pass (default %(default)s)")
+    parser.add_argument("--prefill-chunk", type=int, default=1024,
+                        help="Tokens per language prefill pass (default %(default)s)")
     parser.add_argument("--mlx-cache-gb", type=float, default=4.0,
                         help="Upper bound on MLX's cache of freed buffers (default %(default)s GB). "
                              "Context lengths change every turn, so an unbounded cache keeps growing.")
@@ -436,6 +443,10 @@ def main(argv=None):
         parser.error(f"--history-trim must be between 1 and {max_trim} for this window")
     if not math.isfinite(args.session_idle_seconds) or args.session_idle_seconds <= 0:
         parser.error("--session-idle-seconds must be positive and finite")
+    if args.draft_tokens < 0 or args.prefill_chunk < 1:
+        parser.error("--draft-tokens must be nonnegative and --prefill-chunk positive")
+    if not 1 <= args.episode_trim <= max(1, args.reasoning_history_rounds if args.reasoning else 0):
+        parser.error("--episode-trim must be between 1 and the number of reasoning history rounds")
     if not math.isfinite(args.mlx_cache_gb) or args.mlx_cache_gb < 0:
         parser.error("--mlx-cache-gb must be zero or a positive number")
     try:
@@ -451,7 +462,8 @@ def main(argv=None):
         mx.set_cache_limit(int(args.mlx_cache_gb * 1024**3))
         return AppleBackend(args.model_path, args.history_frames, reasoning_history_rounds=rounds,
                             force_thinking_steps=force_steps, max_len=args.max_len, history_trim=args.history_trim,
-                            checkpoint_loading=args.checkpoint_loading, **sampling)
+                            checkpoint_loading=args.checkpoint_loading, draft_tokens=args.draft_tokens,
+                            prefill_chunk=args.prefill_chunk, episode_trim=args.episode_trim, **sampling)
 
     app = create_app(backend_factory=load_backend, api_key=api_key, history_frames=args.history_frames,
                      reasoning=args.reasoning, reasoning_history_rounds=rounds, force_thinking_steps=force_steps,

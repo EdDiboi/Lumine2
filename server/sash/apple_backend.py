@@ -1,5 +1,6 @@
 """Single-session, native MLX inference for the Lumine2 Qwen3.5 checkpoint."""
 
+from collections import deque
 from dataclasses import dataclass
 import json
 import logging
@@ -90,6 +91,61 @@ def _sample_token(mx, logits, legal, temperature, top_p, key):
     return mx.where(mx.isfinite(masked[column]), column.astype(mx.int32), -1)
 
 
+def _action_distribution(logits, legal, temperature, top_p):
+    """Host copy of _sample_token's distribution: grammar mask, temperature, then nucleus."""
+    masked = np.where(legal & np.isfinite(logits), logits.astype(np.float32), -np.inf)
+    if not np.isfinite(masked).any():
+        return None
+    if temperature == 0:
+        probs = np.zeros_like(masked)
+        probs[int(np.argmax(masked))] = 1
+        return probs
+    scores = masked - masked.max()
+    if temperature != 1:
+        limits = np.finfo(np.float32)
+        scores = scores / min(max(temperature, float(limits.tiny)), float(limits.max))
+    weights = np.exp(scores)
+    probs = weights / weights.sum()
+    if top_p < 1:
+        # Stable descending order breaks ties by ascending column, as the MLX path does.
+        order = np.argsort(-scores, kind="stable")
+        before = np.cumsum(probs[order]) - probs[order]
+        keep = np.zeros_like(probs, dtype=bool)
+        keep[order] = before < max(top_p, float(np.finfo(np.float32).tiny))
+        probs = np.where(keep, probs, 0)
+        probs /= probs.sum()
+    return probs
+
+
+def _verify_draft(rows, draft_columns, distribution, rng, bonus=True):
+    """Speculative sampling with a deterministic draft.
+
+    rows[i] is the target distribution after i accepted draft tokens. Each draft
+    column is kept with its target probability; the first rejection resamples from
+    the target with that column removed. The emitted sequence therefore has exactly
+    the target distribution. Returns (accepted draft count, next column). Without
+    a bonus position, a fully accepted draft returns column None.
+    """
+    for i, column in enumerate(draft_columns):
+        probs = distribution(i)
+        if probs is None:
+            return i, -1
+        if rng.random() < probs[column]:
+            continue
+        rest = probs.copy()
+        rest[column] = 0
+        total = rest.sum()
+        if total <= 0:
+            return i, -1
+        return i, int(rng.choice(len(rest), p=rest / total))
+    if not bonus:
+        return len(draft_columns), None
+    probs = distribution(len(draft_columns))
+    if probs is None:
+        return len(draft_columns), -1
+    return len(draft_columns), int(rng.choice(len(probs), p=probs))
+
+
 @dataclass(eq=False)
 class _Observation:
     serial: int
@@ -134,7 +190,8 @@ class AppleBackend:
     def __init__(self, model_path, history_frames=2, *, reasoning_history_rounds=0,
                  force_thinking_steps=0, max_len=8192, history_trim=1,
                  action_temperature=1.0, action_top_p=0.99,
-                 reasoning_temperature=1.0, reasoning_top_p=0.95, seed=None, checkpoint_loading="auto"):
+                 reasoning_temperature=1.0, reasoning_top_p=0.95, seed=None, checkpoint_loading="auto",
+                 draft_tokens=16, prefill_chunk=256, episode_trim=1):
         sampling = sampling_settings(action_temperature=action_temperature, action_top_p=action_top_p,
                                      reasoning_temperature=reasoning_temperature, reasoning_top_p=reasoning_top_p,
                                      seed=seed)
@@ -147,11 +204,13 @@ class AppleBackend:
         model, processor = load(str(path.resolve()), strict=True, local_files_only=True, trust_remote_code=False,
                                 progress_callback=_report_loading if loading == "layerwise" else None)
         self._setup(model, processor, history_frames, reasoning_history_rounds,
-                    force_thinking_steps, max_len, history_trim, sampling=sampling)
+                    force_thinking_steps, max_len, history_trim, sampling=sampling, draft_tokens=draft_tokens,
+                    prefill_chunk=prefill_chunk, episode_trim=episode_trim)
         self.runtime_info["checkpoint_loading"] = loading
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
-               force_thinking_steps, max_len, history_trim=1, *, sampling=None):
+               force_thinking_steps, max_len, history_trim=1, *, sampling=None, draft_tokens=0,
+               prefill_chunk=256, episode_trim=1):
         import mlx.core as mx
 
         if model.config.model_type != "qwen3_5":
@@ -169,11 +228,20 @@ class AppleBackend:
         pieces, reserved, markers, digest = tokenizer_token_bytes(self.tokenizer)
         self.grammar = compile_token_table(ActionDFA(ALLOWED_KEYS), pieces, reserved, markers,
                                            model.config.text_config.vocab_size, digest)
-        self.history = AppleHistory(history_frames, reasoning_history_rounds, history_trim=history_trim)
+        self.history = AppleHistory(history_frames, reasoning_history_rounds, history_trim=history_trim,
+                                    episode_trim=episode_trim)
         self.force_thinking_steps = force_thinking_steps
         self.max_len = max_len
         self.sampling = sampling_settings() if sampling is None else sampling
         self._serial = 0
+        if type(draft_tokens) is not int or draft_tokens < 0:
+            raise ValueError("draft_tokens must be a nonnegative integer")
+        self.draft_tokens = draft_tokens
+        if type(prefill_chunk) is not int or prefill_chunk < 1:
+            raise ValueError("prefill_chunk must be a positive integer")
+        self.prefill_chunk = prefill_chunk
+        self._recent_replies = deque(maxlen=4)
+        self._column = {int(token): column for column, token in enumerate(self.grammar.token_ids)}
 
         # The action vocabulary is sparse. Project the last hidden state only
         # onto rows that have a legal action transition, including the markers.
@@ -181,6 +249,7 @@ class AppleBackend:
         self._columns = mx.array(self.grammar.token_ids)
         costs, self._action_budget = _completion_costs(self.grammar)
         self._costs = mx.array(costs)
+        self._costs_host = costs
         self._ordinary = mx.array(self.grammar.ordinary_token_mask)
         # At the final available thought-body position, require a standalone
         # nonblank UTF-8 token. Partial bytes and spaces can still occur earlier.
@@ -207,7 +276,10 @@ class AppleBackend:
         self.history.reset()
         self.last_reasoning_context = None
         self.last_metrics = {}
+        self._recent_replies.clear()
+        self._rng = np.random.default_rng(seed)
         self._system_prefix = None
+        self._episode_prefix = None
         self._turn_prefix = None
 
     def _observe(self, frame, max_tokens):
@@ -254,8 +326,8 @@ class AppleBackend:
 
     def _prefill(self, ids, embeddings, positions, cache, start, stop):
         """Bound transient language activations on a cold or sliding prefix."""
-        for left in range(start, stop, 256):
-            right = min(left + 256, stop)
+        for left in range(start, stop, self.prefill_chunk):
+            right = min(left + self.prefill_chunk, stop)
             hidden = self.lm.model(ids[:, left:right],
                                    inputs_embeds=None if embeddings is None else embeddings[:, left:right],
                                    position_ids=positions[..., left:right], cache=cache)
@@ -281,6 +353,18 @@ class AppleBackend:
             return (previous.cache, start, start, positions + previous.next_position,
                     next_position + previous.next_position)
         del previous
+        episodes = self._episode_prefix
+        if episodes is not None and episodes.matches(token_ids, serials):
+            # A thought clears the action window but keeps earlier episodes. Resume
+            # after the retained episodes instead of rebuilding them.
+            start = len(episodes.ids)
+            pending = []
+            cache = [clone_cache_entry(entry, min_capacity_tokens=0, eval_targets=pending)
+                     for entry in episodes.cache]
+            self.mx.eval(pending)
+            positions, next_position = self._positions(ids[:, start:], observations[len(episodes.observations):])
+            return (cache, start, start, positions + episodes.next_position,
+                    next_position + episodes.next_position)
         # Recurrent GDN state cannot be truncated. After a slide, restore the
         # common text prefix and rebuild retained pairs from their vision features.
         system_ids = token_ids[:first_image]
@@ -340,6 +424,9 @@ class AppleBackend:
                         # A replacement glyph can be a pending byte of a UTF-8
                         # character, including whitespace when the token completes.
                         has_thought_text = bool(content.replace("\ufffd", "").strip())
+            elif self.draft_tokens and st.ACTION_START_ID in tokens:
+                # The action body cannot contain a thought, so it can be verified in blocks.
+                return self._decode_action(hidden, cache, next_position, budget, tokens, state)
             else:
                 logits = self._compact_logits(hidden)
                 # Apply the remaining output budget before the nucleus cutoff.
@@ -358,6 +445,115 @@ class AppleBackend:
             # the recurrent and attention cache on each step in either mode.
             mx.eval(hidden, [entry.state for entry in cache])
         raise ValueError("MLX output budget ended before a complete action")
+
+    def _episode_boundary(self, token_ids, starts):
+        """Token index where the turn after the last retained episode begins, or 0."""
+        episodes = len(self.history._episodes)
+        if not episodes or episodes >= len(starts):
+            return 0
+        known = self._episode_prefix
+        index = starts[episodes]
+        while index > 0 and token_ids[index - 1] != st.IM_END_ID:
+            index -= 1
+        # Resume in text right after the end marker of the last episode's reply.
+        boundary = index
+        if boundary <= starts[episodes - 1] or (known is not None and known.ids == token_ids[:boundary]):
+            return 0
+        return boundary
+
+    def _draft(self, tokens, state, remaining):
+        """Copy the continuation of the latest earlier match of the reply's suffix.
+
+        Actions repeat their key chunks and often their predecessor, so the
+        current reply and the last few replies serve as the draft source.
+        """
+        limit = min(self.draft_tokens, remaining - 1)
+        if limit <= 0:
+            return []
+        grammar = self.grammar
+        sources = [tokens[:-1], *reversed(self._recent_replies)]
+        for width in (3, 2, 1):
+            if len(tokens) < width:
+                continue
+            key = tokens[-width:]
+            for source in sources:
+                for start in range(len(source) - width, -1, -1):
+                    if source[start:start + width] != key:
+                        continue
+                    draft, walk = [], state
+                    for token in source[start + width:start + width + limit]:
+                        column = self._column.get(token)
+                        nxt = grammar.next_state(walk, token)
+                        if column is None or nxt < 0 or self._costs_host[walk][column] > remaining - len(draft) - 1:
+                            break
+                        draft.append(token)
+                        walk = nxt
+                        if token == st.ACTION_END_ID:
+                            break
+                    if draft:
+                        return draft
+        return []
+
+    def _decode_action(self, hidden, cache, next_position, budget, tokens, state):
+        """Sample the action body, verifying copied draft blocks in one forward pass each."""
+        from mlx_vlm.speculative.cache_state import rollback_speculative_cache, start_speculative_cache
+
+        mx, grammar = self.mx, self.grammar
+        temperature, top_p = self.sampling["action_temperature"], self.sampling["action_top_p"]
+        costs = self._costs_host
+
+        def distribution(rows, walk_states, base_index):
+            def at(i):
+                legal = costs[walk_states[i]] <= budget - (base_index + i) - 1
+                return _action_distribution(rows[i], legal, temperature, top_p)
+            return at
+
+        rows = np.array(self._compact_logits(hidden).reshape(1, -1).astype(mx.float32))
+        _, column = _verify_draft(rows, [], distribution(rows, [state], len(tokens)), self._rng)
+        drafted = accepted_total = blocks = 0
+        while True:
+            if column < 0:
+                raise ValueError("MLX action sampling has no finite legal token")
+            pending = int(grammar.token_ids[column])
+            state = grammar.next_state(state, pending)
+            if state < 0:
+                raise ValueError("MLX produced an invalid action grammar transition")
+            tokens.append(pending)
+            if pending == st.ACTION_END_ID:
+                self.last_draft_stats = {"draft_tokens": drafted, "accepted_draft_tokens": accepted_total,
+                                         "verify_passes": blocks}
+                return tokens
+            draft = self._draft(tokens, state, budget - len(tokens))
+            block = [pending, *draft]
+            first = next_position + len(tokens) - 1
+            positions = mx.broadcast_to(mx.arange(first, first + len(block), dtype=mx.int32)[None, None, :],
+                                        (3, 1, len(block)))
+            transaction = start_speculative_cache(cache, len(block)) if draft else None
+            hidden = self.lm.model(mx.array([block], dtype=mx.int32), position_ids=positions, cache=cache)
+            logits = self._compact_logits(hidden)[0].astype(mx.float32)
+            mx.eval(logits, [entry.state for entry in cache])
+            rows = np.array(logits)
+            walk_states = [state]
+            for token in draft:
+                walk_states.append(grammar.next_state(walk_states[-1], token))
+            ends = bool(draft) and draft[-1] == st.ACTION_END_ID
+            accepted, column = _verify_draft(
+                rows, [self._column[token] for token in draft],
+                distribution(rows, walk_states, len(tokens)), self._rng, bonus=not ends)
+            finished = ends and accepted == len(draft)
+            if transaction is not None:
+                # The end marker is never part of the cached prefix; the next prompt supplies it.
+                rollback_speculative_cache(cache, transaction, accepted - finished, len(block))
+                mx.eval([entry.state for entry in cache])
+            tokens.extend(draft[:accepted])
+            state = walk_states[accepted]
+            drafted += len(draft)
+            accepted_total += accepted
+            blocks += 1
+            if finished:
+                self.last_draft_stats = {"draft_tokens": drafted, "accepted_draft_tokens": accepted_total,
+                                         "verify_passes": blocks}
+                return tokens
 
     def generate(self, system, frame, max_tokens, *, action_only=True, force_thought=False,
                  observation_index=None):
@@ -401,7 +597,22 @@ class AppleBackend:
             cursor = offset + obs.features.shape[0]
         pieces.append(self.lm.model.embed_tokens(ids[:, cursor:]))
         embeddings = mx.concatenate(pieces, axis=1)
-        hidden = self._prefill(ids[:, start:], embeddings, positions, cache, 0, len(token_ids) - start)
+        stop = len(token_ids) - start
+        boundary = self._episode_boundary(token_ids, starts) - start
+        if 0 < boundary < stop:
+            # Keep the state after the retained episodes for the turn after the next thought.
+            from mlx_vlm.apc_adapters import clone_cache_entry
+
+            self._prefill(ids[:, start:], embeddings, positions, cache, 0, boundary)
+            pending = []
+            snapshot = [clone_cache_entry(entry, min_capacity_tokens=0, eval_targets=pending) for entry in cache]
+            mx.eval(pending)
+            episodes = len(self.history._episodes)
+            self._episode_prefix = _Prefix(token_ids[:start + boundary], serials[:episodes], snapshot,
+                                           int(positions[0, 0, boundary - 1].item()) + 1)
+            hidden = self._prefill(ids[:, start:], embeddings, positions, cache, boundary, stop)
+        else:
+            hidden = self._prefill(ids[:, start:], embeddings, positions, cache, 0, stop)
         decode_started = perf_counter()
         tokens = self._decode(hidden, cache, next_position, max_tokens, action_only, force_thought)
         reply = self.tokenizer.decode(tokens, skip_special_tokens=False)
@@ -413,6 +624,7 @@ class AppleBackend:
         validated_decoder_policy(action_only, tokens, reply)
         self.last_reasoning_context = self.history.snapshot(system)
         self.history.append(system, current, reply, observation_index)
+        self._recent_replies.append(tokens)
         # The last sampled token has not been fed back through the language model.
         self._turn_prefix = _Prefix(token_ids + tokens[:-1], serials, cache, next_position + len(tokens) - 1)
         self.last_metrics = {
