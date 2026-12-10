@@ -426,6 +426,8 @@ class AppleBackend:
         # MLX reports its process-wide high-water mark. Keep it across resets.
         try:
             self.last_metrics["peak_memory_bytes"] = int(mx.get_peak_memory())
+            self.last_metrics["active_memory_bytes"] = int(mx.get_active_memory())
+            self.last_metrics["cache_memory_bytes"] = int(mx.get_cache_memory())
         except (AttributeError, RuntimeError):
             pass
         return reply
