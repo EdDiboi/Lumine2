@@ -404,7 +404,6 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
                 executor, session.dispatch, path, data, request.headers, owner, request.url.scheme == "https",
                 time.perf_counter(),
             )
-            future.add_done_callback(release_slot)
             response = await asyncio.shield(future)
             response.headers["Cache-Control"] = "no-store"
             if prepare and path in ("/reset", "/v1/frames") and isinstance(response, JSONResponse):
@@ -416,6 +415,14 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
         finally:
             if future is None:
                 busy = False
+            elif future.done():
+                # Awaiting an already completed dispatch need not yield to
+                # the loop. Free the slot before sending the response.
+                release_slot(future)
+            else:
+                # A disconnected request must keep its slot while the model
+                # is still running, even though its HTTP task has ended.
+                future.add_done_callback(release_slot)
 
     async def http_error(request, exc):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)

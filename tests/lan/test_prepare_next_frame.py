@@ -68,7 +68,7 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
 
     async def reset(self, system="first"):
         response = await self.client.post("/reset", json={"system": system})
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 200, response.json().get("detail"))
         # Match ModelClient, including on systems with stricter cookie policies.
         lease = response.json()["session_id"]
         self.client.headers["X-Session-Id"] = lease
@@ -79,8 +79,24 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/v1/frames", content=self.jpeg if data is None else data, headers={
             "Content-Type": "image/jpeg", "X-Frame-Index": str(index),
         })
-        self.assertEqual(response.status_code, status)
+        self.assertEqual(response.status_code, status, response.json().get('detail'))
         return response
+
+    async def test_already_completed_dispatch_releases_slot_inline(self):
+        async with self.service():
+            loop = asyncio.get_running_loop()
+
+            def immediate(executor, fn, *args):
+                # An already finished Future schedules callbacks for the next
+                # event-loop turn. Awaiting it succeeds immediately.
+                result = loop.create_future()
+                result.set_result(fn(*args))
+                return result
+
+            with patch.object(loop, "run_in_executor", immediate):
+                await self.reset()
+                await self.frame()
+                self.assertFalse((await self.client.get("/health")).json()["busy"])
 
     async def test_prepare_runs_only_after_send_on_model_thread(self):
         threads = []
