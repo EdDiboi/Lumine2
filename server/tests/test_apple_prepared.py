@@ -283,6 +283,37 @@ class PreparedPrefixTests(unittest.TestCase):
                 b.generate("x", _frame(6), 32)
                 self.assertFalse(b.last_metrics["reused_retained"])
 
+    def test_new_pause_reuses_image_before_the_previous_action(self):
+        for moving in (False, True):
+            with self.subTest(moving=moving):
+                b = self.backend()
+                # The opening frame has already gone. Pause on the second one.
+                image = b.history.entries("x")[0][0]
+                paused = _Observation(3, image.features, image.grid)
+                b.generate("x", paused, 32)
+                prefix = b._static.retained
+                self.assertIsNotNone(prefix)
+                self.assertIsNot(prefix.cache, b._turn_prefix.cache)
+                self.assertFalse(b.last_metrics["reused_initial"])
+                # Same visual input, different action in history.
+                changed = st.ACTION_START + "2 1 0" + st.ACTION_SEP * 6 + st.ACTION_END
+                b.history.append("x", paused, changed)
+                current = _frame(4) if moving else _Observation(4, image.features, image.grid)
+                ids, _, _ = b._prompt("x", b.history.entries("x"), current)
+                b.generate("x", current, 32)
+                self.assertFalse(b.last_metrics["reused_prefill"])
+                self.assertTrue(b.last_metrics["reused_initial"])
+                self.assertEqual(b.last_metrics["prepared_tokens"], 0)
+                self.assertEqual(b.last_metrics["cached_prefix_tokens"], len(prefix.ids))
+                rows = np.hstack(b._turn_prefix.cache[0].state)
+                np.testing.assert_array_equal(rows[0], ids)
+                self.assertEqual(np.count_nonzero(rows[1] == -2), 880 if moving else 1760)
+                if moving:
+                    self.assertIsNone(b._initial_image)
+                else:
+                    self.assertIs(b._static.retained, prefix)
+                    self.assertIsNot(prefix.cache, b._turn_prefix.cache)
+
     def test_resume_requires_unchanged_prompt_and_layout(self):
         for change in ("chunk", "replay", "tokens", "grid"):
             with self.subTest(change=change):

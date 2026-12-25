@@ -813,7 +813,7 @@ class AppleBackend:
                                          "verify_passes": blocks}
                 return tokens
 
-    def prepare_next_frame(self, system):
+    def prepare_next_frame(self, system, *, stable=False):
         """Stage known rows of the next two-image slide on a private cache.
 
         The next image need not be available. Only use the previous image
@@ -845,10 +845,15 @@ class AppleBackend:
                 and snapshot.replay is self._replay):
             return
         first = starts[0]
-        # Leave at most 896 rows for arrival. A few extra rows in that
-        # call would cost another 64-row tile in most wide projections.
-        # Keep both calls in the original gate and attention regimes.
-        end = max(first + 896, len(token_ids) - 896)
+        if stable:
+            # On a repeated image, end the local split after the 880 image
+            # tokens and six template tokens. A different action can then
+            # reuse this prefix. Check all token IDs again before reuse.
+            end = first + 886
+        else:
+            # Leave at most 896 rows for arrival. A few extra rows would
+            # cost another 64-row tile in most wide projections.
+            end = max(first + 896, len(token_ids) - 896)
         if (end >= starts[1] or not 1776 <= len(token_ids) - first <= 1900
                 or token_ids[:first] != self._system_prefix.ids):
             return
@@ -1039,7 +1044,7 @@ class AppleBackend:
                 # A synchronous split counts as part of this request's prefill.
                 # Unsupported layouts and failed staging use the ordinary slide.
                 try:
-                    self.prepare_next_frame(system)
+                    self.prepare_next_frame(system, stable=True)
                 except (MemoryError, RuntimeError, ValueError):
                     self._prepared = None
                     logging.getLogger(__name__).warning("Skipped optional static prefill split.")
@@ -1052,6 +1057,8 @@ class AppleBackend:
                 if saved is not None:
                     snapshot = _StaticPrompt(current.features, token_ids, self.prefill_chunk, next_position,
                                              saved, replay, retained=retained)
+            if local and retained is not None and self._initial_image is None:
+                self._initial_image = _InitialImage(current.features, retained, replay)
             if local or restored:
                 prepared = None
             if len(observations) == 1 and action_only and start == starts[0]:
