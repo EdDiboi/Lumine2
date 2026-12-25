@@ -323,7 +323,12 @@ def _paired_z_kernel():
     uint tile = gid * 4 + sg - min(gid + 1, 256u) * 2;
     uint tr = tile % 4 + tile / 256 * 4, tc = tile / 4 % 64;
     uint full = T / 128;
-    if (tile >= full * 256) {
+    if constexpr (DENSE_Z) {
+        // Reuse each 64-row slice of the unmodified weight across token tiles.
+        uint row_tiles = (T + 31) / 32;
+        tr = tile % row_tiles;
+        tc = tile / row_tiles;
+    } else if (tile >= full * 256) {
         uint tail = tile - full * 256;
         tr = 4 * full + tail / 64;
         tc = tail % 64;

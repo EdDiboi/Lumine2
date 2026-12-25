@@ -30,22 +30,36 @@ class AffinePrefillTests(unittest.TestCase):
         mlp.gate_proj = projection(4096, 12288)
         mlp.up_proj = projection(4096, 12288)
         mlp.down_proj = projection(12288, 4096)
+        query = projection(4096, 8192)
         out = projection(4096, 4096)
         lut = silu_table()
-        for rows in (6, 767, 768, 774, 896, 906, 1024, 1025, 1792, 1798, 1900, 1901):
+        for rows in (6, 767, 768, 774, 896, 897, 901, 904, 905, 906, 912, 913, 1024, 1025,
+                     1775, 1776, 1791, 1792, 1793, 1798, 1800, 1801, 1808, 1809, 1900, 1901):
             with self.subTest(rows=rows):
                 x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
                 residual = mx.random.normal(x.shape, dtype=mx.bfloat16)
+                expected_q = query(x)
                 expected_h = residual + out(x)
                 expected = expected_h + mlp(expected_h)
-                with (patch.object(fused, "_swiglu_kernel", wraps=fused._swiglu_kernel) as gate,
+                with (patch.object(fused, "_tail_query_kernel", wraps=fused._tail_query_kernel) as tail_query,
+                      patch.object(fused, "_swiglu_kernel", wraps=fused._swiglu_kernel) as gate,
                       patch.object(fused, "_add_kernel", wraps=fused._add_kernel) as add,
+                      patch.object(fused, "_tail_swiglu_kernel", wraps=fused._tail_swiglu_kernel) as tail_gate,
+                      patch.object(fused, "_tail_add_kernel", wraps=fused._tail_add_kernel) as tail_down,
+                      patch.object(fused, "_tail_out_kernel", wraps=fused._tail_out_kernel) as tail_out,
                       patch.object(fused, "_flat_add_kernel", wraps=fused._flat_add_kernel) as flat):
+                    q = fused.project_query(query, x)
                     h = fused.project_residual(out, x, residual)
                     actual = fused.prefill_mlp(mlp, h, lut, h)
-                active = int(768 <= rows <= 1024 or 1792 <= rows <= 1900)
-                self.assertEqual(gate.call_count, active)
-                self.assertEqual(add.call_count, 2 * int(768 <= rows <= 1024))
-                self.assertEqual(flat.call_count, 2 * int(1792 <= rows <= 1900))
+                active = int(768 <= rows <= 1024 or 1776 <= rows <= 1900)
+                tail = int(897 <= rows <= 912)
+                self.assertEqual(tail_query.call_count, int(tail or 1793 <= rows <= 1808))
+                self.assertTrue(mx.array_equal(q.view(mx.uint16), expected_q.view(mx.uint16)).item())
+                self.assertEqual(gate.call_count, active - tail)
+                self.assertEqual(tail_gate.call_count, tail)
+                self.assertEqual(tail_down.call_count, tail)
+                self.assertEqual(tail_out.call_count, tail)
+                self.assertEqual(add.call_count, 2 * int(768 <= rows <= 1024) - 2 * tail)
+                self.assertEqual(flat.call_count, 2 * int(1776 <= rows <= 1900))
                 self.assertTrue(mx.array_equal(h.view(mx.uint16), expected_h.view(mx.uint16)).item())
                 self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())

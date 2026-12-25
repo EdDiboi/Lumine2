@@ -187,6 +187,9 @@ class _StaticPrompt:
     # Once the forced marker has run on the cloned layout, cache includes it.
     marker: np.ndarray | None = None
     proposal: _FirstProposal | None = None
+    # An independent branch ending before the second image. Kept only
+    # while the prompt contains two copies of the same observation.
+    retained: _Prefix | None = None
 
 
 @dataclass
@@ -195,6 +198,7 @@ class _Prepared:
     grid: tuple[int, int, int]
     length: int
     elapsed_ms: float
+    replay: object
 
 
 def _image_positions(token_ids, observations, config):
@@ -243,6 +247,15 @@ def _branch_cache(mx, cache):
     branch = [_branch_entry(entry, pending) for entry in cache]
     mx.eval(pending)
     return branch
+
+
+def _snapshot_copy(mx, cache):
+    """Let the live branch continue if the optional copy cannot be saved."""
+    try:
+        return _branch_cache(mx, cache)
+    except (MemoryError, RuntimeError, ValueError):
+        logging.getLogger(__name__).warning("Skipped optional prefill snapshot.")
+        return None
 
 
 def _completion_costs(grammar):
@@ -474,7 +487,7 @@ class AppleBackend:
         # GDN gates and the dense BF16 K/V projections differ here.
         layout = getattr(self, "_slide_layout", None)
         merge = (layout is not None and self.prefill_chunk == 1024
-                 and start == 0 and 1792 <= stop <= 1900 and not need_hidden
+                 and start == 0 and 1776 <= stop <= 1900 and not need_hidden
                  and embeddings is not None and embeddings.shape == (1, stop, 4096)
                  and embeddings.dtype == self.mx.bfloat16
                  and positions.shape == (3, 1, stop) and positions.dtype == self.mx.int32
@@ -800,8 +813,7 @@ class AppleBackend:
         if (not getattr(self, "_slide_layout", None) or self.prefill_chunk != 1024
                 or self.history.history_frames != 2 or self.history._episodes
                 or self._turn_prefix is None or len(self._turn_prefix.observations) != 2
-                or self._system_prefix is None or self.history._system != system
-                or self._static is not None):
+                or self._system_prefix is None or self.history._system != system):
             return
         started = perf_counter()
         entries = self.history.entries(system)
@@ -813,6 +825,13 @@ class AppleBackend:
         # Use a placeholder to render the complete template, not as input.
         # The language model never sees an estimated or duplicated frame.
         token_ids, starts, observations = self._prompt(system, entries, retained)
+        # A repeated image can produce a different action. Skip staging
+        # only if the full prompt is still eligible for snapshot reuse.
+        snapshot = self._static
+        if (snapshot is not None and snapshot.features is retained.features
+                and snapshot.ids == token_ids and snapshot.chunk == self.prefill_chunk
+                and snapshot.replay is self._replay):
+            return
         first = starts[0]
         # Leave at most 896 rows for arrival. A few extra rows in that
         # call would cost another 64-row tile in most wide projections.
@@ -838,16 +857,23 @@ class AppleBackend:
         self._prefill(ids, embeddings, positions, cache, 0, end - first, need_hidden=False)
         following = int(layout[0][0, 0, end - 1]) + 1
         prefix = _Prefix(token_ids[:end], (retained.serial,), cache, following)
-        self._prepared = _Prepared(prefix, retained.grid, len(token_ids), (perf_counter() - started) * 1000)
+        self._prepared = _Prepared(prefix, retained.grid, len(token_ids),
+                                   (perf_counter() - started) * 1000, self._replay)
 
-    def _prepare_turn(self, token_ids, serials, starts, ids, observations, action_only):
+    def _prepare_turn(self, token_ids, serials, starts, ids, observations, action_only, *, retain=False):
         mx = self.mx
+        retained = None
         prepared, self._prepared = self._prepared, None
         if (prepared is not None and action_only and len(observations) == 2
                 and self.prefill_chunk == 1024 and len(token_ids) == prepared.length
-                and observations[1].grid == prepared.grid
+                and prepared.replay is getattr(self, "_replay", None)
+                and observations[0].grid == observations[1].grid == prepared.grid
                 and prepared.prefix.matches(token_ids, serials)):
-            self._turn_prefix = prepared.prefix
+            prefix = self._turn_prefix = prepared.prefix
+            if retain:
+                saved = _snapshot_copy(mx, prefix.cache)
+                if saved is not None:
+                    retained = _Prefix(prefix.ids, prefix.observations, saved, prefix.next_position)
         else:
             prepared = None
         cache, start, cached_tokens, positions, next_position = self._resume(
@@ -885,7 +911,7 @@ class AppleBackend:
         else:
             hidden = self._prefill(ids[:, start:], embeddings, positions, cache, 0, stop,
                                    need_hidden=need_hidden)
-        return cache, cached_tokens, next_position, hidden, start, prepared
+        return cache, cached_tokens, next_position, hidden, start, prepared, retained
 
     def generate(self, system, frame, max_tokens, *, action_only=True, force_thought=False,
                  observation_index=None):
@@ -923,9 +949,18 @@ class AppleBackend:
                   and not self.history._episodes and observations[0].features is current.features)
         snapshot, self._static = self._static, None
         replay = getattr(self, "_replay", None)
-        reused = (static and snapshot is not None and snapshot.features is current.features
-                  and snapshot.ids == token_ids and snapshot.chunk == self.prefill_chunk
-                  and snapshot.replay is replay)
+        same_prompt = (snapshot is not None and action_only and self.history.history_frames == 2
+                       and len(observations) == 2 and not self.history._episodes
+                       and snapshot.features is observations[0].features and snapshot.ids == token_ids
+                       and snapshot.chunk == self.prefill_chunk and snapshot.replay is replay)
+        reused = static and same_prompt
+        # On the first moving frame after a pause only the left image
+        # matches. Resume before the right image, including its rotary start.
+        resumed = (same_prompt and not static and snapshot.retained is not None
+                   and self._prepared is None and current.grid == observations[0].grid == (1, 44, 80))
+        if resumed:
+            branch = snapshot.retained
+            self._turn_prefix = _Prefix(branch.ids, (serials[0],), branch.cache, branch.next_position)
         # Record only on a cloned hit. The original slide can have different
         # K/V capacity, whereas each cloned hit uses the same padded layout.
         memo = None
@@ -942,11 +977,24 @@ class AppleBackend:
             cached_tokens, hidden = len(token_ids), None
         else:
             snapshot = None
-            cache, cached_tokens, next_position, hidden, start, prepared = self._prepare_turn(
-                token_ids, serials, starts, ids, observations, action_only)
+            local = static and self._prepared is None
+            if local:
+                # A synchronous split counts as part of this request's prefill.
+                # Unsupported layouts and failed staging use the ordinary slide.
+                try:
+                    self.prepare_next_frame(system)
+                except (MemoryError, RuntimeError, ValueError):
+                    self._prepared = None
+                    logging.getLogger(__name__).warning("Skipped optional static prefill split.")
+            cache, cached_tokens, next_position, hidden, start, prepared, retained = self._prepare_turn(
+                token_ids, serials, starts, ids, observations, action_only, retain=static)
             if static and (start == starts[0] or prepared is not None):
-                snapshot = _StaticPrompt(current.features, token_ids, self.prefill_chunk, next_position,
-                                         _branch_cache(mx, cache), replay)
+                saved = _snapshot_copy(mx, cache)
+                if saved is not None:
+                    snapshot = _StaticPrompt(current.features, token_ids, self.prefill_chunk, next_position,
+                                             saved, replay, retained=retained)
+            if local:
+                prepared = None
         decode_started = perf_counter()
         tokens = self._decode(hidden, cache, next_position, max_tokens, action_only, force_thought, memo)
         reply = self.tokenizer.decode(tokens, skip_special_tokens=False)
@@ -967,6 +1015,7 @@ class AppleBackend:
             "prefill_ms": round((decode_started - prefill_started) * 1000, 3),
             "decode_ms": round((decoded - decode_started) * 1000, 3),
             "reused_prefill": reused,
+            "reused_retained": resumed,
             "prepared_tokens": start - starts[0] if prepared else 0,
             "prepare_ms": round(prepared.elapsed_ms, 3) if prepared else 0.0,
             "input_tokens": len(token_ids),

@@ -419,7 +419,7 @@ def attention(q, k, v, *, mask, cache, scale, qg=None):
                 # The GEMM path uses the logical slice, the custom kernels
                 # bound their own accesses to the valid prefix.
                 return _draft(q, keys if n < 16 else k, values, m)
-            if (512 <= n <= 1024 or 1792 <= n <= 1900) and capacity >= ((m + 31) // 32) * 32:
+            if (512 <= n <= 1024 or 1776 <= n <= 1900) and capacity >= ((m + 31) // 32) * 32:
                 if qg is None or (qg.dtype == mx.bfloat16 and qg.shape == (1, n, 8192)):
                     return _long(q, keys, values, m, qg)
     out = qwen.scaled_dot_product_attention(q, k, v, mask=mask, cache=cache, scale=scale)

@@ -30,9 +30,9 @@ class SlideScheduleTests(unittest.TestCase):
                     for call in b._replay.prefill.call_args_list]
 
         for layout in ("bf16", "affine8"):
-            for rows in (1792, 1797, 1798, 1900):
+            for rows in (1776, 1791, 1792, 1797, 1798, 1900):
                 self.assertEqual(schedule(rows, layout), [(rows, layout)])
-        for rows in (1791, 1901):
+        for rows in (1775, 1901):
             self.assertEqual(schedule(rows), [(1024, None), (rows - 1024, None)])
         for kwargs in (dict(layout=None), dict(hidden=True), dict(supported=False),
                        dict(axes=1), dict(dtype=np.int64)):
@@ -72,14 +72,13 @@ class DenseMergeTests(unittest.TestCase):
         import mlx.core as mx
         from mlx_vlm.models.cache import ArraysCache, KVCache
         from mlx_vlm.models.qwen3_5.language import Qwen3_5DecoderLayer
-        from sash import apple_attention, apple_replay, apple_sdpa
+        from sash import apple_attention, apple_dense, apple_replay, apple_sdpa
         from sash.apple_gdn import silu_table
 
         if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
             self.skipTest("requires supported M5 attention")
         mx.random.seed(751)
-        # One recurrent layer and one attention layer. Keep their true projection
-        # widths and reduce only the unrelated MLP to limit test memory.
+        # Exercise the full recurrent MLP and the fallback on the attention layer.
         config = SimpleNamespace(
             hidden_size=4096, intermediate_size=32, full_attention_interval=4,
             linear_num_value_heads=32, linear_num_key_heads=16, linear_key_head_dim=128,
@@ -87,7 +86,9 @@ class DenseMergeTests(unittest.TestCase):
             num_attention_heads=16, num_key_value_heads=4, head_dim=256, attention_bias=False,
             max_position_embeddings=262144, rope_parameters=dict(
                 partial_rotary_factor=0.25, rope_theta=10_000_000, mrope_section=[11, 11, 10]))
-        layers = [Qwen3_5DecoderLayer(config, i) for i in (0, 3)]
+        full = SimpleNamespace(**vars(config))
+        full.intermediate_size = 12288
+        layers = [Qwen3_5DecoderLayer(full, 0), Qwen3_5DecoderLayer(config, 3)]
         for layer in layers:
             layer.set_dtype(mx.bfloat16)
             layer.eval()
@@ -110,16 +111,19 @@ class DenseMergeTests(unittest.TestCase):
             self.assertEqual(cache[1].offset, 1297 + x.shape[1])
             return mx.concatenate(outputs, axis=1), *cache[0].state, *cache[1].state
 
-        for rows in (1792, 1797, 1798, 1900):
+        for rows in (1776, 1791, 1792, 1797, 1798, 1900):
             with self.subTest(rows=rows):
                 x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
                 t = mx.arange(rows)
                 pos = mx.stack((t // 880, (t // 40) % 22, t % 40))[:, None, :] + 1297
-                expected = run(x, pos, False)
+                with patch.object(apple_dense, "dense_mlp", return_value=None):
+                    expected = run(x, pos, False)
                 with (patch.object(apple_attention, "_dense_kv", wraps=apple_attention._dense_kv) as kv,
+                      patch.object(apple_dense, "_residual_pack", wraps=apple_dense._residual_pack) as pack,
                       patch.object(apple_replay, "_split_gates", wraps=apple_replay._split_gates) as gates):
                     actual = run(x, pos, True)
                 self.assertEqual(kv.call_count, 2)
+                pack.assert_called_once()
                 gates.assert_not_called()
                 for name, got, ref in zip(("hidden", "conv", "state", "K", "V"), actual, expected, strict=True):
                     self.assertEqual(got.dtype, ref.dtype)

@@ -98,7 +98,13 @@ def _split_gates(gdn, inputs):
 def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, residual=None):
     gdn = layer.linear_attn
     B, S, _ = inputs.shape
-    mixed_qkv = gdn.in_proj_qkv(inputs)
+    dense = lut is not None and record is None and S >= 768 and type(gdn.in_proj_qkv) is nn.Linear
+    if dense or residual is not None:
+        from sash.apple_affine import project_query
+
+        mixed_qkv = project_query(gdn.in_proj_qkv, inputs)
+    else:
+        mixed_qkv = gdn.in_proj_qkv(inputs)
     packed = lut is not None and mixed_qkv.dtype == mx.bfloat16 and mixed_qkv.shape == (1, S, 8192)
     combined = packed and record is None and S >= 768 and not gdn.training
     if not combined:
@@ -169,6 +175,10 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
         from sash.apple_affine import project_residual
 
         return project_residual(gdn.out_proj, out, residual)
+    if dense:
+        from sash.apple_dense import dense_project
+
+        return dense_project(gdn.out_proj, out, 4096)
     return gdn.out_proj(out)
 
 
@@ -198,12 +208,20 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
                                 split_kv=merged_layout == "bf16")
             else:
                 out = layer.self_attn(inputs, mask=mask, cache=entry, position_ids=positions)
-            if residual is None:
-                h, inputs = residual_norm(h, out, layer.post_attention_layernorm)
+            packed_output = None
+            if residual is None and type(layer.mlp.gate_proj) is nn.Linear:
+                from sash.apple_dense import dense_mlp
+
+                packed_output = dense_mlp(layer.mlp, out, lut, h, norm=layer.post_attention_layernorm)
+            if packed_output is not None:
+                h = packed_output
             else:
-                h, inputs = out, layer.post_attention_layernorm(out)
+                if residual is None:
+                    h, inputs = residual_norm(h, out, layer.post_attention_layernorm)
+                else:
+                    h, inputs = out, layer.post_attention_layernorm(out)
+                h = prefill_mlp(layer.mlp, inputs, lut, h)
             next_norm = layers[i + 1].input_layernorm if i + 1 < len(layers) else model.norm
-            h = prefill_mlp(layer.mlp, inputs, lut, h)
             inputs = next_norm(h)
         elif layer.is_linear:
             h = h + _linear_attention(layer, layer.input_layernorm(h), entry, record, i, lut, False)

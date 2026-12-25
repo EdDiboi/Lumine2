@@ -81,7 +81,7 @@ class CachedSDPATests(unittest.TestCase):
             self.cache = type(self.cache)()
             self.append(prefix)
             self.cache.prefix_cache_reserve(prefix + 1900)
-            for rows in (1792, 1798, 1900):
+            for rows in (1776, 1791, 1792, 1798, 1900):
                 with self.subTest(prefix=prefix, rows=rows):
                     self.cache.trim(self.cache.offset - prefix)
                     k, v = self.append(rows)

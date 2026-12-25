@@ -35,7 +35,7 @@ class PairedZTests(unittest.TestCase):
         dense.weight = rand(4096, 4096) * 0.01
         gdn = SimpleNamespace(head_v_dim=128, in_proj_z=proj, A_log=rand(32), dt_bias=rand(32))
         state = rand(1, 32, 128, 128, dtype=mx.float32)
-        for rows in (767, 768, 774, 896, 1024, 1025, 1791, 1792, 1798, 1900, 1901):
+        for rows in (767, 768, 774, 896, 1024, 1025, 1775, 1776, 1791, 1792, 1798, 1900, 1901):
             with self.subTest(rows=rows):
                 initial = None if rows in (768, 1798) else state
                 x = rand(1, rows, 4096)
@@ -50,7 +50,7 @@ class PairedZTests(unittest.TestCase):
                     with patch.object(apple_gdn, "_paired_z_kernel",
                                       wraps=apple_gdn._paired_z_kernel) as make_kernel:
                         result = apple_gdn.paired_z(gdn, x, *args, initial)
-                    self.assertEqual(make_kernel.call_count, int(768 <= rows <= 1024 or 1792 <= rows <= 1900))
+                    self.assertEqual(make_kernel.call_count, int(768 <= rows <= 1024 or 1776 <= rows <= 1900))
                     for got, ref in zip(result, expected, strict=True):
                         self.assertEqual(got.dtype, ref.dtype)
                         self.assertEqual(got.shape, ref.shape)

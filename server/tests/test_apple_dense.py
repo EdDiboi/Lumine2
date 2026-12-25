@@ -24,17 +24,24 @@ class DensePrefillTests(unittest.TestCase):
             mx.eval(proj.weight)
         mlp.eval()
         lut = silu_table()
-        for rows in (17, 767, 768, 774, 896, 901, 1024, 1025, 1791, 1792, 1798, 1900, 1901):
+        norm = nn.RMSNorm(4096, eps=1.e-6)
+        norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
+        for rows in (17, 767, 768, 769, 774, 784, 785, 895, 896, 897, 901, 912, 913, 1024, 1025,
+                     1775, 1776, 1791, 1792, 1793, 1798, 1808, 1809, 1900, 1901):
             with self.subTest(rows=rows):
                 x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
                 h = mx.random.normal(x.shape, dtype=mx.bfloat16)
                 result = dense_mlp(mlp, x, lut, h)
-                if not (768 <= rows <= 1024 or 1792 <= rows <= 1900):
+                if not (768 <= rows <= 1024 or 1776 <= rows <= 1900):
                     self.assertIsNone(result)
                     continue
                 expected = h + mlp(x)
                 self.assertTrue(mx.array_equal(expected.view(mx.uint16), result.view(mx.uint16)).item())
-                if rows >= 1792:
+                summed = h + x
+                expected = summed + mlp(norm(summed))
+                packed = dense_mlp(mlp, x, lut, h, norm=norm)
+                self.assertTrue(mx.array_equal(expected.view(mx.uint16), packed.view(mx.uint16)).item())
+                if rows >= 1776:
                     two = h + mx.concatenate((mlp(x[:, :1024]), mlp(x[:, 1024:])), axis=1)
                     self.assertTrue(mx.array_equal(two.view(mx.uint16), result.view(mx.uint16)).item())
 
@@ -43,5 +50,10 @@ class DensePrefillTests(unittest.TestCase):
         self.assertIsNone(dense_mlp(mlp, x.astype(mx.float16), lut, x))
         self.assertIsNone(dense_mlp(mlp, x, lut, x[:, :512]))
         self.assertIsNone(dense_mlp(mlp, x, lut[:256], x))
+        norm.eps = 1.e-5
+        self.assertIsNone(dense_mlp(mlp, x, lut, x, norm=norm))
+        norm.eps = 1.e-6
+        norm.weight = norm.weight.astype(mx.float32)
+        self.assertIsNone(dense_mlp(mlp, x, lut, x, norm=norm))
         mlp.gate_proj = nn.Linear(64, 64, bias=True)
         self.assertIsNone(dense_mlp(mlp, x, lut, x))

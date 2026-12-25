@@ -144,6 +144,137 @@ class PreparedPrefixTests(unittest.TestCase):
             b.generate("x", _Observation(serial, retained.features, retained.grid), 32)
         self.assertTrue(b.last_metrics["reused_prefill"])
 
+    def test_changed_action_on_static_hit_stages_next_prefix(self):
+        b = self.backend()
+        image = _frame(3)
+
+        def repeat(serial, slot):
+            keys = [st.ACTION_SEP] * 6
+            keys[slot] += " X"
+            reply = st.ACTION_START + "0 0 0" + "".join(keys) + st.ACTION_END
+            with patch.object(b, "_decode", return_value=b.tokenizer.encode(reply)):
+                b.generate("x", _Observation(serial, image.features, image.grid), 32)
+
+        repeat(3, 0)
+        repeat(4, 0)
+        b.prepare_next_frame("x")
+        self.assertIsNone(b._prepared)
+        previous_ids = b._static.ids
+
+        # A cache hit can sample a different action with the same token count.
+        repeat(5, 5)
+        self.assertTrue(b.last_metrics["reused_prefill"])
+        ids, _, _ = b._prompt("x", b.history.entries("x"), image)
+        self.assertEqual(len(ids), len(previous_ids))
+        self.assertNotEqual(ids, previous_ids)
+        b.prepare_next_frame("x")
+        self.assertIsNotNone(b._prepared)
+        repeat(6, 5)
+        self.assertFalse(b.last_metrics["reused_prefill"])
+        self.assertGreater(b.last_metrics["prepared_tokens"], 0)
+        np.testing.assert_array_equal(np.hstack(b._turn_prefix.cache[0].state)[0], ids)
+
+        # Once the same action repeats, the complete snapshot is useful again.
+        b.prepare_next_frame("x")
+        self.assertIsNone(b._prepared)
+        repeat(7, 5)
+        self.assertTrue(b.last_metrics["reused_prefill"])
+
+    def test_changed_action_before_movement_prepares_new_suffix(self):
+        b = self.backend()
+        retained = b.history.entries("x")[0][0]
+        reply = st.ACTION_START + "0 0 0" + (st.ACTION_SEP + " X") * 6 + st.ACTION_END
+        with patch.object(b, "_decode", return_value=b.tokenizer.encode(reply)):
+            b.generate("x", _Observation(3, retained.features, retained.grid), 32)
+        self.assertFalse(b.last_metrics["reused_prefill"])
+        b.prepare_next_frame("x")
+        b.generate("x", _frame(4), 32)
+        self.assertGreater(b.last_metrics["prepared_tokens"], 0)
+        rows = np.hstack(b._turn_prefix.cache[0].state)
+        # The placeholder never enters the new image's embeddings.
+        self.assertEqual(np.count_nonzero(rows[1] == -2), 880)
+        self.assertEqual(np.count_nonzero(rows[1] == -4), 880)
+        self.assertIsNone(b._static)
+
+    def test_motion_after_static_frames_reuses_only_the_retained_image(self):
+        for idle in (False, True):
+            with self.subTest(idle=idle):
+                b = self.backend()
+                image = b.history.entries("x")[0][0]
+                if idle:
+                    b.prepare_next_frame("x")
+                b.generate("x", _Observation(3, image.features, image.grid), 32)
+                self.assertIsNotNone(b._static.retained)
+                self.assertEqual(bool(b.last_metrics["prepared_tokens"]), idle)
+                b.generate("x", _Observation(4, image.features, image.grid), 32)
+                self.assertTrue(b.last_metrics["reused_prefill"])
+                self.assertFalse(b.last_metrics["reused_retained"])
+                b.generate("x", _frame(5), 32)
+                self.assertIsNone(b._static)
+                self.assertTrue(b.last_metrics["reused_retained"])
+                self.assertFalse(b.last_metrics["reused_prefill"])
+                self.assertEqual(b.last_metrics["prepared_tokens"], 0)
+                expected = self.backend()
+                expected.generate("x", _frame(5), 32)
+                self.assertEqual(expected._turn_prefix.next_position, b._turn_prefix.next_position)
+                np.testing.assert_array_equal(np.hstack(b._turn_prefix.cache[0].state),
+                                              np.hstack(expected._turn_prefix.cache[0].state))
+                b.generate("x", _frame(6), 32)
+                self.assertFalse(b.last_metrics["reused_retained"])
+
+    def test_resume_requires_unchanged_prompt_and_layout(self):
+        for change in ("chunk", "replay", "tokens", "grid"):
+            with self.subTest(change=change):
+                b = self.backend()
+                image = b.history.entries("x")[0][0]
+                b.generate("x", _Observation(3, image.features, image.grid), 32)
+                current = _frame(4)
+                if change == "chunk":
+                    b.prefill_chunk = 256
+                if change == "replay":
+                    b._replay = SimpleNamespace(_supported=lambda *a: True)
+                if change == "tokens":
+                    b._static.ids = b._static.ids[:-1] + [0]
+                if change == "grid":
+                    current.grid = (1, 80, 44)
+                b.generate("x", current, 32)
+                self.assertFalse(b.last_metrics["reused_retained"])
+
+    def test_optional_retention_failure_still_processes_current_input(self):
+        from sash import apple_backend
+
+        for failure in ("stage", "copy"):
+            with self.subTest(failure=failure):
+                b = self.backend()
+                image = b.history.entries("x")[0][0]
+                if failure == "stage":
+                    broken = patch.object(b, "prepare_next_frame", side_effect=RuntimeError)
+                else:
+                    b.prepare_next_frame("x")
+                    staged = b._prepared.prefix.cache
+                    clone = apple_backend._branch_cache
+
+                    def fail_optional(mx, cache):
+                        if cache is staged:
+                            raise MemoryError
+                        return clone(mx, cache)
+
+                    broken = patch.object(apple_backend, "_branch_cache", fail_optional)
+                with broken, self.assertLogs("sash.apple_backend", level="WARNING"):
+                    b.generate("x", _Observation(3, image.features, image.grid), 32)
+                self.assertIsNone(b._prepared)
+                self.assertTrue(b._static is None or b._static.retained is None)
+                self.assertEqual(bool(b.last_metrics["prepared_tokens"]), failure == "copy")
+                b.generate("x", _frame(4), 32)
+                self.assertFalse(b.last_metrics["reused_retained"])
+
+    def test_changed_runtime_discards_prepared_state(self):
+        b = self.backend()
+        b.prepare_next_frame("x")
+        b._replay = SimpleNamespace(_supported=lambda *a: True)
+        b.generate("x", _frame(3), 32)
+        self.assertEqual(b.last_metrics["prepared_tokens"], 0)
+
     def test_second_vision_start_stays_in_suffix(self):
         b = self.backend()
         ids, starts, obs = b._prompt("x", b.history.entries("x"), b.history.entries("x")[0][0])

@@ -82,8 +82,11 @@ def _dense_kv(proj, x):
 
 
 def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False):
+    from sash.apple_affine import project_query
+    from sash.apple_dense import dense_project
+
     n = x.shape[1]
-    qg = attn.q_proj(x)
+    qg = project_query(attn.q_proj, x)
     if split_kv:
         k, v = _dense_kv(attn.k_proj, x), _dense_kv(attn.v_proj, x)
     else:
@@ -99,4 +102,4 @@ def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False)
         from sash.apple_affine import project_residual
 
         return project_residual(attn.o_proj, out, residual)
-    return attn.o_proj(out)
+    return dense_project(attn.o_proj, out, 4096)
