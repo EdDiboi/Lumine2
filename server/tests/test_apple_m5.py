@@ -1,0 +1,145 @@
+"""Checks for the production Metal fast paths, independent of the full weights."""
+import importlib.util
+import unittest
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
+class M5Tests(unittest.TestCase):
+    def setUp(self):
+        import mlx.core as mx
+        if not mx.metal.is_available():
+            self.skipTest("requires Metal")
+        mx.set_default_device(mx.gpu)
+
+    def test_packed_convolution_bitwise(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        if mx.device_info().get("architecture") != "applegpu_g17s":
+            self.skipTest("requires the M5 reduction layout")
+        from sash.apple_gdn import packed_qkv, silu_table
+
+        mx.random.seed(174)
+        conv = nn.Conv1d(8192, 8192, 4, bias=False, groups=8192)
+        conv.weight = mx.random.normal((8192, 4, 1), dtype=mx.bfloat16)
+        lut = silu_table()
+        for length in (128, 771, 1024):
+            previous = mx.random.normal((1, 3, 8192), dtype=mx.bfloat16)
+            src = mx.random.normal((1, length, 8192), dtype=mx.bfloat16)
+            y = nn.silu(conv(mx.concatenate([previous, src], axis=1)))
+            q, k, v = [a.reshape(1, length, -1, 128) for a in mx.split(y, [2048, 4096], axis=-1)]
+            reference = (128**-1 * mx.fast.rms_norm(q, None, 1e-6 / 128),
+                         128**-0.5 * mx.fast.rms_norm(k, None, 1e-6 / 128), v)
+            actual = packed_qkv(previous, src, conv.weight, lut)
+            for value, expected in zip(actual, reference, strict=True):
+                self.assertTrue(mx.array_equal(value.view(mx.uint16), expected.view(mx.uint16)).item())
+
+    def test_rotary_padding_bitwise(self):
+        import mlx.core as mx
+        from mlx_vlm.models.qwen3_vl.vision import apply_rotary_pos_emb_vision
+        from sash.apple_vision import make_kernel
+        n = 3520
+        mx.random.seed(42)
+        x = mx.random.normal((n, 3456), dtype=mx.bfloat16)
+        rope = mx.random.uniform(shape=(n, 36), low=0, high=80)
+        q, k, v = mx.split(x.reshape(n, 3, 16, 72).transpose(1, 0, 2, 3), 3)
+        q, k = [apply_rotary_pos_emb_vision(y[None], rope)[0] for y in [q, k]]
+        out = make_kernel()(inputs=[x, mx.cos(rope), mx.sin(rope)],
+                            template=[("T", x.dtype), ("N", n)], grid=(n * 640, 1, 1),
+                            threadgroup=(256, 1, 1), output_shapes=[(1, 16, n, 80)] * 3,
+                            output_dtypes=[x.dtype] * 3)
+        for result, expected in zip(out, (q, k, v), strict=True):
+            self.assertTrue(mx.array_equal(result[..., :72], expected.transpose(0, 2, 1, 3)).item())
+            self.assertTrue(mx.all(result[..., 72:] == 0).item())
+
+    def test_preprocess_bitwise(self):
+        import mlx.core as mx
+        import numpy as np
+        from PIL import Image
+        from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLImageProcessor
+        from sash.apple_vision import PatchPixels
+        rng = np.random.default_rng(1)
+        p = Qwen3VLImageProcessor(min_pixels=1024, max_pixels=16777216)
+        p.image_mean = [0.1, 0.3, 0.6]
+        p.image_std = [0.2, 0.4, 0.8]
+        pack = PatchPixels(p, mx.bfloat16)
+        for h, w in ((720, 1280), (540, 960), (360, 640), (64, 32), (33, 195)):
+            im = Image.fromarray(rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8))
+            old = p(images=[im], return_tensors="np")
+            patches, grid = pack(im)
+            self.assertEqual(list(grid), old["image_grid_thw"][0].tolist())
+            ref = mx.array(old["pixel_values"]).astype(mx.bfloat16)
+            self.assertTrue(mx.array_equal(patches, ref).item())
+        self.assertIsNone(pack(im.convert("L")))
+
+    def test_replay_rejected_cache(self):
+        from tests.test_apple_speculative import RejectedDraftTests
+        from sash import apple_replay
+        from sash.apple_backend import AppleBackend
+        from unittest.mock import patch
+        with patch.object(AppleBackend, "_replay", apple_replay, create=True):
+            RejectedDraftTests().test_wrong_drafts_roll_back_to_the_plain_result()
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
+class RepeatedFrameTests(unittest.TestCase):
+    def test_static_prefill_reuses_context_but_decodes_each_action(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from sash.apple_backend import AppleBackend, sampling_settings
+        from tests.test_apple_backend import _tiny_components
+
+        model, processor = _tiny_components()
+        backend = AppleBackend.__new__(AppleBackend)
+        backend._setup(model, processor, 2, 0, 0, 2048, draft_tokens=16,
+                       sampling=sampling_settings(action_temperature=0, seed=42))
+        image = Image.new("RGB", (64, 32), "red")
+
+        def turn(prompt):
+            reply = backend.generate(prompt, image.copy(), 32)
+            return reply, backend.last_metrics["reused_prefill"]
+
+        def warm(prompt):
+            with patch.object(backend, "_decode", wraps=backend._decode) as decode:
+                turns = [turn(prompt) for _ in range(4)]
+            self.assertEqual(decode.call_count, len(turns))
+            self.assertEqual(len({reply for reply, _ in turns}), 1)
+            self.assertFalse(turns[0][1])
+            self.assertTrue(turns[-1][1])
+
+        warm("x")
+        image.putpixel((63, 31), (254, 0, 0))
+        warm("x")
+        warm("xx")
+        backend.reset()
+        self.assertFalse(turn("xx")[1])
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
+class ImagePositionTests(unittest.TestCase):
+    def test_mixed_grids_and_invalid_placeholders(self):
+        from types import SimpleNamespace
+
+        import mlx.core as mx
+        import numpy as np
+
+        from sash import special_tokens as st
+        from sash.apple_backend import _image_positions
+        from tests.test_apple_backend import _tiny_components
+
+        model, _ = _tiny_components()
+        lm = model.language_model
+        grids = [(1, 4, 10), (1, 8, 2), (1, 44, 80)]
+        images = [SimpleNamespace(grid=grid) for grid in grids]
+        tokens = [2, 3]
+        for _, height, width in grids:
+            tokens.append(st.VISION_START_ID)
+            tokens.extend([st.IMAGE_PAD_ID] * (height * width // 4))
+            tokens.extend([st.VISION_END_ID, 2])
+        expected, delta = lm.get_rope_index(mx.array([tokens]), mx.array(grids))
+        positions, following = _image_positions(mx.array(tokens), images, lm.config)
+        np.testing.assert_array_equal(positions, np.asarray(expected))
+        self.assertEqual(following, len(tokens) + delta.item())
+
+        for malformed in (tokens[3:], tokens[:-3], tokens + [st.IMAGE_PAD_ID],
+                          tokens[:4] + [2] + tokens[5:]):
+            self.assertIsNone(_image_positions(malformed, images, lm.config))

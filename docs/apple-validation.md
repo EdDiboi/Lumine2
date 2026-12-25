@@ -195,3 +195,36 @@ The two physical computers, their LAN and a signed-in Genshin session were unava
 2. Run the benchmark against the live Mac endpoint with the same prompt, checkpoint, mode and history settings you plan to use. Record chip, OS, model revision, connection type, frame size, p50/p95/p99 response times and fraction over 200 ms. The two fixed screenshots make configurations comparable.
 3. Start with a five-step Genshin run. Check that the capture follows the chosen monitor, the game receives the intended input, and Ctrl+F12 releases it. Test a connection interruption with no keys held, then repeat while moving. Confirm that recovery starts with a fresh observation.
 4. Run a longer session past multiple history-window slides. Watch macOS memory pressure and swap, inference delays and Windows log growth. Compare actual in-game response times and task progress with the screenshot benchmark. Windows `--no-frame-log` retains action and timing records and reduces disk use.
+
+## M5 Max offline replay
+
+On the M5 Max, the pinned environment (MLX 0.32.5 and mlx-vlm 0.8.2) selects a specialized Metal path for the standard Lumine2 image tower. It packs RGB patches and rotary attention inputs, combines the language tower’s depthwise convolution, SiLU and head normalization during prefill, and restores rejected draft state by replaying only the accepted recurrence. The sampler, 8-bit checkpoint, prefill block sizes and image resolution stay fixed.
+
+The backend reuses attention storage across history slides and restores the original recurrent prefix. Consecutive byte-identical RGB images can reuse vision features. In a two-frame Instant session, the pre-decode state can also be reused when both images and the complete rendered prompt match a previous slide. Each observation still gets its own serial, sampling step and validated reply. Reset clears these snapshots.
+
+The following measurements compare against `c72750d` using local 1280 × 720 game frames, JPEG quality 95, the Chinese Instant prompt, an 8-bit affine checkpoint, 1,024-token chunks, 16 draft tokens, and default temperature and top-p. Timings start at JPEG encoding and end after parsing six action slices. They exclude model load, capture, HTTP, and input scheduling.
+
+| Scenario | Timed turns | Median ms, baseline → optimized | p95 ms, baseline → optimized |
+| --- | ---: | ---: | ---: |
+| Two-frame slides, two runs in opposite order | 48 | 737.8 → 672.4 | 807.7 → 734.8 |
+| 135-frame capacity, separate movement segment | 24 | 562.6 → 500.6 | 625.7 → 545.6 |
+| 135-frame capacity, 120 observations | 118 | 624.1 → 621.5 | 1,313.6 → 1,021.8 |
+| Unchanged image and prompt, cache hits only | 4 | 651.4 → 46.0 | 652.1 → 46.7 |
+
+The two-frame test used frames 85–110 and seed 42. The shorter long-context run used frames 110–135 and seed 71. The 120-observation run started at frame 0 with seed 42. Each excludes the first two turns from latency statistics. Long-context measurements cover appends before eviction. The fixed-image check used seven copies of frame 0 followed by frames 1, 2 and 85, with only turns 4–7 counted as cache hits. Peak MLX allocation on two-frame movement dropped from 12.42 to 11.72 GB. Reserving space for a long context raises peak allocation on the full run from 16.86 to 17.86 GB.
+
+Across 182 turns, including startup and counting the two-frame replay once, all sampled tokens, parsed action slices and 2,169,325 compact verifier scores matched the baseline. These recordings overlap and do not establish accuracy on unseen scenes. Timing varies with other GPU activity. Active movement still exceeds a 200 ms action interval.
+
+### Repeat the comparison
+
+Use two local checkouts and a directory of numbered 720p PNGs such as `085.png`. Set `BASELINE`, `MODEL` and `FRAMES` to their paths. Run from the optimized checkout. The script reads local files and writes timing and comparison data without saving the images or model outputs.
+
+```bash
+python_bin=deploy/macos/.venv/bin/python
+"$python_bin" experiment/benchmark_apple_replay.py --root "$BASELINE" \
+    --model-path "$MODEL" --frames-dir "$FRAMES" --output baseline.json
+"$python_bin" experiment/benchmark_apple_replay.py --reference baseline.json \
+    --model-path "$MODEL" --frames-dir "$FRAMES" --output candidate.json
+```
+
+For the longer replay, add `--history 135 --offset 0 --frames 120` to both commands and choose fresh output filenames. The comparison checks model configuration, runtime versions, prompt, JPEG, sampled token IDs, parsed slices and all compact logits, including rejected draft suffixes.
