@@ -68,10 +68,13 @@ def write_hf_weights(model, destination):
     mx.save_safetensors(str(destination / "model.safetensors"), weights)
 
 
-def compare(path):
+def compare(path, *, draft_tokens=0):
     mx.set_default_device(mx.cpu)
-    resident = AppleBackend(path, action_temperature=0, seed=42)
+    # A speculative pass includes scores for rejected draft tokens.
+    # Compare identical block boundaries as well as the decoded action.
+    resident = AppleBackend(path, action_temperature=0, seed=42, draft_tokens=draft_tokens)
     streamed = StreamedBackend(path)
+    streamed.draft_tokens = draft_tokens
     frame = Image.new("RGB", (64, 32), (90, 140, 210))
     runs = []
     for backend in (resident, streamed):
@@ -90,9 +93,10 @@ def compare(path):
         runs.append((backend.generate("请继续游玩原神。", frame, backend._action_budget), logits))
     assert runs[0][0] == runs[1][0]
     for stock, disk in zip(runs[0][1], runs[1][1], strict=True):
+        assert stock.shape == disk.shape, (stock.shape, disk.shape)
         assert mx.array_equal(stock, disk).item(), mx.max(mx.abs(stock - disk)).item()
     assert streamed.full_head_difference == 0, streamed.full_head_difference
-    print(f"{len(runs[0][1])} exact per-token logit matches, identical dense head and action: {runs[0][0]}")
+    print(f"{len(runs[0][1])} exact logit block matches, identical dense head and action: {runs[0][0]}")
 
 
 class StreamedParityTests(unittest.TestCase):
@@ -109,7 +113,9 @@ class StreamedParityTests(unittest.TestCase):
             write_hf_weights(model, path)
             with patch("mlx_vlm.utils.load_processor", return_value=processor), \
                     patch("stream_bf16.load_processor", return_value=processor):
-                compare(path)
+                for draft_tokens in (0, 16):
+                    with self.subTest(draft_tokens=draft_tokens):
+                        compare(path, draft_tokens=draft_tokens)
 
 
 if __name__ == "__main__":
