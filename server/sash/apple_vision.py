@@ -79,6 +79,7 @@ class SingleImage:
         self.tower = tower
         self.kernel = make_kernel()
         self.grid = None
+        self.fused_attention = None
         self.fused_mlp = None
 
     def __call__(self, values, grid, thw):
@@ -101,19 +102,23 @@ class SingleImage:
             from sash.apple_vit import packed_attention
             packed = packed_attention
         for i, block in enumerate(tower.blocks):
-            attn = block.attn
-            qkv = attn.qkv(block.norm1(x))
-            if (packed is not None and qkv.dtype == mx.bfloat16
-                    and qkv.shape == (n, 3456) and attn.scale == 72**-0.5):
-                y = packed(qkv, self.cos, self.sin)
+            if (packed is not None and self.fused_attention is not None
+                    and x.dtype == mx.bfloat16 and x.shape == (n, 1152)):
+                x = self.fused_attention(block, x, self.cos, self.sin)
             else:
-                q, k, v = self.kernel(inputs=[qkv, self.cos, self.sin],
-                    template=[("T", qkv.dtype), ("N", n)], grid=(n * 16 * 40, 1, 1),
-                    threadgroup=(256, 1, 1), output_shapes=[(1, 16, n, 80)] * 3,
-                    output_dtypes=[qkv.dtype] * 3)
-                y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
-                y = y[..., :72].transpose(0, 2, 1, 3).reshape(n, 1152)
-            x = x + attn.proj(y)
+                attn = block.attn
+                qkv = attn.qkv(block.norm1(x))
+                if (packed is not None and qkv.dtype == mx.bfloat16
+                        and qkv.shape == (n, 3456) and attn.scale == 72**-0.5):
+                    y = packed(qkv, self.cos, self.sin)
+                else:
+                    q, k, v = self.kernel(inputs=[qkv, self.cos, self.sin],
+                        template=[("T", qkv.dtype), ("N", n)], grid=(n * 16 * 40, 1, 1),
+                        threadgroup=(256, 1, 1), output_shapes=[(1, 16, n, 80)] * 3,
+                        output_dtypes=[qkv.dtype] * 3)
+                    y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
+                    y = y[..., :72].transpose(0, 2, 1, 3).reshape(n, 1152)
+                x = x + attn.proj(y)
             if packed is not None and self.fused_mlp is not None:
                 x = self.fused_mlp(block.mlp, block.norm2(x), x)
             else:
@@ -146,5 +151,7 @@ def enable(backend):
         backend._resize_rgb720 = make_vertical_patcher(backend._patch_pixels)
         backend._fast_vision = SingleImage(tower)
         if mx.metal.is_nax_available():
+            from sash.apple_vit_dense import make_attention
             from sash.apple_vit_mlp import make_mlp
+            backend._fast_vision.fused_attention = make_attention(tower)
             backend._fast_vision.fused_mlp = make_mlp(tower)

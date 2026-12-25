@@ -86,6 +86,7 @@ _BODY = r"""
             mma<bfloat,true>(S,Q+i*8,K);
         }
         UNROLL for(int i=0;i<16;++i) S[i]*=scale2;
+        float factors[2];
         UNROLL for(int r=0;r<2;++r) {
             float hi = reduce_row<true>(S+r*4,peak[r]);
             float factor = metal::fast::exp2(peak[r]-hi);
@@ -96,9 +97,15 @@ _BODY = r"""
                     S[i]=metal::fast::exp2(S[i]-hi);
                 }
             mass[r]=reduce_row<false>(S+r*4,mass[r]*factor);
-            UNROLL for(int i=0;i<6;++i)
-                UNROLL for(int j=0;j<4;++j)
-                    O[i*8+r*4+j]*=factor;
+            factors[r]=factor;
+        }
+        // Most 32-key blocks leave the running maximum unchanged. Skip the
+        // identity rescale and never touch the discarded sixth output tile.
+        if (simd_any(factors[0]!=1.f || factors[1]!=1.f)) {
+            UNROLL for(int r=0;r<2;++r)
+                UNROLL for(int i=0;i<5;++i)
+                    UNROLL for(int j=0;j<4;++j)
+                        O[i*8+r*4+j]*=factors[r];
         }
         simdgroup_barrier(mem_flags::mem_none);
         // The last 16x32 multiply has only eight useful output columns.
@@ -162,7 +169,13 @@ def packed_attention(qkv, cs, sn):
         inputs=[qkv, cs, sn], template=[("N", n)],
         grid=(n * 16 * 9, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(1, 16, n, 72)] * 3, output_dtypes=[qkv.dtype] * 3)
+    return attend(q, k, v)
+
+
+def attend(q, k, v):
+    """Run the compact attention kernel on already rotated head-major inputs."""
+    n = q.shape[-2]
     return _attention(
         inputs=[q, k, v], template=[("G", 2), ("N", n), ("W", 72)],
         grid=(2 * n, 16, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(n, 1152)], output_dtypes=[qkv.dtype])[0]
+        output_shapes=[(n, 1152)], output_dtypes=[q.dtype])[0]
