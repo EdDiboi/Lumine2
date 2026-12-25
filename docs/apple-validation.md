@@ -52,6 +52,25 @@ done
 
 The test checks every JPEG, response, sampled token sequence, parsed action batch and block of compact verifier scores. Timing summaries exclude the first two observations. For longer recordings, use the same `--offset`, `--frames` and `--seed` for each command.
 
+### M5 Max latency at a3de5b1
+
+This replay compares `c72750d` and `a3de5b1` on a 128 GB M5 Max with MLX 0.32.5 and mlx-vlm 0.8.2. Both runs used the same 140 distinct 1280 × 720 frames, JPEG quality 95, two-frame Instant history, seed 42, 16 draft tokens and the original sampling settings. The first two requests populate history. Each timing below is the median in milliseconds over the following 138 requests. Each row uses the same local checkpoint on both sides of the comparison.
+
+| Checkpoint | Request schedule | Prefill on request, before → after | Total prefill work, after | Response, before → after | Response p95, after |
+|---|---|---:|---:|---:|---:|
+| Original BF16 | Direct model call | 496.8 → 411.7 | 411.7 | 711.5 → 580.3 | 789.9 |
+| Original BF16 | Back-to-back HTTP | 488.4 → 420.9 | 420.9 | 701.9 → 600.0 | 809.2 |
+| Original BF16 | HTTP with a 200 ms gap | 502.1 → 209.9 | 422.0 | 734.8 → 398.6 | 588.8 |
+| Affine 8-bit | Direct model call | 471.4 → 413.1 | 413.1 | 657.2 → 559.0 | 695.2 |
+| Affine 8-bit | Back-to-back HTTP | 482.1 → 413.4 | 413.4 | 676.5 → 566.7 | 698.4 |
+| Affine 8-bit | HTTP with a 200 ms gap | 477.8 → 213.0 | 426.9 | 686.3 → 378.8 | 525.6 |
+
+The service prepared all 138 slides with the 200 ms gap and none of the back-to-back slides. Total prefill work adds preparation and on-request prefill for each frame before taking the median. Including the worker wait, median on-request prefill was 217.2 ms for BF16 and 222.3 ms for 8-bit. Neither reached 200 ms. HTTP response time includes JPEG encoding through parsing six action slices. It excludes the requested gap. With that gap, the optimized median intervals between replies were 598.6 and 578.9 ms respectively.
+
+All 140 frames matched their baseline input bytes, sampled tokens, parsed actions and compact verifier scores in each run. The comparisons checked 1,824,950 scores per BF16 run and 1,626,875 per 8-bit run. Both HTTP schedules also matched the reply contents. The results cover these recorded sequences. They do not measure live play or prove equal quality on unseen inputs.
+
+To use this replay length, add `--offset 0 --frames 140 --seed 42` to both commands in the service example above or the direct benchmark below. Use a new output directory for each checkpoint. Allow model initialization to complete and run each pass separately on the same machine.
+
 ## Runtime choices
 
 | Option investigated | Deployment decision |
