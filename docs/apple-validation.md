@@ -22,6 +22,8 @@ In a two-frame Instant session, the next prompt reuses the current image and the
 
 On the supported 720p layout, the service builds a private branch from the cached system text, retained visual features and known assistant tokens. It checks the rendered prefix, observation identity, total length and image grid before using that branch. The new frame is always processed from the received image. Incompatible prompts, reasoning sessions and other window sizes retain their ordinary scheduling. Reset clears prepared state and can start a fresh system prefix.
 
+After a rapid request, the server gives the client 16 ms to submit another frame before starting optional preparation. After an idle interval it can start immediately. If preparation is already running, a single image worker can decode the current session’s JPEG in parallel. The model worker still validates the session, index and replay status before consuming the result.
+
 The response header `X-Evaluation-Timing` separates computation from waiting.
 
 | Measurement | Meaning |
@@ -29,6 +31,8 @@ The response header `X-Evaluation-Timing` separates computation from waiting.
 | `prepare_ms` | Time already spent building a successfully reused branch, including time that overlapped the client delay |
 | `prepared_tokens` | Rows processed in that branch beyond the system prompt |
 | `queue_ms` | Time that this request waited for the model worker |
+| `image_decode_ms` | Elapsed time spent decoding this JPEG, which may overlap preparation |
+| `image_wait_ms` | Time spent on the model thread obtaining the decoded frame, including any outstanding decode work |
 | `prefill_ms` | Language prefill still needed on this request, after vision and before action decoding |
 | `decode_ms` | Time spent generating the reply |
 
@@ -52,24 +56,34 @@ done
 
 The test checks every JPEG, response, sampled token sequence, parsed action batch and block of compact verifier scores. Timing summaries exclude the first two observations. For longer recordings, use the same `--offset`, `--frames` and `--seed` for each command.
 
-### M5 Max latency at a3de5b1
+### M5 Max latency at 0c549f9
 
-This replay compares `c72750d` and `a3de5b1` on a 128 GB M5 Max with MLX 0.32.5 and mlx-vlm 0.8.2. Both runs used the same 140 distinct 1280 × 720 frames, JPEG quality 95, two-frame Instant history, seed 42, 16 draft tokens and the original sampling settings. The first two requests populate history. Each timing below is the median in milliseconds over the following 138 requests. Each row uses the same local checkpoint on both sides of the comparison.
+This replay compares `c72750d` and `0c549f9` on a 128 GB M5 Max with MLX 0.32.5 and mlx-vlm 0.8.2. Both runs used the same 140 distinct 1280 × 720 frames, JPEG quality 95, two-frame Instant history, seed 42, 16 draft tokens and the original sampling settings. The first two requests populate history. Each timing below is the median in milliseconds over the following 138 requests. Each row uses the same local checkpoint on both sides of the comparison.
 
 | Checkpoint | Request schedule | Prefill on request, before → after | Total prefill work, after | Response, before → after | Response p95, after |
 |---|---|---:|---:|---:|---:|
-| Original BF16 | Direct model call | 496.8 → 411.7 | 411.7 | 711.5 → 580.3 | 789.9 |
-| Original BF16 | Back-to-back HTTP | 488.4 → 420.9 | 420.9 | 701.9 → 600.0 | 809.2 |
-| Original BF16 | HTTP with a 200 ms gap | 502.1 → 209.9 | 422.0 | 734.8 → 398.6 | 588.8 |
-| Affine 8-bit | Direct model call | 471.4 → 413.1 | 413.1 | 657.2 → 559.0 | 695.2 |
-| Affine 8-bit | Back-to-back HTTP | 482.1 → 413.4 | 413.4 | 676.5 → 566.7 | 698.4 |
-| Affine 8-bit | HTTP with a 200 ms gap | 477.8 → 213.0 | 426.9 | 686.3 → 378.8 | 525.6 |
+| Original BF16 | Direct model call | 496.8 → 419.4 | 419.4 | 711.5 → 654.4 | 799.8 |
+| Original BF16 | Back-to-back HTTP | 488.4 → 418.9 | 418.9 | 701.9 → 655.3 | 790.3 |
+| Original BF16 | HTTP with a 200 ms gap | 502.1 → 213.9 | 434.8 | 734.8 → 398.6 | 691.0 |
+| Affine 8-bit | Direct model call | 471.4 → 431.2 | 431.2 | 657.2 → 601.9 | 729.7 |
+| Affine 8-bit | Back-to-back HTTP | 482.1 → 449.7 | 449.7 | 676.5 → 608.3 | 741.1 |
+| Affine 8-bit | HTTP with a 200 ms gap | 477.8 → 227.1 | 456.1 | 686.3 → 404.8 | 587.2 |
 
-The service prepared all 138 slides with the 200 ms gap and none of the back-to-back slides. Total prefill work adds preparation and on-request prefill for each frame before taking the median. Including the worker wait, median on-request prefill was 217.2 ms for BF16 and 222.3 ms for 8-bit. Neither reached 200 ms. HTTP response time includes JPEG encoding through parsing six action slices. It excludes the requested gap. With that gap, the optimized median intervals between replies were 598.6 and 578.9 ms respectively.
+The service prepared all 138 slides with the 200 ms gap and none of the back-to-back slides. Total prefill work adds preparation and on-request prefill for each frame before taking the median. Including the worker wait, median on-request prefill was 232.5 ms for BF16 and 253.3 ms for 8-bit. Both medians exceeded the 200 ms goal.
+
+HTTP response time includes JPEG encoding through parsing six action slices. It excludes the requested gap. With that gap, the optimized median interval between replies was 598.6 ms for BF16 and 604.9 ms for 8-bit. Separate runs can differ as system load changes.
 
 All 140 frames matched their baseline input bytes, sampled tokens, parsed actions and compact verifier scores in each run. The comparisons checked 1,824,950 scores per BF16 run and 1,626,875 per 8-bit run. Both HTTP schedules also matched the reply contents. The results cover these recorded sequences. They do not measure live play or prove equal quality on unseen inputs.
 
 To use this replay length, add `--offset 0 --frames 140 --seed 42` to both commands in the service example above or the direct benchmark below. Use a new output directory for each checkpoint. Allow model initialization to complete and run each pass separately on the same machine.
+
+A second BF16 pass at `067d2fe` used the same 140 distinct frames and 200 ms gap. All 1,824,950 scores, sampled tokens, actions and HTTP replies matched. Median prefill was 238.1 ms after arrival, 278.5 ms including worker wait and 481.5 ms including earlier preparation. Median response time was 519.2 ms. Neither BF16 run reached 200 ms on any of the 138 moving requests.
+
+#### Repeated observations at 067d2fe
+
+An unchanged image can lead to a new action. On a local two-frame rebuild, the backend can retain a separate cache ending after the image and template tokens. It checks image identity and prefix tokens again before reusing that state. Sampling still runs.
+
+A separate test alternated `0c549f9` and `067d2fe` across 17 observations with pauses and motion. On the 15 rolling observations, BF16 reused that prefix 12 times and total prefill fell from 7.53 to 4.92 seconds. Affine 8-bit reused it 12 times and total prefill went from 6.70 to 4.20 seconds. Both runs matched the previous revision's verifier scores, actions, sampler states and active cache bytes. The moving-frame timings above use only distinct inputs.
 
 ## Runtime choices
 
