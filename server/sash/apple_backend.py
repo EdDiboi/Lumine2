@@ -329,10 +329,13 @@ class AppleBackend:
         if getattr(self, "_fast_vision", None) and all(
                 layer.is_linear or getattr(layer.self_attn.rotary_emb, "fused_apply", False)
                 for layer in self.lm.model.layers):
-            from sash import apple_replay
+            from sash import apple_draft, apple_replay
             self._replay = apple_replay
             self._slide_layout = (apple_replay.two_frame_layout(self.lm.model)
                                   if history_frames == 2 and prefill_chunk == 1024 else None)
+            self._joint_weights_supported = (
+                self._slide_layout is not None and apple_draft.supported()
+                and apple_replay.joint_weights_supported(self.lm.model))
             self.runtime_info["m5_fast_path"] = "packed-vision-recurrent-replay"
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
@@ -679,6 +682,11 @@ class AppleBackend:
                 return tokens
             if index == 0 and static is not None and static.marker is not None:
                 continue
+            if index == 0 and action_only and static is None:
+                block = self._predict_first_block(budget)
+                if block is not None and self._replay._supported(self.lm.model, cache):
+                    return self._decode_action(None, cache, next_position, budget, tokens, state,
+                                               predict=block)
             position = mx.full((3, 1, 1), next_position + index, dtype=mx.int32)
             hidden = self.lm.model(mx.array([[token]]), position_ids=position, cache=cache)
             # A forced marker may not consume the preceding logits. Evaluate
@@ -734,6 +742,27 @@ class AppleBackend:
                         return draft
         return []
 
+    def _predict_first_block(self, budget):
+        """Predict a likely first block. Sampling and the actual draft remain authoritative."""
+        if (getattr(self, "_slide_layout", None) not in ("bf16", "affine8")
+                or not getattr(self, "_joint_weights_supported", False)
+                or not getattr(self, "_replay", None)
+                or self.history.history_frames != 2 or self.prefill_chunk != 1024
+                or self.sampling["action_temperature"] > 1 or self.sampling["action_top_p"] > 0.99
+                or not self._recent_replies):
+            return None
+        last = self._recent_replies[-1]
+        if (not 10 <= len(last) < budget
+                or last[0] != st.ACTION_START_ID or last[-1] != st.ACTION_END_ID):
+            return None
+        # If the sampled first token repeats, _draft first matches [start, token]
+        # in this validated reply. The entire reply fits with a spare bonus token.
+        # Keep exactly the draft limit, never clip to a shorter kernel width.
+        length = min(len(last) - 1, self.draft_tokens + 1)
+        if 9 <= length <= (17 if self._slide_layout == "bf16" else 15):
+            return last[1:1 + length]
+        return None
+
     def _score_block(self, block, first, cache, replay):
         from mlx_vlm.speculative.cache_state import start_speculative_cache
 
@@ -743,15 +772,21 @@ class AppleBackend:
         positions = mx.contiguous(positions)
         ids = mx.array([block], dtype=mx.int32)
         if replay:
-            hidden, transaction = replay.verify(self.lm.model, ids, positions, cache)
+            affine = (getattr(self, "_joint_weights_supported", False)
+                      and self._slide_layout == "affine8" and len(block) == 17)
+            hidden, transaction = replay.verify(self.lm.model, ids, positions, cache, affine=affine)
         else:
             transaction = start_speculative_cache(cache, len(block)) if len(block) > 1 else None
             hidden = self.lm.model(ids, position_ids=positions, cache=cache)
+        return self._finish_block(hidden, cache, transaction)
+
+    def _finish_block(self, hidden, cache, transaction):
+        mx = self.mx
         logits = self._compact_logits(hidden)[0].astype(mx.float32)
         mx.eval(logits, [entry.state for entry in cache])
         return np.array(logits), transaction
 
-    def _decode_action(self, hidden, cache, next_position, budget, tokens, state, static=None):
+    def _decode_action(self, hidden, cache, next_position, budget, tokens, state, static=None, *, predict=None):
         """Sample the action body, verifying copied draft blocks in one forward pass each."""
         from mlx_vlm.speculative.cache_state import rollback_speculative_cache
 
@@ -764,6 +799,12 @@ class AppleBackend:
                 legal = costs[walk_states[i]] <= budget - (base_index + i) - 1
                 return _action_distribution(rows[i], legal, temperature, top_p)
             return at
+
+        predicted = None
+        if predict is not None:
+            from sash.apple_joint import verify_after_marker
+
+            hidden, predicted = verify_after_marker(self.lm.model, tokens[0], predict, next_position, cache)
 
         rows = static.marker if static is not None else None
         if rows is None:
@@ -793,7 +834,14 @@ class AppleBackend:
             hit = proposal is not None and proposal.block == block
             if hit:
                 rows, transaction = proposal.rows, None
+            elif predicted is not None and replay and predicted.block == block:
+                # The marker was sampled normally. Transfer only an exact first-block match.
+                cache[:] = predicted.cache
+                rows, transaction = self._finish_block(predicted.hidden, cache, predicted.record)
+                predicted = None
             else:
+                # Release a missed private branch before scoring its replacement.
+                predicted = None
                 rows, transaction = self._score_block(block, first, cache, replay)
             walk_states = [state]
             for token in draft:

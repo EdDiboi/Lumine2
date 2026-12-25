@@ -1,0 +1,221 @@
+"""Completion, sampler and cache parity for marker and verifier prediction."""
+from collections import deque
+import importlib.util
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from sash import special_tokens as st
+from sash.apple_backend import AppleBackend, sampling_settings
+
+
+class PredictionPolicyTests(unittest.TestCase):
+    def test_only_complete_supported_actions(self):
+        b = AppleBackend.__new__(AppleBackend)
+        b._slide_layout, b._replay = "bf16", object()
+        b._joint_weights_supported = True
+        b.history, b.prefill_chunk = SimpleNamespace(history_frames=2), 1024
+        b.draft_tokens, b.sampling = 16, sampling_settings()
+        b._recent_replies = deque()
+        self.assertIsNone(b._predict_first_block(512))
+        for n in range(8, 21):
+            reply = [st.ACTION_START_ID, *range(n - 1), st.ACTION_END_ID]
+            b._recent_replies = deque([reply])
+            expected = reply[1:18] if n >= 9 else None
+            self.assertEqual(b._predict_first_block(512), expected)
+            with patch.object(b, "draft_tokens", 12):
+                self.assertEqual(b._predict_first_block(512), reply[1:14] if n >= 9 else None)
+            for incomplete in (reply[:-1], reply[1:]):
+                with patch.object(b, "_recent_replies", deque([incomplete])):
+                    self.assertIsNone(b._predict_first_block(512))
+            b._recent_replies.append(reply.copy())
+            self.assertEqual(b._predict_first_block(512), reply[1:18] if n >= 9 else None)
+            self.assertIsNone(b._predict_first_block(len(reply)))
+            with patch.object(b, "_slide_layout", "affine8"):
+                self.assertEqual(b._predict_first_block(512), reply[1:] if 9 <= n <= 15 else None)
+            for attr, value in (("_slide_layout", None), ("prefill_chunk", 512),
+                                ("_replay", None), ("draft_tokens", 0), ("_joint_weights_supported", False)):
+                with patch.object(b, attr, value):
+                    self.assertIsNone(b._predict_first_block(512))
+            with patch.dict(b.sampling, action_temperature=1.1):
+                self.assertIsNone(b._predict_first_block(512))
+            with patch.dict(b.sampling, action_top_p=1.0):
+                self.assertIsNone(b._predict_first_block(512))
+            b._recent_replies[-1][1] += 1
+            expected = b._recent_replies[-1][1:18] if n >= 9 else None
+            self.assertEqual(b._predict_first_block(512), expected)
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx") and importlib.util.find_spec("mlx_vlm"),
+                     "requires MLX and mlx-vlm")
+class JointVerifierTests(unittest.TestCase):
+    def test_exact_match_only_and_same_sampler_state(self):
+        # A deterministic grammar isolates the transfer decision. Seeded
+        # sampling still consumes the marker and each draft acceptance draw.
+        import mlx.core as mx
+
+        b = AppleBackend.__new__(AppleBackend)
+        b.mx, b.sampling = mx, sampling_settings()
+        b._replay = SimpleNamespace(rollback=Mock())
+        for n in range(9, 18):
+            block = [*range(n - 1), st.ACTION_END_ID]
+            b.grammar = SimpleNamespace(token_ids=block, next_state=lambda state, token: state + 1)
+            b._costs_host = np.zeros((n + 1, n), dtype=np.int32)
+            b._column = {token: i for i, token in enumerate(block)}
+            b._draft = lambda *args: block[1:]
+            logits = np.full((n + 1, n), -np.inf, dtype=np.float32)
+            np.fill_diagonal(logits, 0)
+            b._compact_logits = lambda hidden: mx.array(logits[:1])
+            outcomes = []
+            for mode in ("baseline", "miss", "match"):
+                cache = [SimpleNamespace(state=[], label="marker")]
+                result = [SimpleNamespace(state=[], label="actual")]
+                b._rng = np.random.default_rng(127)
+                b._replay.rollback.reset_mock()
+
+                def score(*args):
+                    cache[:] = result
+                    return logits[1:], "ordinary"
+
+                b._score_block = Mock(side_effect=score)
+                b._finish_block = Mock(return_value=(logits[1:], "transferred"))
+                prediction = None
+                if mode != "baseline":
+                    prediction = SimpleNamespace(block=block if mode == "match" else [*block[:-1], 0],
+                                                 cache=result, hidden=None, record="transferred")
+                b.lm = SimpleNamespace(model=None)
+                with patch("sash.apple_joint.verify_after_marker", return_value=(None, prediction)):
+                    tokens = b._decode_action(None, cache, 0, 512, [st.ACTION_START_ID], 0,
+                                              predict=prediction.block if prediction else None)
+                self.assertEqual(tokens, [st.ACTION_START_ID, *block])
+                self.assertEqual(cache[0].label, "actual")
+                self.assertEqual(b._score_block.call_count, int(mode != "match"))
+                self.assertEqual(b._finish_block.call_count, int(mode == "match"))
+                record = "transferred" if mode == "match" else "ordinary"
+                b._replay.rollback.assert_called_once_with(cache, record, n - 1)
+                outcomes.append((b._rng.bit_generator.state, b.last_draft_stats))
+            self.assertEqual(outcomes[0], outcomes[1])
+            self.assertEqual(outcomes[0], outcomes[2])
+
+    def test_joint_weights_require_contiguous_rows_and_aligned_vectors(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from sash.apple_replay import joint_weights_supported
+
+        dense = nn.Linear(128, 8, bias=False)
+        dense.set_dtype(mx.bfloat16)
+        affine = nn.QuantizedLinear.from_linear(dense, group_size=64, bits=8)
+        for proj in (dense, affine):
+            mlp = SimpleNamespace(gate_proj=proj, up_proj=proj, down_proj=proj)
+            gdn = SimpleNamespace(in_proj_qkv=proj, in_proj_z=proj, out_proj=proj)
+            layer = SimpleNamespace(is_linear=True, mlp=mlp, linear_attn=gdn)
+            model = SimpleNamespace(execution_layers=[layer])
+            self.assertTrue(joint_weights_supported(model))
+            for key in proj:
+                value = proj[key]
+                with self.subTest(key=key, dtype=value.dtype):
+                    proj[key] = mx.contiguous(value.T).T
+                    self.assertFalse(joint_weights_supported(model))
+                    proj[key] = value
+            weight = proj.weight
+            storage = mx.arange(weight.size + 4, dtype=weight.dtype)
+            proj.weight = storage[1:-3].reshape(weight.shape)
+            self.assertTrue(memoryview(proj.weight).c_contiguous)
+            self.assertFalse(joint_weights_supported(model))
+            proj.weight = storage[4:].reshape(weight.shape)
+            self.assertTrue(joint_weights_supported(model))
+
+    def test_affine_projection_and_fallback(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from sash import apple_joint_affine, apple_sdpa
+        from sash.apple_joint import _pair
+
+        if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
+            self.skipTest("requires supported M5 attention")
+        mx.random.seed(418)
+        for k, n in ((4096, 1024), (4096, 8192), (4096, 4096), (4096, 12288), (12288, 4096)):
+            linear = nn.Linear(k, n, bias=False)
+            linear.set_dtype(mx.bfloat16)
+            proj = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8, mode="affine")
+            proj.eval()
+            marker = mx.random.normal((1, 1, k), dtype=mx.bfloat16)
+            for length in (8, 9, 12, 15, 16):
+                with self.subTest(k=k, n=n, length=length):
+                    draft = mx.random.normal((1, length, k), dtype=mx.bfloat16)
+                    with patch.object(apple_joint_affine, "_project", wraps=apple_joint_affine._project) as kernel:
+                        actual = _pair(proj, marker, draft)
+                    self.assertEqual(kernel.call_count, int(9 <= length <= 15))
+                    for ref, got in zip((proj(marker), proj(draft)), actual, strict=True):
+                        self.assertEqual(got.shape, ref.shape)
+                        self.assertEqual(got.dtype, ref.dtype)
+                        self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item())
+
+    def test_marker_block_and_all_rollbacks(self):
+        import mlx.core as mx
+        from mlx_vlm.models.cache import ArraysCache, KVCache
+        from mlx_vlm.models.qwen3_5.language import Qwen3_5DecoderLayer
+        from sash import apple_replay, apple_sdpa
+        from sash.apple_backend import _branch_cache
+        from sash.apple_gdn import silu_table
+        from sash.apple_joint import verify_after_marker
+
+        if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
+            self.skipTest("requires supported M5 attention")
+        mx.random.seed(731)
+        cfg = SimpleNamespace(
+            hidden_size=4096, intermediate_size=12288, full_attention_interval=4,
+            linear_num_value_heads=32, linear_num_key_heads=16, linear_key_head_dim=128,
+            linear_value_head_dim=128, linear_conv_kernel_dim=4, rms_norm_eps=1e-6,
+            num_attention_heads=16, num_key_value_heads=4, head_dim=256, attention_bias=False,
+            max_position_embeddings=262144, rope_parameters=dict(
+                partial_rotary_factor=0.25, rope_theta=10_000_000, mrope_section=[11, 11, 10]))
+        layers = [Qwen3_5DecoderLayer(cfg, index) for index in (0, 3)]
+        for layer in layers:
+            layer.set_dtype(mx.bfloat16)
+            layer.eval()
+            mx.eval(layer.parameters())
+        table = mx.random.normal((18, 4096), dtype=mx.bfloat16)
+        model = SimpleNamespace(execution_layers=layers, fa_idx=1, norm=layers[0].input_layernorm,
+                                embed_tokens=lambda ids: table[ids])
+        cache = [ArraysCache(2), KVCache()]
+        cache[0][0] = mx.random.normal((1, 3, 8192), dtype=mx.bfloat16)
+        cache[0][1] = mx.random.normal((1, 32, 128, 128))
+        cache[1].state = tuple(mx.random.normal((1, 4, 2299, 256), dtype=mx.bfloat16) for _ in range(2))
+
+        def equal(x, y):
+            self.assertEqual(x.dtype, y.dtype)
+            bits = mx.uint32 if x.dtype == mx.float32 else mx.uint16
+            self.assertTrue(mx.array_equal(x.view(bits), y.view(bits)).item())
+
+        def same(a, b):
+            self.assertEqual(a[1].offset, b[1].offset)
+            for x, y in zip(a, b, strict=True):
+                for u, v in zip(x.state, y.state, strict=True):
+                    equal(u, v)
+
+        for n in range(9, 18):
+            with self.subTest(n=n):
+                original, actual = _branch_cache(mx, cache), _branch_cache(mx, cache)
+                block = list(range(1, n + 1))
+                point = mx.full((3, 1, 1), 619, dtype=mx.int32)
+                marker = model.embed_tokens(mx.array([[0]]))
+                for layer, entry in zip(layers, original, strict=True):
+                    marker = layer(marker, mask=None, cache=entry, position_ids=point)
+                hidden, prediction = verify_after_marker(model, 0, block, 619, actual)
+                equal(model.norm(marker), hidden)
+                same(original, actual)
+                positions = mx.contiguous(mx.broadcast_to(mx.arange(620, 620 + n), (3, 1, n)))
+                record = apple_replay.Speculation(n)
+                expected = apple_replay._forward(model, model.embed_tokens(mx.array([block])), positions,
+                                                 original, record=record, lut=silu_table())
+                equal(expected, prediction.hidden)
+                same(original, prediction.cache)
+                for keep in range(n):
+                    left, right = _branch_cache(mx, original), _branch_cache(mx, prediction.cache)
+                    apple_replay.rollback(left, record, keep)
+                    apple_replay.rollback(right, prediction.record, keep)
+                    same(left, right)
+                same(original, prediction.cache)

@@ -88,6 +88,32 @@ def two_frame_layout(model):
     return "bf16" if matches is _dense else "affine8"
 
 
+def joint_weights_supported(model):
+    """Check loaded projections once. Exporting a buffer can evaluate a lazy array."""
+    import numpy as np
+
+    for layer in model.execution_layers:
+        if layer.is_linear:
+            gdn = layer.linear_attn
+            projections = (gdn.in_proj_qkv, gdn.in_proj_z, gdn.out_proj)
+        else:
+            a = layer.self_attn
+            projections = (a.q_proj, a.k_proj, a.v_proj, a.o_proj)
+        mlp = layer.mlp
+        for proj in (*projections, mlp.gate_proj, mlp.up_proj, mlp.down_proj):
+            weight = memoryview(proj.weight)
+            if not weight.c_contiguous:
+                return False
+            # Even a dense view can start mid-vector. MLX then changes
+            # reductions for wide GEMV (bfloat4) or affine QMV (uint4).
+            if np.frombuffer(weight, dtype=np.uint8, count=1).ctypes.data % (4 * weight.itemsize):
+                return False
+            if "scales" in proj and not (memoryview(proj.scales).c_contiguous
+                                         and memoryview(proj.biases).c_contiguous):
+                return False
+    return True
+
+
 def _split_gates(gdn, inputs):
     """Only for merged prefill. Keep the original gate call shapes and K reduction."""
     b0, a0 = gdn._project_gates(inputs[:, :1024])
@@ -151,11 +177,14 @@ class ImageRows:
         return z
 
 
-def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, residual=None, panel=None, image=None):
+def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
+                      residual=None, panel=None, image=None, input_projections=None, draft=None):
     gdn = layer.linear_attn
     B, S, _ = inputs.shape
     dense = lut is not None and record is None and S >= 768 and type(gdn.in_proj_qkv) is nn.Linear
-    if image is not None and image.previous is not None:
+    if input_projections is not None:
+        mixed_qkv, z = input_projections
+    elif image is not None and image.previous is not None:
         mixed_qkv = mx.concatenate((image.previous[1], image.suffix[1]), axis=1)
     elif panel is not None:
         from sash.apple_dense import dense_gdn_qkv
@@ -165,12 +194,16 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
         from sash.apple_affine import project_query
 
         mixed_qkv = project_query(gdn.in_proj_qkv, inputs)
+    elif draft is not None:
+        mixed_qkv = draft.project(gdn.in_proj_qkv, inputs)
     else:
         mixed_qkv = gdn.in_proj_qkv(inputs)
     packed = lut is not None and mixed_qkv.dtype == mx.bfloat16 and mixed_qkv.shape == (1, S, 8192)
     combined = packed and record is None and S >= 768 and not gdn.training
     if not combined:
-        z = gdn.in_proj_z(inputs).reshape(B, S, -1, gdn.head_v_dim)
+        if input_projections is None:
+            z = gdn.in_proj_z(inputs) if draft is None else draft.project(gdn.in_proj_z, inputs)
+        z = z.reshape(B, S, -1, gdn.head_v_dim)
     if panel is None:
         b, a = _split_gates(gdn, inputs) if split_gates else gdn._project_gates(inputs)
     width = gdn.conv_kernel_size - 1
@@ -243,6 +276,8 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
     else:
         out = gdn.norm(out, z)
     out = out.reshape(B, S, -1)
+    if input_projections is not None:
+        return out
     if residual is not None:
         from sash.apple_affine import project_residual
 
@@ -251,10 +286,10 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
         from sash.apple_dense import dense_project
 
         return dense_project(gdn.out_proj, out, 4096)
-    return gdn.out_proj(out)
+    return gdn.out_proj(out) if draft is None else draft.project(gdn.out_proj, out)
 
 
-def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None, image=None):
+def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None, image=None, draft=None):
     layers = model.execution_layers
     qwen._set_qwen3_5_decode_left_padding(cache, layers, None)
     mask = qwen._create_qwen3_5_attention_mask(h, cache[model.fa_idx])
@@ -303,12 +338,14 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
                     h, inputs = out, layer.post_attention_layernorm(out)
                 h = prefill_mlp(layer.mlp, inputs, lut, h)
         elif layer.is_linear:
-            h = h + _linear_attention(layer, layer.input_layernorm(h), entry, record, i, lut, False)
-            h = h + layer.mlp(layer.post_attention_layernorm(h))
+            h = h + _linear_attention(layer, layer.input_layernorm(h), entry, record, i, lut, False,
+                                      draft=draft)
+            x = layer.post_attention_layernorm(h)
+            h = h + (layer.mlp(x) if draft is None else draft.mlp(layer.mlp, x))
         elif lut is not None and 9 <= h.shape[1] <= 17:
             from sash.apple_sdpa import full_layer
 
-            h = full_layer(layer, h, mask, entry, positions)
+            h = full_layer(layer, h, mask, entry, positions, draft=draft)
         else:
             h = layer(h, mask=mask, cache=entry, position_ids=positions)
         if i % 8 == 2:
@@ -316,7 +353,7 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
     return model.norm(h)
 
 
-def verify(model, ids, positions, cache):
+def verify(model, ids, positions, cache, *, affine=False):
     record = Speculation(ids.shape[1])
     h = model.embed_tokens(ids)
     lut = None
@@ -325,7 +362,11 @@ def verify(model, ids, positions, cache):
         from sash.apple_gdn import silu_table
 
         lut = silu_table()
-    return _forward(model, h, positions, cache, record=record, lut=lut), record
+    draft = None
+    if affine and lut is not None and record.length == 17:
+        from sash import apple_draft as draft
+
+    return _forward(model, h, positions, cache, record=record, lut=lut, draft=draft), record
 
 
 def _supported(model, cache):

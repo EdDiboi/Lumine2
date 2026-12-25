@@ -426,7 +426,7 @@ def attention(q, k, v, *, mask, cache, scale, qg=None):
     return gated_output(out, qg) if qg is not None else out
 
 
-def full_layer(layer, h, mask, cache, positions):
+def full_layer(layer, h, mask, cache, positions, *, draft=None):
     """Drop-in replacement for a full-attention layer in the guarded M5 replay loop."""
     n = h.shape[1]
     if (type(cache) is not KVCache or not isinstance(mask, str) or mask != "causal"
@@ -440,4 +440,5 @@ def full_layer(layer, h, mask, cache, positions):
     context = attention(q, k, v, mask=mask, cache=cache, scale=a.scale)
     context = context.transpose(0, 2, 1, 3).reshape(1, n, -1)
     h = h + a.o_proj(context * mx.sigmoid(gate))
-    return h + layer.mlp(layer.post_attention_layernorm(h))
+    x = layer.post_attention_layernorm(h)
+    return h + (layer.mlp(x) if draft is None else draft.mlp(layer.mlp, x))
