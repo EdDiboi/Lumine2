@@ -282,12 +282,13 @@ class ServiceTest(unittest.TestCase):
                         reasoning_top_p=0.95, seed=None)
 
         def make_backend(*args, **kwargs):
+            self.assertEqual(kwargs["cache_limit_bytes"], 2**29 if flags else 4 * 2**30)
             backend = ColorModel()
             backend.sampling = {name: kwargs[name] for name in defaults}
             return backend
 
         custom = ["--action-temperature", "0", "--action-top-p", "1", "--reasoning-temperature", "0.8",
-                  "--reasoning-top-p", "0.91", "--seed", "42"]
+                  "--reasoning-top-p", "0.91", "--seed", "42", "--mlx-cache-gb", "0.5"]
         for flags, expected in [
             ([], defaults),
             (custom, dict(action_temperature=0.0, action_top_p=1.0, reasoning_temperature=0.8,

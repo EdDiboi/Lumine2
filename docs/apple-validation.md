@@ -215,6 +215,8 @@ The two-frame test used frames 85–110 and seed 42. The shorter long-context ru
 
 Across 182 turns, including startup and counting the two-frame replay once, all sampled tokens, parsed action slices and 2,169,325 compact verifier scores matched the baseline. These recordings overlap and do not establish accuracy on unseen scenes. Timing varies with other GPU activity. Active movement still exceeds a 200 ms action interval.
 
+Two further runs checked different execution paths. The original BF16 checkpoint on frames 93–110 matched all 18 replies and 326,800 compact scores against its own BF16 baseline. Its 16 slides improved from 835.0 to 793.8 ms median. A separate 8-bit loopback test used the HTTP service and client on 14 frames from offset 110 with seed 71. All actions matched and the 12 slides improved from 799.7 to 710.9 ms median.
+
 ### Repeat the comparison
 
 Use two local checkouts and a directory of numbered 720p PNGs such as `085.png`. Set `BASELINE`, `MODEL` and `FRAMES` to their paths. Run from the optimized checkout. The script reads local files and writes timing and comparison data without saving the images or model outputs.

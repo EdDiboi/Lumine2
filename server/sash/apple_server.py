@@ -457,13 +457,12 @@ def main(argv=None):
     force_steps = args.force_thinking_steps if args.reasoning else 0
 
     def load_backend():
-        import mlx.core as mx
         from sash.apple_backend import AppleBackend
-        mx.set_cache_limit(int(args.mlx_cache_gb * 1024**3))
         return AppleBackend(args.model_path, args.history_frames, reasoning_history_rounds=rounds,
                             force_thinking_steps=force_steps, max_len=args.max_len, history_trim=args.history_trim,
                             checkpoint_loading=args.checkpoint_loading, draft_tokens=args.draft_tokens,
-                            prefill_chunk=args.prefill_chunk, episode_trim=args.episode_trim, **sampling)
+                            prefill_chunk=args.prefill_chunk, episode_trim=args.episode_trim,
+                            cache_limit_bytes=int(args.mlx_cache_gb * 1024**3), **sampling)
 
     app = create_app(backend_factory=load_backend, api_key=api_key, history_frames=args.history_frames,
                      reasoning=args.reasoning, reasoning_history_rounds=rounds, force_thinking_steps=force_steps,

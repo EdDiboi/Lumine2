@@ -232,10 +232,13 @@ class AppleBackend:
                  force_thinking_steps=0, max_len=8192, history_trim=1,
                  action_temperature=1.0, action_top_p=0.99,
                  reasoning_temperature=1.0, reasoning_top_p=0.95, seed=None, checkpoint_loading="auto",
-                 draft_tokens=16, prefill_chunk=256, episode_trim=1):
+                 draft_tokens=16, prefill_chunk=256, episode_trim=1, cache_limit_bytes=None):
         sampling = sampling_settings(action_temperature=action_temperature, action_top_p=action_top_p,
                                      reasoning_temperature=reasoning_temperature, reasoning_top_p=reasoning_top_p,
                                      seed=seed)
+        if cache_limit_bytes is not None:
+            import mlx.core as mx
+            mx.set_cache_limit(cache_limit_bytes)
         from mlx_vlm import load
 
         path = Path(model_path).expanduser()
