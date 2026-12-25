@@ -206,6 +206,15 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.model.inputs), 2)
 
     async def test_image_can_decode_during_prepare_but_cannot_bypass_validation(self):
+        for index, body, status in ((0, b"invalid", 409), (1, b"invalid", 400), (1, self.jpeg, 200)):
+            with self.subTest(index=index, status=status):
+                response = await self.check_decode_during_prepare(index, body, status)
+                if status == 200:
+                    timing = json.loads(response.headers["X-Evaluation-Timing"])
+                    self.assertGreaterEqual(timing["image_decode_ms"], 0)
+                    self.assertGreaterEqual(timing["image_wait_ms"], 0)
+
+    async def check_decode_during_prepare(self, index, body, status):
         loop = asyncio.get_running_loop()
         started, decoded = asyncio.Event(), asyncio.Event()
         finish = threading.Event()
@@ -225,34 +234,24 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 loop.call_soon_threadsafe(decoded.set)
 
+        # Observe only this request. A setup frame can otherwise signal
+        # the next trial after its event has already been cleared.
         async with self.service():
             self.model.prepare_next_frame.side_effect = block
             await self.reset()
             await self.frame()
-            with patch.object(apple_server, "_decode_jpeg", notify):
-                for index, body, status in ((0, b"invalid", 409), (1, b"invalid", 400), (1, self.jpeg, 200)):
-                    if index == 1:
-                        # An error has no background task. Explicitly re-arm after a new lease.
-                        await self.reset()
-                        await self.frame()
-                    workers.clear()
-                    started.clear()
-                    decoded.clear()
-                    finish.clear()
-                    pending = self.fire()
-                    try:
-                        await asyncio.wait_for(started.wait(), 2)
-                        request = asyncio.create_task(self.frame(index, status=status, data=body))
-                        await asyncio.wait_for(decoded.wait(), 2)
-                        self.assertFalse(request.done())
-                        self.assertEqual(len(set(workers)), 2)
-                    finally:
-                        finish.set()
-                    await pending
-                    response = await request
-            timing = json.loads(response.headers["X-Evaluation-Timing"])
-            self.assertGreaterEqual(timing["image_decode_ms"], 0)
-            self.assertGreaterEqual(timing["image_wait_ms"], 0)
+            pending = self.fire()
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                with patch.object(apple_server, "_decode_jpeg", notify):
+                    request = asyncio.create_task(self.frame(index, status=status, data=body))
+                    await asyncio.wait_for(decoded.wait(), 2)
+                    self.assertFalse(request.done())
+                    self.assertEqual(len(set(workers)), 2)
+            finally:
+                finish.set()
+            await pending
+            return await request
 
     async def test_later_frame_uses_idle_time_and_reports_worker_wait(self):
         async with self.service():
