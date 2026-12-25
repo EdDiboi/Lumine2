@@ -119,10 +119,12 @@ class DenseMergeTests(unittest.TestCase):
                 with patch.object(apple_dense, "dense_mlp", return_value=None):
                     expected = run(x, pos, False)
                 with (patch.object(apple_attention, "_dense_kv", wraps=apple_attention._dense_kv) as kv,
+                      patch.object(apple_dense, "_kv", wraps=apple_dense._kv) as pair,
                       patch.object(apple_dense, "_residual_pack", wraps=apple_dense._residual_pack) as pack,
                       patch.object(apple_replay, "_split_gates", wraps=apple_replay._split_gates) as gates):
                     actual = run(x, pos, True)
-                self.assertEqual(kv.call_count, 2)
+                self.assertEqual(kv.call_count, 0 if rows <= 1808 else 2)
+                self.assertEqual(pair.call_count, 1 if rows <= 1808 else 0)
                 pack.assert_called_once()
                 gates.assert_not_called()
                 for name, got, ref in zip(("hidden", "conv", "state", "K", "V"), actual, expected, strict=True):

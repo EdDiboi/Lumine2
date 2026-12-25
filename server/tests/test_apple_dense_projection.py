@@ -43,3 +43,37 @@ class DenseProjectionTests(unittest.TestCase):
         x = mx.zeros((1, 896, 4096), dtype=mx.bfloat16)
         self.assertTrue(mx.array_equal(dense_project(proj, x, 8192), proj(x)).item())
         self.assertTrue(mx.array_equal(dense_project(proj, x, 4096), proj(x)).item())
+
+    def test_gated_norm_projection_matches_separate_steps(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash.apple_dense import dense_gated_project, dense_project
+        from sash.apple_gdn import gated_norm
+
+        mx.random.seed(238)
+        proj = nn.Linear(1, 1, bias=False)
+        proj.weight = mx.random.uniform(-0.03, 0.03, (4096, 4096), dtype=mx.bfloat16)
+        weight = mx.random.normal((128,), dtype=mx.bfloat16)
+        mx.eval(proj.weight, weight)
+        for rows in (774, 895, 896, 897, 901, 912, 1798):
+            with self.subTest(rows=rows):
+                x = mx.random.normal((1, rows, 32, 128), dtype=mx.bfloat16)
+                z = mx.random.normal(x.shape, dtype=mx.bfloat16)
+                if rows == 895:
+                    x = mx.swapaxes(x.reshape(1, 32, rows, 128), 1, 2)
+                norm = gated_norm(x, z, weight).reshape(1, rows, 4096)
+                expected = dense_project(proj, norm, 4096)
+                actual = dense_gated_project(proj, x, z, weight)
+                self.assertIsNotNone(actual)
+                self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+
+        for rows in (17, 768, 879, 913, 1024, 1792):
+            x = mx.zeros((1, rows, 32, 128), dtype=mx.bfloat16)
+            self.assertIsNone(dense_gated_project(proj, x, x, weight))
+        proj.bias = mx.zeros((4096,), dtype=mx.bfloat16)
+        x = mx.zeros((1, 896, 32, 128), dtype=mx.bfloat16)
+        self.assertIsNone(dense_gated_project(proj, x, x, weight))

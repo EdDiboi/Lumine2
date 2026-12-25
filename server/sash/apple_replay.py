@@ -165,6 +165,12 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
             and gdn.norm.eps == 1e-6 and gdn.norm.weight.shape == (128,)
             and out.dtype == z.dtype == gdn.norm.weight.dtype == mx.bfloat16
             and out.shape == z.shape == (1, S, 32, 128)):
+        if dense and combined and residual is None:
+            from sash.apple_dense import dense_gated_project
+
+            projected = dense_gated_project(gdn.out_proj, out, z, gdn.norm.weight)
+            if projected is not None:
+                return projected
         from sash.apple_gdn import gated_norm
 
         out = gated_norm(out, z, gdn.norm.weight)

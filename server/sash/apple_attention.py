@@ -83,20 +83,25 @@ def _dense_kv(proj, x):
 
 def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False):
     from sash.apple_affine import project_query
-    from sash.apple_dense import dense_project
+    from sash.apple_dense import dense_project, dense_qkv
 
     n = x.shape[1]
-    qg = project_query(attn.q_proj, x)
-    if split_kv:
-        k, v = _dense_kv(attn.k_proj, x), _dense_kv(attn.v_proj, x)
+    projected = dense_qkv(attn, x, split_kv) if residual is None else None
+    if projected is None:
+        qg = project_query(attn.q_proj, x)
+        if split_kv:
+            k, v = _dense_kv(attn.k_proj, x), _dense_kv(attn.v_proj, x)
+        else:
+            k, v = attn.k_proj(x), attn.v_proj(x)
+        if (qg.dtype != mx.bfloat16 or k.dtype != mx.bfloat16 or v.dtype != mx.bfloat16
+                or qg.shape != (1, n, 8192) or k.shape != (1, n, 1024) or v.shape != k.shape):
+            out = attn(x, mask=mask, cache=cache, position_ids=positions)
+            return out if residual is None else residual + out
+        v = v.reshape(1, n, 4, 256).transpose(0, 2, 1, 3)
     else:
-        k, v = attn.k_proj(x), attn.v_proj(x)
-    if (qg.dtype != mx.bfloat16 or k.dtype != mx.bfloat16 or v.dtype != mx.bfloat16
-            or qg.shape != (1, n, 8192) or k.shape != (1, n, 1024) or v.shape != k.shape):
-        out = attn(x, mask=mask, cache=cache, position_ids=positions)
-        return out if residual is None else residual + out
+        qg, k, v = projected
     q, k = prepare_qk(attn, qg, k, positions)
-    k, v = cache.update_and_fetch(k, v.reshape(1, n, 4, 256).transpose(0, 2, 1, 3))
+    k, v = cache.update_and_fetch(k, v)
     out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask, qg=qg)
     if residual is not None:
         from sash.apple_affine import project_residual

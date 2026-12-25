@@ -33,31 +33,32 @@ _pack = mx.fast.metal_kernel(
     """,
 )
 
-# The native dense down projection uses three separate FP32 sums of 4096
-# products, even when all rows fit in one prefill chunk. Preserve that order.
-_project = _layout + """
-    uint idx = thread_position_in_grid.x / 32;
+_panel = """
     // Limit reuse to at most 1024 rows at a time. Keep a partial panel compact.
+    // K/V can split a packed 64-row tile into two 32-row multiplies.
+    constexpr uint packed_tm = TM == 2 ? 4 : TM;
+    constexpr uint subtiles = packed_tm / TM;
     constexpr uint panel = 64 / TM;
     uint first = idx >= panel*ncol ? panel : 0;
-    uint span = min(uint(x_shape[0])-first, panel);
+    uint span = min(uint(x_shape[0])*subtiles-first, panel);
     uint tile = first + (idx-first*ncol) % span;
     uint col = (idx-first*ncol) / span;
     auto left = left_base + col * channels * K;
     auto right = right_base + col * channels * K;
-    auto a = (const device BF*)x + tile*(K/16)*TM*32 + lane;
-    Acc total[TM][2] = {};
-    #pragma clang loop unroll(disable)
-    for (uint base = 0; base < K; base += 4096) {
+    uint offset = (tile/subtiles)*(K/16)*packed_tm + (tile%subtiles)*TM;
+    auto a = (const device BF*)x + offset*32 + lane;
+"""
+
+_multiply = """
         Acc partial[TM][2] = {};
         #pragma clang loop unroll(disable)
-        for (uint k = base; k < base+4096; k += 32) {
+        for (uint k = base; k < base+part; k += 32) {
             BF act[2][TM], weights[2][2];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 2; ++j) {
                 #pragma clang loop unroll(full)
                 for (uint m = 0; m < TM; ++m)
-                    act[j][m] = a[((k/16+j)*TM+m)*32];
+                    act[j][m] = a[((k/16+j)*packed_tm+m)*32];
                 #pragma clang loop unroll(full)
                 for (uint n = 0; n < 2; ++n) {
                     auto p = (n ? right : left) + r*K + k + j*16 + c;
@@ -76,6 +77,18 @@ _project = _layout + """
                     accumulate(partial[m][0], partial[m][1], act[j][m], weights[j][0], weights[j][1]);
             }
         }
+"""
+
+# The native dense down projection uses three separate FP32 sums of 4096
+# products, even when all rows fit in one prefill chunk. Preserve that order.
+_project = _layout + """
+    uint idx = thread_position_in_grid.x / 32;
+""" + _panel + """
+    constexpr uint part = 4096;
+    Acc total[TM][2] = {};
+    #pragma clang loop unroll(disable)
+    for (uint base = 0; base < K; base += 4096) {
+""" + _multiply + """
         #pragma clang loop unroll(full)
         for (uint m = 0; m < TM; ++m) {
             #pragma clang loop unroll(full)
@@ -86,6 +99,61 @@ _project = _layout + """
         }
     }
 """
+
+# Preserve both 2048-product FP32 sums used by native 4096 x 1024 projections.
+# Each SIMD group produces matched key and value channels for a row tile.
+_kv_source = """
+    constexpr uint K = 4096, ncol = 64, channels = 16;
+    auto left_base = kw;
+    auto right_base = vw;
+""" + _layout + """
+
+    uint idx = thread_position_in_grid.x / 32;
+""" + _panel + """
+    constexpr uint part = 2048;
+
+    Acc total[TM][2] = {};
+    #pragma clang loop unroll(disable)
+    for (uint base = 0; base < K; base += 2048) {
+""" + _multiply + """
+
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < TM; ++m) {
+            total[m][0] += partial[m][0];
+            total[m][1] += partial[m][1];
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint n = 0; n < 2; ++n) {
+
+        uint width = uint(src_shape[1]);
+        uint ch = col * 16 + c;
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < TM; ++m) {
+            Acc combined = total[m][n];
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; ++h) {
+                uint row = tile * 16 * TM + m * 16 + r + h * 8;
+                if (row >= width) continue;
+                bfloat4 v;
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i)
+                    v[i] = bfloat(combined[4*h+i]);
+                if (n == 0)
+                    *(device bfloat4*)(key + row*1024 + ch) = v;
+                else
+                    *(device bfloat4*)(value + ((ch / 256)*width + row)*256 + ch%256) = v;
+            }
+        }
+    }
+"""
+
+_kv = mx.fast.metal_kernel(
+    name="prefill_panel_bfkv_serial", input_names=["x", "kw", "vw", "src"],
+    output_names=["key", "value"], header=_header, source=_kv_source,
+)
+
 
 _gate = mx.fast.metal_kernel(
     name="prefill_panel_dense_gate",
@@ -233,11 +301,103 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     return _linear_output(act, mlp.down_proj.weight, residual, down_threads)
 
 
+def dense_qkv(attn, x, split_kv):
+    """Share the input pack where profitable. Allow pruning Q on cache-only prefill."""
+    if not _prefill(x) or x.shape[2] != 4096:
+        return None
+    rows = x.shape[1]
+    if (not (769 <= rows <= 784 or 880 <= rows <= 912
+             or (split_kv and 1776 <= rows <= 1808))
+            or not _dense(attn.q_proj, 4096, 8192)
+            or not _dense(attn.k_proj, 4096, 1024)
+            or not _dense(attn.v_proj, 4096, 1024)):
+        return None
+    tm = _row_blocks(rows)
+    tiles = (rows + 16 * tm - 1) // (16 * tm)
+    packed = _pack_input(x, tiles, tm)
+    threads = 128 if rows > 1024 else 64
+    # Native Q is faster for full 64-row tiles on the long window.
+    qg = (attn.q_proj(x) if 1776 <= rows <= 1792
+          else _linear_output(packed, attn.q_proj.weight, x, threads))
+    if tm == 4:
+        tiles, tm = 2 * tiles, 2
+    k, v = _kv(
+        inputs=[packed, attn.k_proj.weight, attn.v_proj.weight, x], template=[("TM", tm)],
+        grid=(tiles * 64 * 32, 1, 1), threadgroup=(threads, 1, 1),
+        output_shapes=[(1, rows, 1024), (1, 4, rows, 256)], output_dtypes=[x.dtype, x.dtype],
+    )
+    return qg, k, v
+
+
+# Write gated RMSNorm straight to the left operand of the dense GDN output
+# projection. Match apple_gdn.gated_norm's four values per lane, two BF16
+# RMSNorm roundings, and FP32 gate. Repeat the last input for padded rows.
+_gated_pack = mx.fast.metal_kernel(
+    name="prefill_dense_gdn_pack_paired",
+    input_names=["x", "z", "weight"], output_names=["out"],
+    source="""
+    using Fragment = vec<bfloat, 8>;
+    uint lane = thread_index_in_simdgroup;
+    uint gid = threadgroup_position_in_grid.x;
+    uint row = (gid / 32) * 16 + simdgroup_index_in_threadgroup;
+    uint head = gid % 32;
+    Fragment values;
+    #pragma clang loop unroll(full)
+    for (uint h = 0; h < 2; ++h) {
+        uint t = row + 8*h;
+
+    uint base = min(t, uint(x_shape[1]-1)) * 4096 + head * 128 + lane * 4;
+    bfloat4 result;
+    float acc = 0.0f;
+    float value[4];
+    for (uint j = 0; j < 4; ++j) {
+        value[j] = float(x[base + j]);
+        acc += value[j] * value[j];
+    }
+    float rstd = metal::precise::rsqrt(simd_sum(acc) / 128.0f + 1.e-6f);
+    for (uint j = 0; j < 4; ++j) {
+        bfloat norm = weight[lane * 4 + j] * bfloat(value[j] * rstd);
+        float gate = float(z[base + j]);
+        float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
+        float silu = gate * (gate < 0.0f ? tail : 1.0f - tail);
+        result[j] = bfloat(silu * float(norm));
+    }
+
+        for (uint j = 0; j < 4; ++j) values[4*h+j] = result[j];
+    }
+    uint tile = row / (16 * TM), m = (row / 16) % TM;
+    uint k = head * 8 + lane / 4;
+    uint slot = ((row & 4) << 2) | ((row & 3) << 1) | ((lane & 2) << 2) | (lane & 1);
+    ((device Fragment*)out)[((tile * 256 + k) * TM + m) * 32 + slot] = values;
+""",
+)
+
+
+def dense_gated_project(proj, x, z, weight):
+    """The caller checked the BF16 gated norm and combined prefill layout."""
+    rows = x.shape[1]
+    if not _projection_layout(proj, rows, 4096):
+        return None
+    tm = _row_blocks(rows)
+    tiles = (rows + 16 * tm - 1) // (16 * tm)
+    packed = _gated_pack(
+        inputs=[x, z, weight], template=[("TM", tm)],
+        grid=(tiles * tm * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16],
+    )[0]
+    # At K=4096 the source supplies only src_shape[1], the row count.
+    return _linear_output(packed, proj.weight, x, 128 if rows > 1024 else 64)
+
+
+def _projection_layout(proj, rows, width):
+    return (width in (4096, 8192)
+            and (769 <= rows <= 784 or 880 <= rows <= 912 or 1793 <= rows <= 1808)
+            and _dense(proj, 4096, width))
+
+
 def dense_project(proj, x, width):
     """Apply a bias-free Q, QKV or output projection on the M5 prefill path."""
-    if (not _prefill(x) or x.shape[2] != 4096 or width not in (4096, 8192)
-            or not (769 <= x.shape[1] <= 784 or 880 <= x.shape[1] <= 912 or 1793 <= x.shape[1] <= 1808)
-            or not _dense(proj, 4096, width)):
+    if not (_prefill(x) and x.shape[2] == 4096 and _projection_layout(proj, x.shape[1], width)):
         return proj(x)
     rows = x.shape[1]
     tm = _row_blocks(rows)
