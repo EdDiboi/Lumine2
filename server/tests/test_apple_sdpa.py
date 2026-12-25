@@ -52,6 +52,30 @@ class CachedSDPATests(unittest.TestCase):
         k, v = self.append(774)
         self.check(self.normal(774, 16), k, v, "prefill")
 
+    def test_gated_prefill_and_unreserved_fallback(self):
+        mx = self.mx
+        self.append(1297)
+        bits = mx.arange(65536, dtype=mx.uint16).view(mx.bfloat16)
+        for n, m in ((1024, 2321), (902, 2199), (896, 3095), (1798, 3095)):
+            with self.subTest(n=n, m=m):
+                if n != 1024:
+                    self.cache.prefix_cache_reserve(3328)
+                    self.cache.trim(self.cache.offset - (m - n))
+                k, v = self.append(n)
+                q = self.normal(n, 16)
+                # Visit every BF16 sigmoid input, including nonfinite values.
+                gate = mx.tile(bits, (n + 15) // 16)[:n*4096].reshape(1, n, 16, 256)
+                qg = mx.concatenate([mx.zeros_like(gate), gate], axis=-1).reshape(1, n, 8192)
+                raw = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask="causal")
+                expected = raw.transpose(0, 2, 1, 3) * mx.sigmoid(gate)
+                with patch.object(self.sdpa, "_long", wraps=self.sdpa._long) as prefill:
+                    out = self.sdpa.attention(
+                        q, k, v, mask="causal", cache=self.cache, scale=0.0625, qg=qg)
+                self.assertEqual(prefill.call_count, int(n != 1024))
+                self.assertEqual(out.shape, (1, n, 4096))
+                self.assertTrue(mx.array_equal(
+                    out.view(mx.uint16), expected.reshape(out.shape).view(mx.uint16)).item())
+
     def test_wide_prefill_on_reserved_cache(self):
         for prefix in (1297, 2304):
             self.cache = type(self.cache)()

@@ -96,6 +96,10 @@ _linear = """    uint col=threadgroup_position_in_grid.x*64;
     uint row=threadgroup_position_in_grid.y*64+sg*16;
 """ + _linear_body
 
+_linear_flat = """    uint col=(threadgroup_position_in_grid.x%64)*64;
+    uint row=(threadgroup_position_in_grid.x/64)*64+sg*16;
+""" + _linear_body
+
 _matmul = """    auto dst=buf+(sg*16+lane/2)*stride+(lane&1)*32;
     auto src=buf+r*stride+c;
     auto x0=x+min(row+r,uint(rows-1))*kdim+c;
@@ -204,6 +208,20 @@ _add_kernel = mx.fast.metal_kernel(
 )
 
 
+_flat_add_kernel = mx.fast.metal_kernel(
+    name="prefill_affine_flat_residual",
+    input_names=["x", "w", "s", "bias", "residual"],
+    output_names=["y"],
+    header=_header,
+    source=_prefix + _linear_flat + _matmul + _residual,
+)
+
+
+def _dense(proj, k, n):
+    return (type(proj) is nn.Linear and "bias" not in proj
+            and proj.weight.dtype == mx.bfloat16 and proj.weight.shape == (n, k))
+
+
 def _affine(proj, k, n):
     return (type(proj) is nn.QuantizedLinear and proj.mode == "affine"
             and proj.bits == 8 and proj.group_size == 64 and "bias" not in proj
@@ -228,9 +246,13 @@ def project_residual(proj, x, residual):
             or residual.shape != (1, x.shape[1], 4096) or residual.dtype != mx.bfloat16
             or not _affine(proj, x.shape[2], 4096)):
         return residual + proj(x)
-    return _add_kernel(
+    # The merged two-frame batch benefits from a single row-major dispatch.
+    tiles = (x.shape[1] + 63) // 64
+    flat = x.shape[1] >= 1792
+    kernel = _flat_add_kernel if flat else _add_kernel
+    return kernel(
         inputs=[x, *_weights(proj), residual],
-        grid=(64 * 128, (x.shape[1] + 63) // 64, 1),
+        grid=(tiles * 64 * 128, 1, 1) if flat else (64 * 128, tiles, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[residual.shape], output_dtypes=[mx.bfloat16],
     )[0]
@@ -238,6 +260,12 @@ def project_residual(proj, x, residual):
 
 def prefill_mlp(mlp, x, lut, residual=None):
     """Use only in the batch-one M5 prefill branch with the original SiLU table."""
+    if type(mlp.gate_proj) is nn.Linear:
+        from sash.apple_dense import dense_mlp
+
+        output = dense_mlp(mlp, x, lut, residual)
+        if output is not None:
+            return output
     if (not _prefill(x) or x.shape[2] != 4096 or lut is None
             or lut.dtype != mx.bfloat16 or lut.shape != (65536,)
             or not _affine(mlp.gate_proj, 4096, 12288)

@@ -39,11 +39,13 @@ class AffinePrefillTests(unittest.TestCase):
                 expected_h = residual + out(x)
                 expected = expected_h + mlp(expected_h)
                 with (patch.object(fused, "_swiglu_kernel", wraps=fused._swiglu_kernel) as gate,
-                      patch.object(fused, "_add_kernel", wraps=fused._add_kernel) as add):
+                      patch.object(fused, "_add_kernel", wraps=fused._add_kernel) as add,
+                      patch.object(fused, "_flat_add_kernel", wraps=fused._flat_add_kernel) as flat):
                     h = fused.project_residual(out, x, residual)
                     actual = fused.prefill_mlp(mlp, h, lut, h)
                 active = int(768 <= rows <= 1024 or 1792 <= rows <= 1900)
                 self.assertEqual(gate.call_count, active)
-                self.assertEqual(add.call_count, 2 * active)
+                self.assertEqual(add.call_count, 2 * int(768 <= rows <= 1024))
+                self.assertEqual(flat.call_count, 2 * int(1792 <= rows <= 1900))
                 self.assertTrue(mx.array_equal(h.view(mx.uint16), expected_h.view(mx.uint16)).item())
                 self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())

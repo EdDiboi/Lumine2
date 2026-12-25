@@ -19,6 +19,9 @@ from sash.protocol.action_validation import validate_action_reply
 from sash.protocol.reasoning_history import check_thought_format
 
 
+MAX_OUTPUT_TOKENS = 512
+
+
 def _checkpoint_loading(path, requested):
     if requested in ("eager", "layerwise"):
         return requested
@@ -223,7 +226,7 @@ def _image_positions(token_ids, observations, config):
     return result[:, None, :], position + n - cursor
 
 
-def _branch_entry(entry, pending):
+def _branch_entry(entry, pending, *, capacity=0):
     from mlx_vlm.apc_adapters import clone_cache_entry
     from mlx_vlm.models.cache import ArraysCache
 
@@ -232,7 +235,7 @@ def _branch_entry(entry, pending):
         # On a single unpadded row, both GDN updates replace their slots.
         # Share their input tensors but not their mutable list of slots.
         return ArraysCache.from_state(list(entry.state), entry.meta_state)
-    return clone_cache_entry(entry, min_capacity_tokens=0, eval_targets=pending)
+    return clone_cache_entry(entry, min_capacity_tokens=capacity, eval_targets=pending)
 
 
 def _branch_cache(mx, cache):
@@ -293,8 +296,8 @@ class AppleBackend:
                 for layer in self.lm.model.layers):
             from sash import apple_replay
             self._replay = apple_replay
-            self._affine_prefill = (history_frames == 2 and prefill_chunk == 1024
-                                    and apple_replay.has_affine_language_layers(self.lm.model))
+            self._slide_layout = (apple_replay.two_frame_layout(self.lm.model)
+                                  if history_frames == 2 and prefill_chunk == 1024 else None)
             self.runtime_info["m5_fast_path"] = "packed-vision-recurrent-replay"
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
@@ -466,12 +469,15 @@ class AppleBackend:
 
     def _prefill(self, ids, embeddings, positions, cache, start, stop, *, need_hidden=True):
         """Bound transient language activations on a cold or sliding prefix."""
-        # For two 720p images, all wide projections stay in their original
-        # reduction regime. Preserve the two 32-wide gates at the old split.
-        merge = (getattr(self, "_affine_prefill", False) and self.prefill_chunk == 1024
+        # Keep the original reduction shapes for the narrow projections
+        # that change arithmetic on a merged two-image slide. The 8-bit
+        # GDN gates and the dense BF16 K/V projections differ here.
+        layout = getattr(self, "_slide_layout", None)
+        merge = (layout is not None and self.prefill_chunk == 1024
                  and start == 0 and 1792 <= stop <= 1900 and not need_hidden
                  and embeddings is not None and embeddings.shape == (1, stop, 4096)
                  and embeddings.dtype == self.mx.bfloat16
+                 and positions.shape == (3, 1, stop) and positions.dtype == self.mx.int32
                  and self.mx.default_device() == self.mx.gpu
                  and self._replay._supported(self.lm.model, cache))
         step = stop if merge else self.prefill_chunk
@@ -482,7 +488,7 @@ class AppleBackend:
             coords = self.mx.contiguous(positions[..., left:right])
             if getattr(self, "_replay", None) and right - left >= 128 and len(cache) == 32:
                 hidden = self._replay.prefill(self.lm.model, chunk, inputs, coords, cache,
-                                              split_gates=merge)
+                                              merged_layout=layout if merge else None)
             else:
                 hidden = self.lm.model(chunk, inputs_embeds=inputs, position_ids=coords, cache=cache)
             # MLX builds a lazy graph. The cache contains all dependencies for
@@ -791,7 +797,7 @@ class AppleBackend:
         """
         self._prepared = None
         mx = self.mx
-        if (not getattr(self, "_affine_prefill", False) or self.prefill_chunk != 1024
+        if (not getattr(self, "_slide_layout", None) or self.prefill_chunk != 1024
                 or self.history.history_frames != 2 or self.history._episodes
                 or self._turn_prefix is None or len(self._turn_prefix.observations) != 2
                 or self._system_prefix is None or self.history._system != system
@@ -819,7 +825,10 @@ class AppleBackend:
         if layout is None:
             return
         pending = []
-        cache = [_branch_entry(entry, pending) for entry in self._system_prefix.cache]
+        # Reserve the whole prompt and the server's output budget on this
+        # private branch. Only the logical prefix is visible to attention.
+        capacity = min(self.max_len, len(token_ids) + MAX_OUTPUT_TOKENS)
+        cache = [_branch_entry(entry, pending, capacity=capacity) for entry in self._system_prefix.cache]
         if not self._replay._supported(self.lm.model, cache):
             return
         ids = mx.array([token_ids[first:end]], dtype=mx.int32)

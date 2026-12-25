@@ -195,6 +195,27 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
             await self.fire()
             self.model.prepare_next_frame.assert_called_once_with("first")
 
+    async def test_worker_wait_cannot_expire_a_timely_request(self):
+        loop = asyncio.get_running_loop()
+        submit = loop.run_in_executor
+        async with self.service("--session-idle-seconds", "1"):
+            with patch.object(apple_server, "time", wraps=time) as clock:
+                def delayed(executor, fn, *args):
+                    # Accept the complete request just before the deadline.
+                    # The worker only picks it up after the deadline passes.
+                    clock.monotonic.return_value = 6.05
+                    return submit(executor, fn, *args)
+
+                clock.monotonic.return_value = 5.0
+                await self.reset()
+                clock.monotonic.return_value = 5.95
+                with patch.object(loop, "run_in_executor", delayed):
+                    response = await self.frame()
+                timing = json.loads(response.headers["X-Evaluation-Timing"])
+                self.assertEqual(timing["queue_ms"], 100.0)
+                clock.monotonic.return_value = 7.06
+                await self.frame(1, status=409)
+
     async def test_expired_lease_is_not_prepared_or_extended(self):
         async with self.service("--session-idle-seconds", "1"):
             with patch.object(apple_server, "time", wraps=time) as clock:

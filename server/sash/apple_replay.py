@@ -47,37 +47,45 @@ class _ShortBlock:
         entry[1] = restore_state(self.k, self.v, self.g, self.beta, self.initial, keep)
 
 
-def has_affine_language_layers(model):
+def two_frame_layout(model):
     """Check once at model setup, after the existing version and architecture checks."""
-    from sash.apple_affine import _affine
+    from sash.apple_affine import _affine, _dense
 
     if not mx.metal.is_nax_available() or len(model.execution_layers) != 32:
-        return False
+        return None
+    # Retiling is validated separately for the original BF16 checkpoint and
+    # the affine 8-bit layout. Do not mix projection types across layers.
+    matches = _dense if type(model.execution_layers[0].mlp.gate_proj) is nn.Linear else _affine
     for i, layer in enumerate(model.execution_layers):
         if layer.is_linear != (i % 4 != 3):
-            return False
+            return None
+        # A promoted norm changes the projection dtype and can bypass
+        # the split reductions used for merged attention.
+        for norm in (layer.input_layernorm, layer.post_attention_layernorm):
+            if norm.weight.shape != (4096,) or norm.weight.dtype != mx.bfloat16:
+                return None
         mlp = layer.mlp
-        if not (_affine(mlp.gate_proj, 4096, 12288)
-                and _affine(mlp.up_proj, 4096, 12288)
-                and _affine(mlp.down_proj, 12288, 4096)):
-            return False
+        if not (matches(mlp.gate_proj, 4096, 12288)
+                and matches(mlp.up_proj, 4096, 12288)
+                and matches(mlp.down_proj, 12288, 4096)):
+            return None
         if layer.is_linear:
             gdn = layer.linear_attn
-            if not (_affine(gdn.in_proj_qkv, 4096, 8192)
-                    and _affine(gdn.in_proj_z, 4096, 4096)
-                    and _affine(gdn.in_proj_b, 4096, 32)
-                    and _affine(gdn.in_proj_a, 4096, 32)
-                    and _affine(gdn.out_proj, 4096, 4096)):
-                return False
+            if not (matches(gdn.in_proj_qkv, 4096, 8192)
+                    and matches(gdn.in_proj_z, 4096, 4096)
+                    and matches(gdn.in_proj_b, 4096, 32)
+                    and matches(gdn.in_proj_a, 4096, 32)
+                    and matches(gdn.out_proj, 4096, 4096)):
+                return None
         else:
             attn = layer.self_attn
             if not ((attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim) == (16, 4, 256)
-                    and _affine(attn.q_proj, 4096, 8192)
-                    and _affine(attn.k_proj, 4096, 1024)
-                    and _affine(attn.v_proj, 4096, 1024)
-                    and _affine(attn.o_proj, 4096, 4096)):
-                return False
-    return True
+                    and matches(attn.q_proj, 4096, 8192)
+                    and matches(attn.k_proj, 4096, 1024)
+                    and matches(attn.v_proj, 4096, 1024)
+                    and matches(attn.o_proj, 4096, 4096)):
+                return None
+    return "bf16" if matches is _dense else "affine8"
 
 
 def _split_gates(gdn, inputs):
@@ -87,7 +95,7 @@ def _split_gates(gdn, inputs):
     return mx.concatenate((b0, b1), axis=1), mx.concatenate((a0, a1), axis=1)
 
 
-def _linear_attention(layer, inputs, cache, record, index, lut, split_gates):
+def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, residual=None):
     gdn = layer.linear_attn
     B, S, _ = inputs.shape
     mixed_qkv = gdn.in_proj_qkv(inputs)
@@ -156,31 +164,44 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates):
         out = gated_norm(out, z, gdn.norm.weight)
     else:
         out = gdn.norm(out, z)
-    return gdn.out_proj(out.reshape(B, S, -1))
+    out = out.reshape(B, S, -1)
+    if residual is not None:
+        from sash.apple_affine import project_residual
+
+        return project_residual(gdn.out_proj, out, residual)
+    return gdn.out_proj(out)
 
 
-def _forward(model, h, positions, cache, *, record=None, lut=None, split_gates=False):
+def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None):
     layers = model.execution_layers
     qwen._set_qwen3_5_decode_left_padding(cache, layers, None)
     mask = qwen._create_qwen3_5_attention_mask(h, cache[model.fa_idx])
     prefill = lut is not None and record is None
     if prefill:
         from sash.apple_attention import attention
-        from sash.apple_affine import prefill_mlp
+        from sash.apple_affine import _affine, _prefill, prefill_mlp
         from sash.apple_residual import residual_norm
 
         rotary = (isinstance(mask, str) and mask == "causal"
                   and positions.shape == (3, 1, h.shape[1]) and positions.dtype == mx.int32)
+        project_add = _prefill(h) and _affine(layers[0].linear_attn.out_proj, 4096, 4096)
         inputs = layers[0].input_layernorm(h)
     for i, (layer, entry) in enumerate(zip(layers, cache, strict=True)):
         if prefill:
+            # Round each projected value to BF16 before adding the residual.
+            residual = h if project_add and (layer.is_linear or rotary) else None
             if layer.is_linear:
-                delta = _linear_attention(layer, inputs, entry, record, i, lut, split_gates)
+                out = _linear_attention(layer, inputs, entry, record, i, lut,
+                                        merged_layout == "affine8", residual=residual)
             elif rotary:
-                delta = attention(layer.self_attn, inputs, entry, positions, mask)
+                out = attention(layer.self_attn, inputs, entry, positions, mask, residual=residual,
+                                split_kv=merged_layout == "bf16")
             else:
-                delta = layer.self_attn(inputs, mask=mask, cache=entry, position_ids=positions)
-            h, inputs = residual_norm(h, delta, layer.post_attention_layernorm)
+                out = layer.self_attn(inputs, mask=mask, cache=entry, position_ids=positions)
+            if residual is None:
+                h, inputs = residual_norm(h, out, layer.post_attention_layernorm)
+            else:
+                h, inputs = out, layer.post_attention_layernorm(out)
             next_norm = layers[i + 1].input_layernorm if i + 1 < len(layers) else model.norm
             h = prefill_mlp(layer.mlp, inputs, lut, h)
             inputs = next_norm(h)
@@ -219,7 +240,9 @@ def _supported(model, cache):
     layers = model.execution_layers
     if len(layers) != 32 or len(cache) != 32:
         return False
-    for layer, entry in zip(layers, cache, strict=True):
+    for i, (layer, entry) in enumerate(zip(layers, cache, strict=True)):
+        if layer.is_linear != (i % 4 != 3):
+            return False
         if not layer.is_linear:
             if type(entry) is not KVCache or not supports_qk(layer.self_attn):
                 return False
@@ -240,14 +263,14 @@ def _supported(model, cache):
     return True
 
 
-def prefill(model, ids, embeddings, positions, cache, *, split_gates=False):
+def prefill(model, ids, embeddings, positions, cache, *, merged_layout=None):
     """Use packed convolution only on the validated unpadded M5 layout."""
     if ids.shape[0] == 1 and ids.shape[1] >= 128 and _supported(model, cache):
         h = model.embed_tokens(ids) if embeddings is None else embeddings
         if h.dtype == mx.bfloat16 and h.shape == (1, ids.shape[1], 4096):
             from sash.apple_gdn import silu_table
 
-            return _forward(model, h, positions, cache, lut=silu_table(), split_gates=split_gates)
+            return _forward(model, h, positions, cache, lut=silu_table(), merged_layout=merged_layout)
     return model(ids, inputs_embeds=embeddings, position_ids=positions, cache=cache)
 
 

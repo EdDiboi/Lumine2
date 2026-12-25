@@ -1,0 +1,47 @@
+"""Check native dense MLP parity, padding and split-K accumulation."""
+import importlib.util
+import unittest
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
+class DensePrefillTests(unittest.TestCase):
+    def test_mlp_matches_native(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
+        from sash.apple_dense import dense_mlp
+        from sash.apple_gdn import silu_table
+
+        mx.random.seed(814)
+        mlp = Qwen3_5MLP(1, 1)
+        for proj, shape in ((mlp.gate_proj, (12288, 4096)), (mlp.up_proj, (12288, 4096)),
+                            (mlp.down_proj, (4096, 12288))):
+            proj.weight = mx.random.uniform(-0.03, 0.03, shape, dtype=mx.bfloat16)
+            mx.eval(proj.weight)
+        mlp.eval()
+        lut = silu_table()
+        for rows in (17, 767, 768, 774, 896, 901, 1024, 1025, 1791, 1792, 1798, 1900, 1901):
+            with self.subTest(rows=rows):
+                x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
+                h = mx.random.normal(x.shape, dtype=mx.bfloat16)
+                result = dense_mlp(mlp, x, lut, h)
+                if not (768 <= rows <= 1024 or 1792 <= rows <= 1900):
+                    self.assertIsNone(result)
+                    continue
+                expected = h + mlp(x)
+                self.assertTrue(mx.array_equal(expected.view(mx.uint16), result.view(mx.uint16)).item())
+                if rows >= 1792:
+                    two = h + mx.concatenate((mlp(x[:, :1024]), mlp(x[:, 1024:])), axis=1)
+                    self.assertTrue(mx.array_equal(two.view(mx.uint16), result.view(mx.uint16)).item())
+
+        x = mx.zeros((1, 896, 4096), dtype=mx.bfloat16)
+        self.assertIsNone(dense_mlp(mlp, x, lut, None))
+        self.assertIsNone(dense_mlp(mlp, x.astype(mx.float16), lut, x))
+        self.assertIsNone(dense_mlp(mlp, x, lut, x[:, :512]))
+        self.assertIsNone(dense_mlp(mlp, x, lut[:256], x))
+        mlp.gate_proj = nn.Linear(64, 64, bias=True)
+        self.assertIsNone(dense_mlp(mlp, x, lut, x))

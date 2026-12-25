@@ -24,6 +24,8 @@ This fork includes a local MLX/Metal server for the Lumine2 and Lumine2-EN visio
 
 Start with the [two-computer setup and troubleshooting guide](docs/genshin-lan.md). It includes separate launchers, a screenshot test that sends no game input, a five-step gameplay check, and a benchmark you can run on your LAN. See the [Apple architecture and validation results](docs/apple-validation.md) for hardware coverage and performance measurements.
 
+To [run inference locally on one Mac](docs/apple-validation.md#run-on-one-mac), use the loopback launcher and replay recorded images with the same client protocol.
+
 ## Overview
 
 - **First Agent to Complete Full AAA Main Storylines:** Completes the entire main storylines of *Cyberpunk 2077* (**23.7 h**, faster than the average human player) and *Marvel’s Spider-Man 2* (**~23 h**) autonomously from start to finish. Starting from a fresh account, it completes the Mondstadt storyline of *Genshin Impact* in **14.3 h** (Adventure Rank 19) and levels a new *World of Warcraft* character to **Level 31 in 21 h**.

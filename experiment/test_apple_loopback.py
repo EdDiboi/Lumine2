@@ -1,0 +1,45 @@
+"""Timing and parity checks for saved HTTP replay data. No server or model required."""
+import unittest
+
+from experiment.benchmark_apple_loopback import check, summarize
+
+
+class LoopbackReportTests(unittest.TestCase):
+    @staticmethod
+    def sample(preparation, active, wait=None):
+        server = dict(prefill_ms=active, decode_ms=30, vision_ms=100, server_total_ms=132 + active)
+        if wait is not None:
+            server["queue_ms"] = wait
+        wall = server["server_total_ms"] + (wait or 0) + 3
+        return dict(wall_ms=wall, interreply_ms=200 + wall, gap_ms=200,
+                    prepare_ms=preparation, prepared_tokens=900 if preparation else 0,
+                    encode_ms=1, server=server)
+
+    def test_compute_per_turn_before_taking_percentiles(self):
+        turns = [self.sample(0, 700), self.sample(0, 350),
+                 self.sample(240, 210, 40), self.sample(220, 250, 20), self.sample(200, 235, 0)]
+        result = summarize(turns)
+        self.assertEqual(result["slides"], 3)
+        self.assertEqual(result["prepared_slides"], 3)
+        self.assertEqual(result["prefill"]["p50_ms"], 235)
+        self.assertEqual(result["queue"]["p50_ms"], 20)
+        self.assertEqual(result["prefill_with_queue"]["p50_ms"], 250)
+        self.assertEqual(result["prefill_with_preparation"]["p50_ms"], 450)
+        self.assertEqual(result["p50_ms"], 385)
+        self.assertEqual(result["interreply"]["p50_ms"], 585)
+
+    def test_older_reports_have_an_unknown_queue_duration(self):
+        result = summarize([self.sample(0, 450)] * 3)
+        self.assertIsNone(result["queue"])
+        self.assertIsNone(result["prefill_with_queue"])
+        self.assertEqual(result["prepared_slides"], 0)
+        self.assertEqual(result["prefill_with_preparation"], result["prefill"])
+
+    def test_reject_different_gap_reply_and_score_count(self):
+        turn = dict(index=10, reply="a", scores=123)
+        original = dict(gap_ms=200, turns=[turn])
+        with self.assertRaisesRegex(SystemExit, "gaps"):
+            check(dict(original, gap_ms=0), original)
+        for field, value, message in (("reply", "b", "HTTP reply"), ("scores", 0, "score count")):
+            with self.subTest(field=field), self.assertRaisesRegex(SystemExit, message):
+                check(dict(original, turns=[dict(turn, **{field: value})]), original)

@@ -13,7 +13,8 @@ class AttentionTests(unittest.TestCase):
         if not mx.metal.is_available() or mx.device_info().get("architecture") != "applegpu_g17s":
             self.skipTest("requires the M5 reduction layout")
         from mlx_vlm.models.qwen3_5.language import Qwen3_5Attention, Qwen3_5RotaryEmbedding
-        from sash.apple_attention import gated_output, prepare_qk, supports_qk
+        from sash.apple_attention import prepare_qk, supports_qk
+        from sash.apple_sdpa import gated_output
 
         mx.random.seed(514)
         attn = SimpleNamespace(

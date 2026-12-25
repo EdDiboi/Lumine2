@@ -99,6 +99,11 @@ def summarize(turns):
 
     wall = [t["wall_ms"] for t in warm]
     period = [t["interreply_ms"] for t in warm]
+    prefill = [t["server"]["prefill_ms"] for t in warm]
+    # Older backends report only the duration inside the model worker.
+    # A missing queue measurement cannot be interpreted as a zero wait.
+    queue = [t["server"].get("queue_ms") for t in warm]
+    has_queue = all(ms is not None for ms in queue)
     return dict(slides=len(warm), **stats(wall),
                 over_200_ms=sum(ms > 200 for ms in wall),
                 including_startup=dict(turns=len(turns), over_200_ms=sum(t["wall_ms"] > 200 for t in turns)),
@@ -107,7 +112,12 @@ def summarize(turns):
                 actual_gap=stats([t["gap_ms"] for t in warm]),
                 prepared_slides=sum(t["prepared_tokens"] > 0 for t in warm),
                 prepare=stats([t["prepare_ms"] for t in warm]),
-                prefill=stats([t["server"]["prefill_ms"] for t in warm]),
+                prefill=stats(prefill),
+                queue=stats(queue) if has_queue else None,
+                prefill_with_queue=stats([ms + q for ms, q in zip(prefill, queue, strict=True)])
+                if has_queue else None,
+                prefill_with_preparation=stats([
+                    ms + t["prepare_ms"] for ms, t in zip(prefill, warm, strict=True)]),
                 decode=stats([t["server"]["decode_ms"] for t in warm]),
                 vision=stats([t["server"]["vision_ms"] for t in warm]),
                 transport_and_queue=stats([
@@ -202,7 +212,10 @@ def replay(args):
 
 
 def check(report, reference):
-    from benchmark_apple_replay import compare
+    if __package__:
+        from .benchmark_apple_replay import compare
+    else:
+        from benchmark_apple_replay import compare
 
     if "gap_ms" in reference and report["gap_ms"] != reference["gap_ms"]:
         raise SystemExit("Different configured gaps")

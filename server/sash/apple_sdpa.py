@@ -134,9 +134,13 @@ _BODY = r"""
                             s[b][r*4+c] = low;
         }
         float2 hi=peak;
-        LOOP for(short b=0; b<2; ++b)
-            LOOP for(short r=0; r<2; ++r)
-                hi[r]=reduce_row<true>(hi[r],s[b],r*4);
+        // The two key fragments use the same lane layout. Find their
+        // maximum before shuffling. Keep the mass reductions separate.
+        FloatTile tops;
+        LOOP for(short i=0; i<8; ++i)
+            tops[i]=metal::max(s[0][i],s[1][i]);
+        LOOP for(short r=0; r<2; ++r)
+            hi[r]=reduce_row<true>(hi[r],tops,r*4);
         LOOP for(short b=0; b<2; ++b)
             LOOP for(short r=0; r<2; ++r)
                 LOOP for(short c=0; c<4; ++c)
@@ -168,8 +172,17 @@ _BODY = r"""
         if(row<nq){
             const int address=row*4096+head*256+offset;
             LOOP for(short d=0; d<8; ++d)
-                LOOP for(short c=0; c<4; ++c)
-                    result[address+d*16+c]=bfloat(ot[d][4*r+c]*reciprocal[r]);
+                LOOP for(short c=0; c<4; ++c) {
+                    bfloat att = bfloat(ot[d][4*r+c]*reciprocal[r]);
+                    if constexpr (GATED) {
+                        // Match MLX's sigmoid, including both BF16 roundings.
+                        bfloat x = qg[row*8192+head*512+256+offset+d*16+c];
+                        auto u = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                        bfloat gate = x < 0 ? u : 1-u;
+                        att = att * gate;
+                    }
+                    result[address+d*16+c] = att;
+                }
         }
     }
 """
@@ -207,12 +220,12 @@ def _tail_kernel():
 @lru_cache(maxsize=1)
 def _prefill_kernel():
     return mx.fast.metal_kernel(
-        name="qwen_causal_prefill", input_names=["query", "key", "value", "valid", "tail"],
+        name="qwen_causal_prefill", input_names=["query", "key", "value", "valid", "tail", "qg"],
         output_names=["result"], source=_BODY, header=_HEADER, ensure_row_contiguous=True,
         compile_options={"math_mode": "safe"})
 
 
-def _long(q, keys, values, valid):
+def _long(q, keys, values, valid, qg=None):
     # A full 32-key tile must fit in the allocated buffer. Causal masking
     # uses the logical offset. Values in the reserved tail should be finite.
     n = q.shape[2]
@@ -221,9 +234,12 @@ def _long(q, keys, values, valid):
         inputs=[keys, values, valid], grid=(4 * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(4, 32, 256)], output_dtypes=[mx.bfloat16])[0]
     output = _prefill_kernel()(
-        inputs=[q, keys, values, valid, tail], template=[("WM", 2)],
+        inputs=[q, keys, values, valid, tail, q if qg is None else qg],
+        template=[("WM", 2), ("GATED", qg is not None)],
         grid=(128 * blocks, 16, 1), threadgroup=(128, 1, 1),
         output_shapes=[(1, n, 16, 256)], output_dtypes=[mx.bfloat16])[0]
+    if qg is not None:
+        return output.reshape(1, n, 4096)
     return output.transpose(0, 2, 1, 3)
 
 
@@ -367,8 +383,22 @@ def _draft(q, k, v, valid=None):
         template=[("BK", 64)])[0]
 
 
-def attention(q, k, v, *, mask, cache, scale):
-    """Use inside M5 replay, after the regular Qwen3.5 cache update."""
+@mx.compile
+def _apply_gate(attention, gate):
+    return attention * mx.sigmoid(gate)
+
+
+def gated_output(attention, qg):
+    """Accept SDPA in BHLD order and the original unsplit BLD projection."""
+    batch, heads, length, width = attention.shape
+    gate = qg.reshape(batch, length, heads, 2 * width)[..., width:]
+    # Keeping the head dimension separate avoids copying the strided gate.
+    output = _apply_gate(attention.transpose(0, 2, 1, 3), gate)
+    return output.reshape(batch, length, heads * width)
+
+
+def attention(q, k, v, *, mask, cache, scale, qg=None):
+    """Return BHLD attention, or gated BLD when given the unsplit projection."""
     n, m = q.shape[2], k.shape[2]
     if (_is_supported() and mx.default_device() == mx.gpu
             and type(cache) is KVCache and isinstance(mask, str) and mask == "causal"
@@ -385,13 +415,15 @@ def attention(q, k, v, *, mask, cache, scale):
                 and keys.shape[:2] == values.shape[:2] == (1, 4)
                 and keys.shape[3] == values.shape[3] == 256):
             capacity = min(keys.shape[2], values.shape[2])
-            if 9 <= n <= 17 and capacity >= m:
+            if qg is None and 9 <= n <= 17 and capacity >= m:
                 # The GEMM path uses the logical slice, the custom kernels
                 # bound their own accesses to the valid prefix.
                 return _draft(q, keys if n < 16 else k, values, m)
             if (512 <= n <= 1024 or 1792 <= n <= 1900) and capacity >= ((m + 31) // 32) * 32:
-                return _long(q, keys, values, m)
-    return qwen.scaled_dot_product_attention(q, k, v, mask=mask, cache=cache, scale=scale)
+                if qg is None or (qg.dtype == mx.bfloat16 and qg.shape == (1, n, 8192)):
+                    return _long(q, keys, values, m, qg)
+    out = qwen.scaled_dot_product_attention(q, k, v, mask=mask, cache=cache, scale=scale)
+    return gated_output(out, qg) if qg is not None else out
 
 
 def full_layer(layer, h, mask, cache, positions):

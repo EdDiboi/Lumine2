@@ -31,7 +31,8 @@ class PreparedPrefixTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict("sys.modules", {"mlx_vlm.models.cache": SimpleNamespace(KVCache=object)}))
         self.enterContext(patch("sash.apple_backend._branch_entry",
-                                lambda entry, pending: SimpleNamespace(state=entry.state.copy())))
+                                lambda entry, pending, *, capacity=0: SimpleNamespace(
+                                    state=entry.state.copy(), capacity=capacity)))
 
     def backend(self):
         b = AppleBackend.__new__(AppleBackend)
@@ -46,7 +47,7 @@ class PreparedPrefixTests(unittest.TestCase):
         b.history = AppleHistory(2)
         b._recent_replies, b.sampling = [], {"seed": None}
         b.prefill_chunk, b.max_len, b._action_budget, b.force_thinking_steps = 1024, 4096, 9, 0
-        b._affine_prefill = True
+        b._slide_layout = "affine8"
         b.runtime_info = {"output_weight_bits": 8}
         b._replay = SimpleNamespace(_supported=lambda *args: True)
         b._observe = lambda frame, budget: frame
@@ -78,6 +79,14 @@ class PreparedPrefixTests(unittest.TestCase):
         self.assertEqual(b.last_metrics["prepared_tokens"], 0)
         self.assertEqual(actual.next_position, b._turn_prefix.next_position)
         np.testing.assert_array_equal(np.hstack(actual.cache[0].state), np.hstack(b._turn_prefix.cache[0].state))
+
+    def test_prepared_capacity_covers_arrival_and_decode(self):
+        b = self.backend()
+        for limit in (4096, 2048):
+            b.max_len = limit
+            b.prepare_next_frame("x")
+            staged = b._prepared
+            self.assertEqual(staged.prefix.cache[0].capacity, min(limit, staged.length + 512))
 
     def test_mismatches_discard_private_branch(self):
         for change in ("serial", "tokens", "length", "grid", "adaptive", "chunk", "evicted"):

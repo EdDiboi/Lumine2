@@ -64,20 +64,6 @@ def prepare_qk(attn, qg, k, positions):
     return apply(qg, attn.q_norm, 16, 512), apply(k, attn.k_norm, 4, 256)
 
 
-@mx.compile
-def _apply_gate(attention, gate):
-    return attention * mx.sigmoid(gate)
-
-
-def gated_output(attention, qg):
-    """Accept SDPA in BHLD order and the original unsplit BLD projection."""
-    batch, heads, length, width = attention.shape
-    gate = qg.reshape(batch, length, heads, 2 * width)[..., width:]
-    # Keeping the head dimension separate avoids copying the strided gate.
-    output = _apply_gate(attention.transpose(0, 2, 1, 3), gate)
-    return output.reshape(batch, length, heads * width)
-
-
 def supports_qk(attn):
     rot = attn.rotary_emb
     return ((attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim) == (16, 4, 256)
@@ -89,13 +75,28 @@ def supports_qk(attn):
             and rot.dim == 64 and rot.inv_freq.shape == rot.position_selector.shape == (32,))
 
 
-def attention(attn, x, cache, positions, mask):
+def _dense_kv(proj, x):
+    # The original 1,024-row call and its suffix both use split-K for
+    # 4,096 by 1,024 BF16 projections. A single large call would not.
+    return mx.concatenate((proj(x[:, :1024]), proj(x[:, 1024:])), axis=1)
+
+
+def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False):
     n = x.shape[1]
-    qg, k, v = attn.q_proj(x), attn.k_proj(x), attn.v_proj(x)
+    qg = attn.q_proj(x)
+    if split_kv:
+        k, v = _dense_kv(attn.k_proj, x), _dense_kv(attn.v_proj, x)
+    else:
+        k, v = attn.k_proj(x), attn.v_proj(x)
     if (qg.dtype != mx.bfloat16 or k.dtype != mx.bfloat16 or v.dtype != mx.bfloat16
             or qg.shape != (1, n, 8192) or k.shape != (1, n, 1024) or v.shape != k.shape):
-        return attn(x, mask=mask, cache=cache, position_ids=positions)
+        out = attn(x, mask=mask, cache=cache, position_ids=positions)
+        return out if residual is None else residual + out
     q, k = prepare_qk(attn, qg, k, positions)
     k, v = cache.update_and_fetch(k, v.reshape(1, n, 4, 256).transpose(0, 2, 1, 3))
-    out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask)
-    return attn.o_proj(gated_output(out, qg))
+    out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask, qg=qg)
+    if residual is not None:
+        from sash.apple_affine import project_residual
+
+        return project_residual(attn.o_proj, out, residual)
+    return attn.o_proj(out)

@@ -2,6 +2,56 @@
 
 The Mac runs the image encoder and language model from the local Lumine2 checkpoint. Windows owns the game window, capture, emergency stop and input timing. The Mac sends model output to the Windows client, which parses and validates it before passing it to the input scheduler. Follow the [two-host deployment guide](genshin-lan.md) to install and connect the machines.
 
+## Run on one Mac
+
+After installing the environment in `deploy/macos`, run one of the following commands from the checkout. The local launcher binds to `127.0.0.1` on port 8000 and enables preparation between requests. Add `--port 8001` to choose another port. Stop the service with Ctrl+C. Starting the model does not start a game, capture the display or send input.
+
+```bash
+# Use an existing MLX 8-bit affine checkpoint in ~/models/Lumine2-8bit
+bash deploy/macos/start-local.sh
+
+# Use the original BF16 checkpoint
+LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
+```
+
+The two checkpoints have different weights. Compare each one to its own baseline. The launcher never converts or downloads a model. To use the ordinary request schedule, run `deploy/macos/start.sh` with `LUMINE_MODEL_PATH` set to the same checkpoint.
+
+### When preparation helps
+
+In a two-frame Instant session, the next prompt reuses the current image and the reply just generated. A history slide changes the context of that image, so recurrent state has to be recomputed. With `--prepare-next-frame`, the model can do this after the reply is sent, while the client is waiting. A rapid follow-up request can cancel pending work. Once work has started, the next request waits on the same model thread. An immediate capture loop may leave too little time to benefit. There is no automatic delay in the client.
+
+On the supported 720p layout, the service builds a private branch from the cached system text, retained visual features and known assistant tokens. It checks the rendered prefix, observation identity, total length and image grid before using that branch. The new frame is always processed from the received image. Incompatible prompts, reasoning sessions and other window sizes retain their ordinary scheduling. Reset clears prepared state and can start a fresh system prefix.
+
+The response header `X-Evaluation-Timing` separates computation from waiting.
+
+| Measurement | Meaning |
+| --- | --- |
+| `prepare_ms` | Time already spent building a successfully reused branch, including time that overlapped the client delay |
+| `prepared_tokens` | Rows processed in that branch beyond the system prompt |
+| `queue_ms` | Time that this request waited for the model worker |
+| `prefill_ms` | Language prefill still needed on this request, after vision and before action decoding |
+| `decode_ms` | Time spent generating the reply |
+
+Use the HTTP benchmark for latency. `wall_ms` spans JPEG encoding through parsing all six action slices, including the worker wait. `interreply_ms` also includes the client delay. For language work, add `prepare_ms` to `prefill_ms` per turn. Adding the queue again would double-count the interval where the client waited for preparation to finish.
+
+### Reproduce the local service test
+
+Set `BASELINE`, `MODEL` and `FRAMES` to a baseline checkout, a local checkpoint and a directory of numbered 1280 × 720 PNGs. The default segment runs from `085.png` through `110.png`. This test uses an ephemeral loopback service with the normal client. Run from the optimized checkout and use new output filenames for each comparison.
+
+```bash
+python_bin=deploy/macos/.venv/bin/python
+for gap in 0 200; do
+    "$python_bin" experiment/benchmark_apple_loopback.py --root "$BASELINE" \
+        --model-path "$MODEL" --frames-dir "$FRAMES" --gap-ms "$gap" \
+        --output "baseline-$gap.json"
+    "$python_bin" experiment/benchmark_apple_loopback.py --prepare-next-frame \
+        --model-path "$MODEL" --frames-dir "$FRAMES" --gap-ms "$gap" \
+        --reference "baseline-$gap.json" --output "optimized-$gap.json"
+done
+```
+
+The test checks every JPEG, response, sampled token sequence, parsed action batch and block of compact verifier scores. Timing summaries exclude the first two observations. For longer recordings, use the same `--offset`, `--frames` and `--seed` for each command.
+
 ## Runtime choices
 
 | Option investigated | Deployment decision |
@@ -196,7 +246,7 @@ The two physical computers, their LAN and a signed-in Genshin session were unava
 3. Start with a five-step Genshin run. Check that the capture follows the chosen monitor, the game receives the intended input, and Ctrl+F12 releases it. Test a connection interruption with no keys held, then repeat while moving. Confirm that recovery starts with a fresh observation.
 4. Run a longer session past multiple history-window slides. Watch macOS memory pressure and swap, inference delays and Windows log growth. Compare actual in-game response times and task progress with the screenshot benchmark. Windows `--no-frame-log` retains action and timing records and reduces disk use.
 
-## M5 Max offline replay
+## Initial M5 Max replay at b64062b
 
 On the M5 Max, the pinned environment (MLX 0.32.5 and mlx-vlm 0.8.2) selects a specialized Metal path for the standard Lumine2 image tower. It packs RGB patches and rotary attention inputs, combines the language tower’s depthwise convolution, SiLU and head normalization during prefill, and restores rejected draft state by replaying only the accepted recurrence. The sampler, 8-bit checkpoint, prefill block sizes and image resolution stay fixed.
 

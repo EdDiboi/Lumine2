@@ -29,7 +29,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from sash.apple_backend import HistoryModeConflict, InputBudgetError, sampling_settings
+from sash.apple_backend import MAX_OUTPUT_TOKENS, HistoryModeConflict, InputBudgetError, sampling_settings
 from sash.config import model_api_key
 from sash.protocol.action_validation import validate_action_reply
 from sash.protocol.reasoning_history import check_thought_format
@@ -38,7 +38,6 @@ from sash.special_tokens import ACTION_START, IM_END
 MAX_FRAME_BYTES = 2 * 1024 * 1024
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_JSON_BYTES = ((MAX_FRAME_BYTES + 2) // 3) * 4 + 6 * MAX_PROMPT_BYTES + 4096
-MAX_OUTPUT_TOKENS = 512
 MAX_INDEX = (1 << 53) - 1
 COOKIE = "lumine_session"
 LAN_NETWORKS = tuple(map(ipaddress.ip_network, (
@@ -170,8 +169,12 @@ class Session:
         self.last_signature = self.last_body = None
 
     def dispatch(self, path, data, headers, owner, secure_cookie, submitted_at=None):
-        queued = 0.0 if submitted_at is None else (time.perf_counter() - submitted_at) * 1000
-        if self.session_id and time.monotonic() - self.last_used >= self.idle_seconds:
+        # Test the lease at submission, after reading the entire request.
+        # Waiting behind optional prefill does not count as client idle time.
+        now = time.monotonic()
+        arrived = now if submitted_at is None else submitted_at
+        queued = (now - arrived) * 1000
+        if self.session_id and arrived - self.last_used >= self.idle_seconds:
             self.backend.reset()
             self.clear()
         request_id = headers.get("x-evaluation-request-id")
@@ -402,7 +405,7 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
             owner = request.headers.get("x-session-id", request.cookies.get(COOKIE))
             future = asyncio.get_running_loop().run_in_executor(
                 executor, session.dispatch, path, data, request.headers, owner, request.url.scheme == "https",
-                time.perf_counter(),
+                time.monotonic(),
             )
             response = await asyncio.shield(future)
             response.headers["Cache-Control"] = "no-store"
