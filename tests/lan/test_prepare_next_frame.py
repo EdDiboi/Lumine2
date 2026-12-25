@@ -69,7 +69,11 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
     async def reset(self, system="first"):
         response = await self.client.post("/reset", json={"system": system})
         self.assertEqual(response.status_code, 200)
-        return response.json()["session_id"]
+        # Match ModelClient, including on systems with stricter cookie policies.
+        lease = response.json()["session_id"]
+        self.client.headers["X-Session-Id"] = lease
+        self.client.cookies.clear()
+        return lease
 
     async def frame(self, index=0, status=200, data=None):
         response = await self.client.post("/v1/frames", content=self.jpeg if data is None else data, headers={

@@ -167,6 +167,26 @@ class _Prefix:
 
 
 @dataclass
+class _FirstProposal:
+    block: list[int]
+    rows: np.ndarray
+    terminal: list
+
+
+@dataclass
+class _StaticPrompt:
+    features: object
+    ids: list[int]
+    chunk: int
+    next_position: int
+    cache: list
+    replay: object
+    # Once the forced marker has run on the cloned layout, cache includes it.
+    marker: np.ndarray | None = None
+    proposal: _FirstProposal | None = None
+
+
+@dataclass
 class _Prepared:
     prefix: _Prefix
     grid: tuple[int, int, int]
@@ -213,6 +233,13 @@ def _branch_entry(entry, pending):
         # Share their input tensors but not their mutable list of slots.
         return ArraysCache.from_state(list(entry.state), entry.meta_state)
     return clone_cache_entry(entry, min_capacity_tokens=0, eval_targets=pending)
+
+
+def _branch_cache(mx, cache):
+    pending = []
+    branch = [_branch_entry(entry, pending) for entry in cache]
+    mx.eval(pending)
+    return branch
 
 
 def _completion_costs(grammar):
@@ -562,7 +589,7 @@ class AppleBackend:
             raise ValueError(f"MLX {phase} sampling has no finite legal token")
         return column
 
-    def _decode(self, hidden, cache, next_position, budget, action_only, force_thought):
+    def _decode(self, hidden, cache, next_position, budget, action_only, force_thought, static=None):
         mx, grammar = self.mx, self.grammar
         tokens = []
         state = grammar.initial_state
@@ -586,7 +613,7 @@ class AppleBackend:
                         has_thought_text = bool(content.replace("\ufffd", "").strip())
             elif self.draft_tokens and st.ACTION_START_ID in tokens:
                 # The action body cannot contain a thought, so it can be verified in blocks.
-                return self._decode_action(hidden, cache, next_position, budget, tokens, state)
+                return self._decode_action(hidden, cache, next_position, budget, tokens, state, static)
             else:
                 logits = self._compact_logits(hidden)
                 # Apply the remaining output budget before the nucleus cutoff.
@@ -599,6 +626,8 @@ class AppleBackend:
             tokens.append(token)
             if token == st.ACTION_END_ID:
                 return tokens
+            if index == 0 and static is not None and static.marker is not None:
+                continue
             position = mx.full((3, 1, 1), next_position + index, dtype=mx.int32)
             hidden = self.lm.model(mx.array([[token]]), position_ids=position, cache=cache)
             # A forced marker may not consume the preceding logits. Evaluate
@@ -654,9 +683,26 @@ class AppleBackend:
                         return draft
         return []
 
-    def _decode_action(self, hidden, cache, next_position, budget, tokens, state):
+    def _score_block(self, block, first, cache, replay):
+        from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+        mx = self.mx
+        positions = mx.broadcast_to(mx.arange(first, first + len(block), dtype=mx.int32)[None, None, :],
+                                    (3, 1, len(block)))
+        positions = mx.contiguous(positions)
+        ids = mx.array([block], dtype=mx.int32)
+        if replay:
+            hidden, transaction = replay.verify(self.lm.model, ids, positions, cache)
+        else:
+            transaction = start_speculative_cache(cache, len(block)) if len(block) > 1 else None
+            hidden = self.lm.model(ids, position_ids=positions, cache=cache)
+        logits = self._compact_logits(hidden)[0].astype(mx.float32)
+        mx.eval(logits, [entry.state for entry in cache])
+        return np.array(logits), transaction
+
+    def _decode_action(self, hidden, cache, next_position, budget, tokens, state, static=None):
         """Sample the action body, verifying copied draft blocks in one forward pass each."""
-        from mlx_vlm.speculative.cache_state import rollback_speculative_cache, start_speculative_cache
+        from mlx_vlm.speculative.cache_state import rollback_speculative_cache
 
         mx, grammar = self.mx, self.grammar
         temperature, top_p = self.sampling["action_temperature"], self.sampling["action_top_p"]
@@ -668,7 +714,12 @@ class AppleBackend:
                 return _action_distribution(rows[i], legal, temperature, top_p)
             return at
 
-        rows = np.array(self._compact_logits(hidden).reshape(1, -1).astype(mx.float32))
+        rows = static.marker if static is not None else None
+        if rows is None:
+            rows = np.array(self._compact_logits(hidden).reshape(1, -1).astype(mx.float32))
+            if static is not None:
+                static.cache = _branch_cache(mx, cache)
+                static.marker = rows
         _, column = _verify_draft(rows, [], distribution(rows, [state], len(tokens)), self._rng)
         drafted = accepted_total = blocks = 0
         while True:
@@ -686,19 +737,13 @@ class AppleBackend:
             draft = self._draft(tokens, state, budget - len(tokens))
             block = [pending, *draft]
             first = next_position + len(tokens) - 1
-            positions = mx.broadcast_to(mx.arange(first, first + len(block), dtype=mx.int32)[None, None, :],
-                                        (3, 1, len(block)))
-            positions = mx.contiguous(positions)
             replay = getattr(self, "_replay", None) if draft else None
-            ids = mx.array([block], dtype=mx.int32)
-            if replay:
-                hidden, transaction = replay.verify(self.lm.model, ids, positions, cache)
+            proposal = static.proposal if static is not None and not blocks and replay else None
+            hit = proposal is not None and proposal.block == block
+            if hit:
+                rows, transaction = proposal.rows, None
             else:
-                transaction = start_speculative_cache(cache, len(block)) if draft else None
-                hidden = self.lm.model(ids, position_ids=positions, cache=cache)
-            logits = self._compact_logits(hidden)[0].astype(mx.float32)
-            mx.eval(logits, [entry.state for entry in cache])
-            rows = np.array(logits)
+                rows, transaction = self._score_block(block, first, cache, replay)
             walk_states = [state]
             for token in draft:
                 walk_states.append(grammar.next_state(walk_states[-1], token))
@@ -707,6 +752,13 @@ class AppleBackend:
                 rows, [self._column[token] for token in draft],
                 distribution(rows, walk_states, len(tokens)), self._rng, bonus=not ends)
             finished = ends and accepted == len(draft)
+            if hit:
+                # Only an identical, fully accepted first proposal owns the same
+                # terminal state. On rejection reconstruct state without resampling.
+                if finished:
+                    cache[:] = proposal.terminal
+                else:
+                    _, transaction = self._score_block(block, first, cache, replay)
             if transaction is not None:
                 # The end marker is never part of the cached prefix; the next prompt supplies it.
                 if replay:
@@ -716,6 +768,10 @@ class AppleBackend:
                 else:
                     rollback_speculative_cache(cache, transaction, accepted - finished, len(block))
                     mx.eval([entry.state for entry in cache])
+            if static is not None and not blocks:
+                # Transfer this terminal branch on the next exact hit. A miss
+                # discards the snapshot before _resume can rewind its K/V.
+                static.proposal = _FirstProposal(block, rows, cache) if finished and replay else None
             tokens.extend(draft[:accepted])
             state = walk_states[accepted]
             drafted += len(draft)
@@ -857,27 +913,33 @@ class AppleBackend:
         static = (action_only and self.history.history_frames == 2 and len(observations) == 2
                   and not self.history._episodes and observations[0].features is current.features)
         snapshot, self._static = self._static, None
-        reused = (static and snapshot is not None and snapshot[0] is current.features
-                  and snapshot[1] == token_ids and snapshot[2] == self.prefill_chunk)
+        replay = getattr(self, "_replay", None)
+        reused = (static and snapshot is not None and snapshot.features is current.features
+                  and snapshot.ids == token_ids and snapshot.chunk == self.prefill_chunk
+                  and snapshot.replay is replay)
+        # Record only on a cloned hit. The original slide can have different
+        # K/V capacity, whereas each cloned hit uses the same padded layout.
+        memo = None
+        if (reused and replay and getattr(self, "draft_tokens", 0)
+                and replay._supported(self.lm.model, snapshot.cache)):
+            memo = snapshot
+        elif reused and snapshot.marker is not None:
+            reused = False
         if reused:
             self._prepared = prepared = None
             self._turn_prefix = None
-            self._static = snapshot
-            next_position, saved = snapshot[3:]
-            pending = []
-            cache = [_branch_entry(entry, pending) for entry in saved]
-            mx.eval(pending)
+            next_position = snapshot.next_position
+            cache = _branch_cache(mx, snapshot.cache)
             cached_tokens, hidden = len(token_ids), None
         else:
+            snapshot = None
             cache, cached_tokens, next_position, hidden, start, prepared = self._prepare_turn(
                 token_ids, serials, starts, ids, observations, action_only)
             if static and (start == starts[0] or prepared is not None):
-                pending = []
-                saved = [_branch_entry(entry, pending) for entry in cache]
-                mx.eval(pending)
-                self._static = (current.features, token_ids, self.prefill_chunk, next_position, saved)
+                snapshot = _StaticPrompt(current.features, token_ids, self.prefill_chunk, next_position,
+                                         _branch_cache(mx, cache), replay)
         decode_started = perf_counter()
-        tokens = self._decode(hidden, cache, next_position, max_tokens, action_only, force_thought)
+        tokens = self._decode(hidden, cache, next_position, max_tokens, action_only, force_thought, memo)
         reply = self.tokenizer.decode(tokens, skip_special_tokens=False)
         decoded = perf_counter()
         validate_action_reply(reply)
@@ -888,6 +950,7 @@ class AppleBackend:
         self.last_reasoning_context = self.history.snapshot(system)
         self.history.append(system, current, reply, observation_index)
         self._recent_replies.append(tokens)
+        self._static = snapshot
         # The last sampled token has not been fed back through the language model.
         self._turn_prefix = _Prefix(token_ids + tokens[:-1], serials, cache, next_position + len(tokens) - 1)
         self.last_metrics = {

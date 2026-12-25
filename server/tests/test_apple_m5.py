@@ -172,6 +172,50 @@ class M5Tests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
 class RepeatedFrameTests(unittest.TestCase):
+    def test_static_scores_still_sample_and_verify_each_turn(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PIL import Image
+        from sash import apple_backend, apple_replay
+        from tests.test_apple_backend import _tiny_components
+
+        model, processor = _tiny_components()
+        image = Image.new("RGB", (64, 32), "red")
+
+        def make_backend(memo):
+            b = apple_backend.AppleBackend.__new__(apple_backend.AppleBackend)
+            b._setup(model, processor, 2, 0, 0, 2048, draft_tokens=16,
+                     sampling=apple_backend.sampling_settings(action_temperature=0, seed=42))
+            # Exercise the cache protocol with the tiny model's ordinary replay.
+            b._replay = SimpleNamespace(_supported=lambda *_: memo, verify=apple_replay.verify,
+                                        rollback=apple_replay.rollback)
+            return b
+
+        direct, memo = make_backend(False), make_backend(True)
+
+        def compare():
+            self.assertEqual(direct.generate("x", image, 32), memo.generate("x", image, 32))
+            self.assertEqual(direct._rng.bit_generator.state, memo._rng.bit_generator.state)
+            self.assertEqual(direct.last_draft_stats, memo.last_draft_stats)
+            for a, b in zip(direct._turn_prefix.cache, memo._turn_prefix.cache, strict=True):
+                for x, y in zip(a.state, b.state, strict=True):
+                    self.assertTrue(memo.mx.array_equal(x, y).item())
+
+        for _ in range(4):
+            compare()
+        with (patch.object(memo, "_compact_logits", wraps=memo._compact_logits) as project,
+              patch.object(memo, "_draft", wraps=memo._draft) as draft,
+              patch.object(apple_backend, "_verify_draft", wraps=apple_backend._verify_draft) as verify):
+            compare()
+            self.assertEqual(project.call_count, 0)
+            self.assertEqual(draft.call_count, 1)
+            self.assertEqual(verify.call_count, 4)  # Both backends verify marker and first proposal.
+            direct.draft_tokens = memo.draft_tokens = 2
+            compare()
+            self.assertGreater(project.call_count, 0)
+        memo.reset()
+        self.assertIsNone(memo._static)
+
     def test_static_prefill_reuses_context_but_decodes_each_action(self):
         from unittest.mock import patch
         from PIL import Image
