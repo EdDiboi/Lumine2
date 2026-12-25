@@ -92,16 +92,31 @@ class SingleImage:
             self.grid = thw
         x = tower.patch_embed(values) + self.pos
         n = x.shape[0]
-        for block in tower.blocks:
+        packed = None
+        if (n == 3520 and mx.metal.is_nax_available()
+                and mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1) == 1
+                and self.cos.dtype == self.sin.dtype == mx.float32
+                and self.cos.shape == self.sin.shape == (n, 36)):
+            from sash.apple_vit import packed_attention
+            packed = packed_attention
+        for i, block in enumerate(tower.blocks):
             attn = block.attn
             qkv = attn.qkv(block.norm1(x))
-            q, k, v = self.kernel(inputs=[qkv, self.cos, self.sin],
-                template=[("T", qkv.dtype), ("N", n)], grid=(n * 16 * 40, 1, 1),
-                threadgroup=(256, 1, 1), output_shapes=[(1, 16, n, 80)] * 3,
-                output_dtypes=[qkv.dtype] * 3)
-            y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
-            x = x + attn.proj(y[..., :72].transpose(0, 2, 1, 3).reshape(n, 1152))
+            if (packed is not None and qkv.dtype == mx.bfloat16
+                    and qkv.shape == (n, 3456) and attn.scale == 72**-0.5):
+                y = packed(qkv, self.cos, self.sin)
+            else:
+                q, k, v = self.kernel(inputs=[qkv, self.cos, self.sin],
+                    template=[("T", qkv.dtype), ("N", n)], grid=(n * 16 * 40, 1, 1),
+                    threadgroup=(256, 1, 1), output_shapes=[(1, 16, n, 80)] * 3,
+                    output_dtypes=[qkv.dtype] * 3)
+                y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
+                y = y[..., :72].transpose(0, 2, 1, 3).reshape(n, 1152)
+            x = x + attn.proj(y)
             x = x + block.mlp(block.norm2(x))
+            # Start the image tower while the host builds later blocks.
+            if i % 8 == 0:
+                mx.async_eval(x)
         return tower.merger(x)
 
 

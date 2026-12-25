@@ -1,9 +1,13 @@
 """Single-sequence BF16 Qwen3.5 convolution, SiLU and head normalization."""
 
+from functools import lru_cache
+
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_vlm.models.qwen3_5.gated_delta import _compute_g_beta, gated_delta_update
 
 
+@lru_cache(maxsize=1)
 def silu_table():
     # Use MLX's own rounded result for each possible BF16 convolution output.
     return nn.silu(mx.arange(65536).astype(mx.uint16).view(mx.bfloat16))
@@ -52,10 +56,264 @@ _kernel = mx.fast.metal_kernel(
 
 
 def packed_qkv(prev, src, weight, lut):
+    return _run_qkv(prev, src, mx.contiguous(weight[:, :, 0].T), lut)
+
+
+def cached_qkv(prev, src, gdn, lut):
+    # Keep the transposed tensor outside the module's trainable parameters.
+    # A replaced weight invalidates the cached layout.
+    weight = gdn.conv1d.weight
+    pair = getattr(gdn, "_lumine_conv", None)
+    if pair is None or pair[0] is not weight:
+        pair = (weight, mx.contiguous(weight[:, :, 0].T))
+        object.__setattr__(gdn, "_lumine_conv", pair)
+    return _run_qkv(prev, src, pair[1], lut)
+
+
+def _run_qkv(prev, src, packed, lut):
     length = src.shape[1]
     return _kernel(
-        inputs=[prev, src, mx.contiguous(weight[:, :, 0].T), lut],
+        inputs=[prev, src, packed, lut],
         grid=(length * 64 * 32, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(1, length, heads, 128) for heads in (16, 16, 32)],
         output_dtypes=[mx.bfloat16] * 3,
+    )
+
+
+# Rejected suffixes need the accepted state only. Replay the same four
+# products per lane and SIMD reduction, using the original rounded gates.
+_restore = mx.fast.metal_kernel(
+    name="lumine_gdn_restore",
+    input_names=["k", "v", "g", "beta", "initial", "keep"],
+    output_names=["last"],
+    source="""
+    uint lane = thread_index_in_simdgroup;
+    uint row = thread_position_in_grid.x / 32;
+    uint head = row / 128;
+    uint offset = row * 128 + lane * 4;
+    uint key = head / 2 * 128 + lane * 4;
+    float x[4];
+    for (uint j = 0; j < 4; ++j) x[j] = initial[offset + j];
+    for (uint t = 0; t < keep; ++t) {
+        float norm = 0.f;
+        float gate = g[t * 32 + head];
+        for (uint j = 0; j < 4; ++j) {
+            x[j] *= gate;
+            norm += x[j] * float(k[t * 2048 + key + j]);
+        }
+        float d = (float(v[t * 4096 + row]) - simd_sum(norm)) * float(beta[t * 32 + head]);
+        for (uint j = 0; j < 4; ++j)
+            x[j] += float(k[t * 2048 + key + j]) * d;
+    }
+    for (uint j = 0; j < 4; ++j) last[offset + j] = x[j];
+    """,
+)
+
+
+def restore_state(k, v, g, beta, state, keep):
+    if not keep:
+        return state
+    return _restore(
+        inputs=[k, v, g, beta, state, keep],
+        grid=(4096 * 32, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[state.shape], output_dtypes=[mx.float32],
+    )[0]
+
+
+# One SIMD group per 128-channel head. Match MLX's two BF16 roundings
+# in RMSNorm and keep SiLU and its final multiplication in FP32.
+_gated_norm = mx.fast.metal_kernel(
+    name="lumine_gdn_gated_norm",
+    input_names=["x", "z", "weight"],
+    output_names=["out"],
+    source="""
+    uint lane = thread_index_in_simdgroup;
+    uint base = thread_position_in_grid.x * 4;
+    float acc = 0.0f;
+    float value[4];
+    for (uint j = 0; j < 4; ++j) {
+        value[j] = float(x[base + j]);
+        acc += value[j] * value[j];
+    }
+    float rstd = metal::precise::rsqrt(simd_sum(acc) / 128.0f + 1.e-6f);
+    for (uint j = 0; j < 4; ++j) {
+        bfloat norm = weight[lane * 4 + j] * bfloat(value[j] * rstd);
+        float gate = float(z[base + j]);
+        float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
+        float silu = gate * (gate < 0.0f ? tail : 1.0f - tail);
+        out[base + j] = bfloat(silu * float(norm));
+    }
+    """)
+
+
+def gated_norm(x, z, weight):
+    return _gated_norm(
+        inputs=[x, z, weight],
+        grid=(x.size // 4, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[x.shape], output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+# Each eight-lane subgroup keeps two adjacent rows of the recurrent state.
+# Sharing the query and key halves the load count for those activations.
+# Preserve four-element accumulation chains and the ascending binary tree.
+_paired_body = """    uint j = lane % 8;
+    uint key = (h / 2) * 32 + j * 4;
+    uint row = h * 128 + group * 8 + (lane / 8) * 2;
+    uint start = row * 128 + j * 16;
+
+    float s[2][16];
+    for (uint r = 0; r < 2; ++r)
+        for (uint i = 0; i < 16; ++i)
+            s[r][i] = initial[start + r * 128 + i];
+
+    for (int t = 0; t < T; ++t) {
+        uint offset = key + t * 512;
+        auto k4 = reinterpret_cast<const device bfloat4*>(k) + offset;
+        auto q4 = reinterpret_cast<const device bfloat4*>(q) + offset;
+        float gate = g[t * 32 + h];
+        float part[2][4];
+        for (uint r = 0; r < 2; ++r) {
+            for (uint p = 0; p < 4; ++p) {
+                float acc = 0.f;
+                for (uint i = 4*p; i < 4*p+4; ++i) {
+                    s[r][i] *= gate;
+                    acc += s[r][i] * float(k4[p][i%4]);
+                }
+                part[r][p] = acc;
+            }
+        }
+        float delta[2];
+        bfloat2 value = reinterpret_cast<const device bfloat2*>(v)[t * 2048 + row / 2];
+        for (uint r = 0; r < 2; ++r) {
+            float x = (part[r][0]+part[r][1]) + (part[r][2]+part[r][3]);
+            x += simd_shuffle_xor(x, 1);
+            x += simd_shuffle_xor(x, 2);
+            x += simd_shuffle_xor(x, 4);
+            delta[r] = (float(value[r]) - x) * float(beta[t * 32 + h]);
+        }
+        for (uint r = 0; r < 2; ++r) {
+            for (uint p = 0; p < 4; ++p) {
+                float acc = 0.f;
+                for (uint i = 4*p; i < 4*p+4; ++i) {
+                    s[r][i] += float(k4[p][i%4]) * delta[r];
+                    acc += s[r][i] * float(q4[p][i%4]);
+                }
+                part[r][p] = acc;
+            }
+        }
+        bfloat2 out;
+        for (uint r = 0; r < 2; ++r) {
+            float x = (part[r][0]+part[r][1]) + (part[r][2]+part[r][3]);
+            x += simd_shuffle_xor(x, 1);
+            x += simd_shuffle_xor(x, 2);
+            x += simd_shuffle_xor(x, 4);
+            out[r] = bfloat(x);
+        }
+        if (j == 0)
+            reinterpret_cast<device bfloat2*>(y)[t * 2048 + row / 2] = out;
+    }
+    for (uint r = 0; r < 2; ++r)
+        for (uint i = 0; i < 16; ++i)
+            final[start + r * 128 + i] = s[r][i];
+    """
+
+_paired = mx.fast.metal_kernel(
+    name="lumine_gdn_paired",
+    input_names=["q", "k", "v", "g", "beta", "initial", "T"],
+    output_names=["y", "final"],
+    source="""
+    uint lane = thread_index_in_simdgroup;
+    uint h = thread_position_in_grid.z;
+    uint group = thread_position_in_grid.y;
+    """ + _paired_body,
+)
+
+
+def _paired_layout(q, k, v, a, b, A_log, dt_bias, state):
+    length = q.shape[1]
+    return (q.shape == k.shape == (1, length, 16, 128)
+            and v.shape == (1, length, 32, 128)
+            and a.shape == b.shape == (1, length, 32)
+            and A_log.shape == dt_bias.shape == (32,)
+            and q.dtype == k.dtype == v.dtype == mx.bfloat16
+            and (state is None or (state.shape == (1, 32, 128, 128) and state.dtype == mx.float32)))
+
+
+def paired_update(q, k, v, a, b, A_log, dt_bias, state=None, *, use_kernel=True):
+    """Use only from the prefill path that already checked the GPU and layout."""
+    length = q.shape[1]
+    if not (use_kernel and length >= 128 and _paired_layout(q, k, v, a, b, A_log, dt_bias, state)):
+        return gated_delta_update(
+            q, k, v, a, b, A_log, dt_bias, state=state, use_kernel=use_kernel
+        )
+    if state is None:
+        state = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+    g, beta = _compute_g_beta(A_log, a, b, dt_bias)
+    return _paired(
+        inputs=[q, k, v, g, beta, state, length],
+        grid=(32, 16, 32), threadgroup=(32, 2, 1),
+        output_shapes=[v.shape, state.shape],
+        output_dtypes=[mx.bfloat16, mx.float32],
+    )
+
+
+@lru_cache(maxsize=1)
+def _paired_z_kernel():
+    from sash.apple_affine import _header, _linear_body, _matmul, _prefix
+
+    # Assign 128 workgroups to recurrent state, then one per 64 x 64 Z tile.
+    # Every lane in a workgroup takes the same branch. No workgroup reads
+    # another's output, so they can run in either order.
+    return mx.fast.metal_kernel(
+        name="lumine_gdn_paired_z",
+        input_names=["q", "k", "v", "g", "beta", "initial", "T", "x", "w", "s", "bias"],
+        output_names=["y", "final", "z"],
+        header=_header,
+        source=_prefix + """
+        uint gid = threadgroup_position_in_grid.x;
+        if (gid < 128) {
+            uint h = gid / 4;
+            uint group = (gid % 4) * 4 + sg;
+        """ + _paired_body + """
+            return;
+        }
+        uint tile = gid - 128;
+        uint col = (tile % 64) * 64;
+        uint row = (tile / 64) * 64 + sg * 16;
+        """ + _linear_body + _matmul + """
+        for (uint t = 0; t < 4; ++t) {
+            for (uint h = 0; h < 2; ++h) {
+                uint rr = row + r + 8 * h;
+                if (rr >= rows) continue;
+                bfloat4 part;
+                for (uint i = 0; i < 4; ++i)
+                    part[i] = bfloat(output[t][4 * h + i]);
+                *(device bfloat4*)(z + rr * n + col + 16 * t + c) = part;
+            }
+        }
+        """,
+    )
+
+
+def paired_z(gdn, x, q, k, v, a, b, state):
+    """Return the recurrence and Z projection for a packed inference prefill."""
+    from sash.apple_affine import _affine, _prefill, _weights
+
+    length = q.shape[1]
+    if not (_prefill(x) and x.shape == (1, length, 4096) and gdn.head_v_dim == 128
+            and _paired_layout(q, k, v, a, b, gdn.A_log, gdn.dt_bias, state)
+            and _affine(gdn.in_proj_z, 4096, 4096) and mx.metal.is_nax_available()):
+        out, final = paired_update(q, k, v, a, b, gdn.A_log, gdn.dt_bias, state=state)
+        z = gdn.in_proj_z(x).reshape(*x.shape[:2], -1, gdn.head_v_dim)
+        return out, final, z
+    if state is None:
+        state = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+    g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
+    tiles = 64 * ((length + 63) // 64)
+    return _paired_z_kernel()(
+        inputs=[q, k, v, g, beta, state, length, x, *_weights(gdn.in_proj_z)],
+        grid=((128 + tiles) * 128, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[v.shape, state.shape, v.shape],
+        output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
     )

@@ -23,6 +23,7 @@ import uuid
 
 from PIL import Image, UnidentifiedImageError
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
@@ -168,7 +169,8 @@ class Session:
         self.last_index = -1
         self.last_signature = self.last_body = None
 
-    def dispatch(self, path, data, headers, owner, secure_cookie):
+    def dispatch(self, path, data, headers, owner, secure_cookie, submitted_at=None):
+        queued = 0.0 if submitted_at is None else (time.perf_counter() - submitted_at) * 1000
         if self.session_id and time.monotonic() - self.last_used >= self.idle_seconds:
             self.backend.reset()
             self.clear()
@@ -215,9 +217,9 @@ class Session:
         else:
             turn = _chat_turn(data, self.last_index + 1, self.reasoning)
 
-        return self.complete(turn)
+        return self.complete(turn, queued)
 
-    def complete(self, turn):
+    def complete(self, turn, queue_ms=0.0):
         # A JSON completion without a lease is a one-shot request. The normal
         # Windows client owns a lease from /reset throughout a game.
         one_shot = self.session_id is None
@@ -259,6 +261,7 @@ class Session:
             finished = time.perf_counter()
             response.headers["X-Evaluation-Timing"] = json.dumps({
                 **getattr(self.backend, "last_metrics", {}),
+                "queue_ms": round(queue_ms, 3),
                 "image_decode_ms": round((decoded - started) * 1000, 3),
                 "generate_ms": round((generated - generation_started) * 1000, 3),
                 "server_total_ms": round((finished - started) * 1000, 3),
@@ -286,7 +289,8 @@ class Session:
 
 
 def create_app(backend=None, *, backend_factory=None, api_key=None, history_frames=2,
-               session_idle_seconds=60.0, reasoning=False, reasoning_history_rounds=0, force_thinking_steps=0):
+               session_idle_seconds=60.0, reasoning=False, reasoning_history_rounds=0, force_thinking_steps=0,
+               prepare_next_frame=False):
     if (backend is None) == (backend_factory is None):
         raise ValueError("Provide one backend or backend_factory")
     if not math.isfinite(session_idle_seconds) or session_idle_seconds <= 0:
@@ -295,6 +299,38 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
     session = Session(backend, session_idle_seconds, reasoning)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumine-model")
     busy = False
+    prepare_timer = None
+    last_sent = None
+    ticket = 0
+    prepare = prepare_next_frame and not reasoning and history_frames == 2
+
+    def prepare_prefix(path):
+        # All MLX state belongs to this worker. Do not hold the HTTP busy
+        # flag while the next observation is being collected.
+        if not session.session_id or session.system is None:
+            return
+        if time.monotonic() - session.last_used >= session.idle_seconds:
+            return
+        try:
+            if path == "/reset":
+                session.backend.prime_system(session.system)
+            else:
+                session.backend.prepare_next_frame(session.system)
+        except Exception:
+            # Preparation builds a private branch and publishes only when
+            # complete. A miss or unsupported shape can use ordinary prefill.
+            log.warning("Skipped optional prefill for the next frame.")
+
+    async def after_send(path, request_ticket, idle):
+        nonlocal prepare_timer, last_sent
+        if request_ticket == ticket:
+            # Give continuous clients a chance to send the next frame.
+            # If the last frame followed a pause, start as soon as its
+            # reply leaves the server. This never delays the response.
+            loop = asyncio.get_running_loop()
+            last_sent = loop.time()
+            prepare_timer = loop.call_later(
+                0.0 if idle else 0.006, executor.submit, prepare_prefix, path)
 
     def unload_backend():
         # MLX streams belong to the creating thread. Release the model and
@@ -306,18 +342,22 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
 
     @asynccontextmanager
     async def lifespan(app):
+        nonlocal ticket
         try:
             if backend_factory is not None:
                 session.backend = await asyncio.get_running_loop().run_in_executor(executor, backend_factory)
             yield
         finally:
+            ticket += 1
+            if prepare_timer is not None:
+                prepare_timer.cancel()
             try:
                 await asyncio.get_running_loop().run_in_executor(executor, unload_backend)
             finally:
                 executor.shutdown(wait=True)
 
     async def handle(request: Request):
-        nonlocal busy
+        nonlocal busy, ticket
         if bearer is not None and not hmac.compare_digest(request.headers.get("authorization", "").encode(), bearer):
             raise HTTPException(401, "Bearer authentication required", headers={"WWW-Authenticate": "Bearer"})
         if "origin" in request.headers:
@@ -335,6 +375,12 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
         if busy:
             raise HTTPException(409, "Model inference slot is busy", headers={"Retry-After": "1"})
         busy = True
+        ticket += 1
+        request_ticket = ticket
+        idle = (path == "/v1/frames" and last_sent is not None
+                and asyncio.get_running_loop().time() - last_sent > 0.05)
+        if prepare_timer is not None:
+            prepare_timer.cancel()
         future = None
 
         def release_slot(completed):
@@ -356,10 +402,13 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
             owner = request.headers.get("x-session-id", request.cookies.get(COOKIE))
             future = asyncio.get_running_loop().run_in_executor(
                 executor, session.dispatch, path, data, request.headers, owner, request.url.scheme == "https",
+                time.perf_counter(),
             )
             future.add_done_callback(release_slot)
             response = await asyncio.shield(future)
             response.headers["Cache-Control"] = "no-store"
+            if prepare and path in ("/reset", "/v1/frames") and isinstance(response, JSONResponse):
+                response.background = BackgroundTask(after_send, path, request_ticket, idle)
             request_id = request.headers.get("x-evaluation-request-id")
             if request_id:
                 response.headers["X-Evaluation-Request-Id"] = request_id
@@ -386,6 +435,8 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--tls-certfile")
     parser.add_argument("--tls-keyfile")
+    parser.add_argument("--prepare-next-frame", action="store_true",
+                        help="Use idle time after reset and between two-frame Instant requests for prefill.")
     parser.add_argument("--history-frames", type=int, default=2, help="Action window including the current frame")
     parser.add_argument("--history-trim", type=int, default=1, help="Evict this many action frames per slide")
     parser.add_argument("--max-len", type=int, default=8192)
@@ -466,7 +517,7 @@ def main(argv=None):
 
     app = create_app(backend_factory=load_backend, api_key=api_key, history_frames=args.history_frames,
                      reasoning=args.reasoning, reasoning_history_rounds=rounds, force_thinking_steps=force_steps,
-                     session_idle_seconds=args.session_idle_seconds)
+                     session_idle_seconds=args.session_idle_seconds, prepare_next_frame=args.prepare_next_frame)
     import uvicorn
     uvicorn.run(app, host=args.host, port=args.port, ssl_certfile=args.tls_certfile, ssl_keyfile=args.tls_keyfile,
                 limit_concurrency=32, timeout_keep_alive=5, proxy_headers=False)

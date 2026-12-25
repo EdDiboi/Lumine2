@@ -1,0 +1,225 @@
+"""Benchmark two-frame Instant replay through the local Apple HTTP service.
+
+Run once per configuration, in a fresh process. Use --reference with an
+unprepared loopback report at the same gap, or a benchmark_apple_replay.py
+report. Latency starts before JPEG encoding and ends after parsing the reply.
+The inter-reply interval includes the actual delay since the previous reply.
+A 0 ms gap models back-to-back slow requests, 200 ms models waiting for an
+action batch before observing again. No game, capture, or input devices.
+"""
+
+import argparse
+from contextlib import redirect_stdout
+from hashlib import sha256
+from importlib.metadata import version
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from unittest.mock import patch
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="Checkout supplying the server, client and loopback fixture")
+    parser.add_argument("--model-path", type=Path, required=True)
+    parser.add_argument("--frames-dir", type=Path, required=True, help="Numbered 1280 x 720 PNGs")
+    parser.add_argument("--offset", type=int, default=85)
+    parser.add_argument("--frames", type=int, default=26)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--gap-ms", type=int, default=0, help="Delay after each parsed reply, in ms")
+    parser.add_argument("--prepare-next-frame", action="store_true")
+    parser.add_argument("--output", type=Path, required=True, help="New JSON report")
+    parser.add_argument("--reference", type=Path, help="Check exact agreement with a previous run")
+    args = parser.parse_args()
+    if args.frames < 3 or args.offset < 0:
+        parser.error("Supply at least three frames and a nonnegative offset")
+    if not 0 <= args.gap_ms < 60000:
+        parser.error("Gap must be nonnegative and shorter than the 60 s session timeout")
+    if not 0 <= args.seed < 2**32:
+        parser.error("Seed must be an unsigned 32-bit integer")
+    if args.output.exists():
+        parser.error("Choose a new output file")
+    return args
+
+
+def measure(client, prompt, images, gap_ms):
+    from lumine2_client.model.action_protocol import parse_output
+    from lumine2_client.model.inference import process_frame
+
+    # No disk I/O, score hashing, or device barriers between replies. A barrier
+    # here would hide queued work that the next HTTP request has to wait for.
+    samples = []
+    previous = None
+    system = {"role": "system", "content": prompt}
+    for i, image in enumerate(images):
+        if previous is not None and gap_ms:
+            deadline = previous + gap_ms * 1_000_000
+            # A single long sleep can overshoot by several ms on macOS.
+            # Sleep in decreasing steps to the same deadline, without spinning.
+            while (remaining := deadline - time.perf_counter_ns()) > 0:
+                delay = remaining / 2 if remaining > 100_000 else remaining
+                time.sleep(delay / 1e9)
+        start = time.perf_counter_ns()
+        jpeg = process_frame(image, 95, frame_height=720)
+        encoded = time.perf_counter_ns()
+        reply = client.complete_frame(jpeg, system, observation_index=i)
+        thought, slices = parse_output(reply)
+        finish = time.perf_counter_ns()
+        if thought or len(slices) != 6:
+            raise ValueError(f"Expected six Instant slices at observation {i}")
+        timing = client.last_request_timing.get("server_timing", {})
+        if "generate_ms" not in timing or timing.get("replayed"):
+            raise RuntimeError(f"Missing timing or repeated response at observation {i}")
+        samples.append((jpeg, reply, slices, dict(
+            wall_ms=(finish - start) / 1e6,
+            encode_ms=(encoded - start) / 1e6,
+            gap_ms=None if previous is None else (start - previous) / 1e6,
+            interreply_ms=None if previous is None else (finish - previous) / 1e6,
+            server=timing,
+        )))
+        previous = finish
+    return samples
+
+
+def summarize(turns):
+    import numpy as np
+
+    # The first two turns fill the window. Count each interval that ends on
+    # a slide, including the first slide's delay after the second reply.
+    warm = turns[2:]
+
+    def stats(values):
+        return dict(mean_ms=round(float(np.mean(values)), 3),
+                    p50_ms=round(float(np.median(values)), 3),
+                    p95_ms=round(float(np.percentile(values, 95)), 3))
+
+    wall = [t["wall_ms"] for t in warm]
+    period = [t["interreply_ms"] for t in warm]
+    return dict(slides=len(warm), **stats(wall),
+                over_200_ms=sum(ms > 200 for ms in wall),
+                including_startup=dict(turns=len(turns), over_200_ms=sum(t["wall_ms"] > 200 for t in turns)),
+                interreply={**stats(period), "over_200_ms": sum(ms > 200 for ms in period)},
+                completed_hz=round(1000 / float(np.mean(period)), 3),
+                actual_gap=stats([t["gap_ms"] for t in warm]),
+                prepared_slides=sum(t["prepared_tokens"] > 0 for t in warm),
+                prepare=stats([t["prepare_ms"] for t in warm]),
+                prefill=stats([t["server"]["prefill_ms"] for t in warm]),
+                decode=stats([t["server"]["decode_ms"] for t in warm]),
+                vision=stats([t["server"]["vision_ms"] for t in warm]),
+                transport_and_queue=stats([
+                    t["wall_ms"] - t["encode_ms"] - t["server"]["server_total_ms"] for t in warm]))
+
+
+def run_session(args, settings, prompt, images, backend_module, create_app, serve):
+    """Keep the model on the server's dedicated worker. Only CPU data escapes."""
+    from lumine2_client.model.client import ModelClient
+
+    verify = backend_module._verify_draft
+    blocks, captures = [], []
+
+    def record(rows, *pos, **kw):
+        blocks.append(rows)
+        return verify(rows, *pos, **kw)
+
+    class RecordingBackend(backend_module.AppleBackend):
+        def generate(self, *pos, **kw):
+            blocks.clear()
+            reply = super().generate(*pos, **kw)
+            captures.append((tuple(self._recent_replies[-1]), tuple(blocks)))
+            return reply
+
+    def factory():
+        import mlx.core as mx
+
+        mx.set_cache_limit(4 << 30)
+        return RecordingBackend(args.model_path, **settings)
+
+    options = {"prepare_next_frame": True} if args.prepare_next_frame else {}
+    app = create_app(backend_factory=factory, history_frames=settings["history_frames"], **options)
+    with patch.object(backend_module, "_verify_draft", record), serve(app, startup_timeout=240) as url:
+        with ModelClient(url + "/v1/chat/completions", "Lumine2", direct=True, frame_timeout=240) as client:
+            with redirect_stdout(io.StringIO()):
+                config = client.check_server_config()
+            if not client.raw_frames or client.mode != "instant" or config["action_window_frames"] != 2:
+                raise RuntimeError("Expected two-frame Instant mode over the JPEG transport")
+            client.reset(system=prompt)
+            samples = measure(client, prompt, images, args.gap_ms)
+    return samples, captures, config["runtime"]
+
+
+def replay(args):
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    root = args.root.resolve()
+    sys.path[:0] = [str(root / path) for path in ("server", "client", "tests/lan")]
+    sys.path.append(str(Path(__file__).resolve().parent))
+    import cv2
+    import mlx.core as mx
+    import numpy as np
+    from benchmark_apple_replay import score_digest
+    from lumine2_client.cli import build_system_prompt, load_prompt
+    from sash import apple_backend
+    from sash.apple_server import create_app
+    from support import serve
+
+    for name, module in tuple(sys.modules.items()):
+        if name.split(".")[0] in ("sash", "lumine2_client", "support") and getattr(module, "__file__", None):
+            if not Path(module.__file__).resolve().is_relative_to(root):
+                raise RuntimeError(f"Loaded {name} outside the selected checkout")
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        raise RuntimeError("This benchmark requires Metal")
+    game = "genshin_impact_cn"
+    config = json.loads((root / "client/config.json").read_text(encoding="utf-8"))
+    with redirect_stdout(io.StringIO()):
+        prompt = build_system_prompt(load_prompt(game, "instant"), config["games"][game]["instruction"], 0)
+    settings = dict(history_frames=2, max_len=8192, seed=args.seed, draft_tokens=16,
+                    prefill_chunk=1024, action_temperature=1.0, action_top_p=0.99)
+    images = []
+    for index in range(args.offset, args.offset + args.frames):
+        image = cv2.imread(str(args.frames_dir / f"{index:03}.png"))
+        if image is None or image.shape != (720, 1280, 3):
+            raise ValueError(f"Expected a 1280 x 720 PNG at frame {index}")
+        images.append(image)
+    samples, captures, runtime = run_session(args, settings, prompt, images, apple_backend, create_app, serve)
+    turns = []
+    for index, (sample, capture) in enumerate(zip(samples, captures, strict=True), args.offset):
+        jpeg, reply, slices, timing = sample
+        tokens, blocks = capture
+        server = timing["server"]
+        turns.append(dict(index=index, jpeg=sha256(jpeg).hexdigest(), reply=sha256(reply.encode()).hexdigest(),
+                          tokens=sha256(np.asarray(tokens, dtype="<i4").tobytes()).hexdigest(),
+                          slices=sha256(json.dumps(slices, separators=(",", ":")).encode()).hexdigest(),
+                          logits=score_digest(blocks), scores=sum(r.size for r in blocks),
+                          prepared_tokens=server.get("prepared_tokens", 0), prepare_ms=server.get("prepare_ms", 0),
+                          **timing))
+    return dict(settings=settings, prompt=sha256(prompt.encode()).hexdigest(), mlx=mx.__version__,
+                mlx_vlm=version("mlx-vlm"), model_config=sha256((args.model_path / "config.json").read_bytes()).hexdigest(),
+                runtime=runtime, gap_ms=args.gap_ms, prepare_next_frame=args.prepare_next_frame,
+                summary=summarize(turns), turns=turns)
+
+
+def check(report, reference):
+    from benchmark_apple_replay import compare
+
+    if "gap_ms" in reference and report["gap_ms"] != reference["gap_ms"]:
+        raise SystemExit("Different configured gaps")
+    for actual, expected in zip(report["turns"], reference["turns"]):
+        if "gap_ms" in reference and actual["reply"] != expected["reply"]:
+            raise SystemExit(f"Mismatch at frame {actual['index']} in HTTP reply")
+        if actual["scores"] != expected["scores"]:
+            raise SystemExit(f"Mismatch at frame {actual['index']} in score count")
+    compare(report, reference)
+
+
+if __name__ == "__main__":
+    args = arguments()
+    reference = json.loads(args.reference.read_text()) if args.reference else None
+    report = replay(args)
+    with args.output.open("x", encoding="utf-8") as output:
+        print(json.dumps(report, indent=2), file=output)
+    print(json.dumps(report["summary"]))
+    if reference is not None:
+        check(report, reference)

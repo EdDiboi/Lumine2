@@ -33,6 +33,96 @@ class M5Tests(unittest.TestCase):
             for value, expected in zip(actual, reference, strict=True):
                 self.assertTrue(mx.array_equal(value.view(mx.uint16), expected.view(mx.uint16)).item())
 
+    def test_all_short_replay_prefixes_bitwise(self):
+        from types import SimpleNamespace
+
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_kernel
+        from sash.apple_gdn import cached_qkv, silu_table
+        from sash.apple_replay import _ShortBlock
+
+        if mx.device_info().get("architecture") != "applegpu_g17s":
+            self.skipTest("requires the M5 reduction layout")
+        key = mx.random.key(19)
+
+        def rand(*shape):
+            nonlocal key
+            key, sample = mx.random.split(key)
+            return mx.random.normal(shape, key=sample).astype(mx.bfloat16)
+
+        initial = rand(1, 32, 128, 128).astype(mx.float32)
+        prev = rand(1, 3, 8192)
+        gdn = SimpleNamespace(conv1d=SimpleNamespace(weight=rand(8192, 4, 1)))
+        lut = silu_table()
+        for length in range(2, 18):
+            if length == 10:
+                gdn.conv1d.weight = rand(8192, 4, 1)
+            rows = rand(1, length, 8192)
+            seq = mx.concatenate([prev, rows], axis=1)
+            ref = nn.silu(mx.conv1d(seq, gdn.conv1d.weight, groups=8192))
+            rq, rk, rv = [x.reshape(1, length, -1, 128) for x in mx.split(ref, [2048, 4096], -1)]
+            rq = mx.fast.rms_norm(rq, None, 1e-6 / 128) * (128 ** -0.5) ** 2
+            rk = mx.fast.rms_norm(rk, None, 1e-6 / 128) * (128 ** -0.5)
+            q, k, v = cached_qkv(prev, rows, gdn, lut)
+            checks = [mx.all(x.view(mx.uint16) == y.view(mx.uint16))
+                      for x, y in ((q, rq), (k, rk), (v, rv))]
+            g = mx.sigmoid(rand(1, length, 32).astype(mx.float32))
+            beta = mx.sigmoid(rand(1, length, 32))
+            record = _ShortBlock(prev, rows, k, v, g, beta, initial)
+            for keep in range(length + 1):
+                target = initial
+                if keep:
+                    _, target = gated_delta_kernel(
+                        *(x[:, :keep] for x in (rq, rk, rv, g, beta)), initial)
+                entry = [None, None]
+                record.restore(entry, keep)
+                checks.extend((mx.all(entry[0].view(mx.uint16) == seq[:, keep:keep + 3].view(mx.uint16)),
+                               mx.all(entry[1].view(mx.uint32) == target.view(mx.uint32))))
+            mx.eval(checks)
+            self.assertTrue(all(x.item() for x in checks), f"Mismatch at length {length}")
+
+    def test_residual_norm_bitwise(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        if mx.device_info().get("architecture") != "applegpu_g17s":
+            self.skipTest("requires the M5 reduction layout")
+        from sash.apple_residual import residual_norm
+
+        mx.random.seed(101)
+        norm = nn.RMSNorm(4096, eps=1e-6)
+        norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
+        for length in (128, 774, 1024):
+            x = mx.random.normal((1, length, 4096), dtype=mx.bfloat16)
+            y = mx.random.normal(x.shape, dtype=mx.bfloat16)
+            for delta in (y, -x):
+                h = x + delta
+                actual = residual_norm(x, delta, norm)
+                for value, expected in zip(actual, (h, norm(h)), strict=True):
+                    self.assertTrue(mx.array_equal(value.view(mx.uint16), expected.view(mx.uint16)).item())
+
+    def test_gated_norm_bitwise(self):
+        import mlx.core as mx
+        if mx.device_info().get("architecture") != "applegpu_g17s":
+            self.skipTest("requires the M5 reduction layout")
+        from mlx_vlm.models.qwen3_5.language import Qwen3_5RMSNormGated
+        from sash.apple_gdn import gated_norm
+
+        mx.random.seed(619)
+        norm = Qwen3_5RMSNormGated(128, eps=1e-6)
+        norm.weight = mx.random.normal((128,), dtype=mx.bfloat16)
+        for length in (128, 774, 1024):
+            shape = (1, length, 32, 128)
+            x = mx.random.normal(shape, dtype=mx.bfloat16)
+            if length == 128:
+                bits = mx.arange(65536).astype(mx.uint16).view(mx.bfloat16)
+                z = mx.tile(bits, 8).reshape(shape)
+            else:
+                z = mx.random.normal(shape, dtype=mx.bfloat16)
+            actual = gated_norm(x, z, norm.weight)
+            expected = norm(x, z)
+            self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+
     def test_rotary_padding_bitwise(self):
         import mlx.core as mx
         from mlx_vlm.models.qwen3_vl.vision import apply_rotary_pos_emb_vision

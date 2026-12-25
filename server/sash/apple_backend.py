@@ -166,6 +166,14 @@ class _Prefix:
                 and observations[:len(self.observations)] == self.observations)
 
 
+@dataclass
+class _Prepared:
+    prefix: _Prefix
+    grid: tuple[int, int, int]
+    length: int
+    elapsed_ms: float
+
+
 def _image_positions(token_ids, observations, config):
     """Return None for malformed or unsupported layouts, so Qwen can validate them."""
     merge = config.vision_config.spatial_merge_size
@@ -258,6 +266,8 @@ class AppleBackend:
                 for layer in self.lm.model.layers):
             from sash import apple_replay
             self._replay = apple_replay
+            self._affine_prefill = (history_frames == 2 and prefill_chunk == 1024
+                                    and apple_replay.has_affine_language_layers(self.lm.model))
             self.runtime_info["m5_fast_path"] = "packed-vision-recurrent-replay"
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
@@ -331,10 +341,39 @@ class AppleBackend:
         self._recent_replies.clear()
         self.last_draft_stats = None
         self._rng = np.random.default_rng(seed)
+        self._prepared = None
         self._last_rgb = self._last_image = self._static = None
         self._system_prefix = None
         self._episode_prefix = None
         self._turn_prefix = None
+
+    def _cache_system(self, system_ids, ids, positions):
+        length = len(system_ids)
+        cache = self.lm.make_cache()
+        self._prefill(ids, None, positions, cache, 0, length, need_hidden=False)
+        self._system_prefix = _Prefix(system_ids, (), cache, length)
+
+    def prime_system(self, system):
+        """Evaluate only the causal prefix of a newly leased, empty session."""
+        if system is None or self._system_prefix is not None:
+            return
+        # A single placeholder lets the normal chat template and rotary layout
+        # identify the exact text prefix. No image features enter this prefill.
+        merge = self.model.config.vision_config.spatial_merge_size
+        placeholder = _Observation(0, np.empty((1, 0)), (1, merge, merge))
+        try:
+            tokens, starts, observations = self._prompt(system, [], placeholder)
+        except ValueError:
+            return  # Leave malformed prompts to the normal frame validation.
+        length = starts[0]
+        # Bound optional reset work and skip prompts that cannot fit any image.
+        if not 0 < length <= 4096 or len(tokens) + self._action_budget > self.max_len:
+            return
+        layout = _image_positions(tokens, observations, self.lm.config)
+        if layout is None:
+            return
+        ids = self.mx.array([tokens], dtype=self.mx.int32)
+        self._cache_system(tokens[:length], ids, self.mx.array(layout[0]))
 
     def _observe(self, frame, max_tokens):
         mx = self.mx
@@ -400,13 +439,23 @@ class AppleBackend:
 
     def _prefill(self, ids, embeddings, positions, cache, start, stop, *, need_hidden=True):
         """Bound transient language activations on a cold or sliding prefix."""
-        for left in range(start, stop, self.prefill_chunk):
-            right = min(left + self.prefill_chunk, stop)
+        # For two 720p images, all wide projections stay in their original
+        # reduction regime. Preserve the two 32-wide gates at the old split.
+        merge = (getattr(self, "_affine_prefill", False) and self.prefill_chunk == 1024
+                 and start == 0 and 1792 <= stop <= 1900 and not need_hidden
+                 and embeddings is not None and embeddings.shape == (1, stop, 4096)
+                 and embeddings.dtype == self.mx.bfloat16
+                 and self.mx.default_device() == self.mx.gpu
+                 and self._replay._supported(self.lm.model, cache))
+        step = stop if merge else self.prefill_chunk
+        for left in range(start, stop, step):
+            right = min(left + step, stop)
             chunk = ids[:, left:right]
             inputs = None if embeddings is None else embeddings[:, left:right]
             coords = self.mx.contiguous(positions[..., left:right])
             if getattr(self, "_replay", None) and right - left >= 128 and len(cache) == 32:
-                hidden = self._replay.prefill(self.lm.model, chunk, inputs, coords, cache)
+                hidden = self._replay.prefill(self.lm.model, chunk, inputs, coords, cache,
+                                              split_gates=merge)
             else:
                 hidden = self.lm.model(chunk, inputs_embeds=inputs, position_ids=coords, cache=cache)
             # MLX builds a lazy graph. The cache contains all dependencies for
@@ -416,7 +465,10 @@ class AppleBackend:
                 hidden = hidden[:, -1:, :]
             else:
                 hidden = None
-            self.mx.eval([] if hidden is None else hidden, [entry.state for entry in cache])
+            # The next chunk uses the same stream. Keep the last fence for timing.
+            queued = right < stop and getattr(self, "_replay", None)
+            evaluate = self.mx.async_eval if queued else self.mx.eval
+            evaluate([] if hidden is None else hidden, [entry.state for entry in cache])
         return hidden
 
     def _positions(self, ids, observations):
@@ -457,9 +509,7 @@ class AppleBackend:
         if self._system_prefix is None or self._system_prefix.ids != system_ids:
             previous = None
             cached_tokens = 0
-            cache = self.lm.make_cache()
-            self._prefill(ids, None, positions, cache, 0, first_image, need_hidden=False)
-            self._system_prefix = _Prefix(system_ids, (), cache, first_image)
+            self._cache_system(system_ids, ids, positions)
         pending = []
         # On a slide the previous branch is dead. Its KV buffers still
         # start with the same system tokens. Rewind only the write cursor,
@@ -676,8 +726,65 @@ class AppleBackend:
                                          "verify_passes": blocks}
                 return tokens
 
+    def prepare_next_frame(self, system):
+        """Stage known rows of the next two-image slide on a private cache.
+
+        The next image need not be available. Only use the previous image
+        and the following assistant text. Check the hypothesis on arrival.
+        Neither a fresh session nor the first append needs a rebuild.
+        """
+        self._prepared = None
+        mx = self.mx
+        if (not getattr(self, "_affine_prefill", False) or self.prefill_chunk != 1024
+                or self.history.history_frames != 2 or self.history._episodes
+                or self._turn_prefix is None or len(self._turn_prefix.observations) != 2
+                or self._system_prefix is None or self.history._system != system
+                or self._static is not None):
+            return
+        started = perf_counter()
+        entries = self.history.entries(system)
+        if len(entries) != 1:
+            return
+        retained = entries[0][0]
+        if retained.grid != (1, 44, 80) or retained.features.shape != (880, 4096):
+            return
+        # Use a placeholder to render the complete template, not as input.
+        # The language model never sees an estimated or duplicated frame.
+        token_ids, starts, observations = self._prompt(system, entries, retained)
+        first = starts[0]
+        # Leave at most 896 rows for arrival. A few extra rows in that
+        # call would cost another 64-row tile in most wide projections.
+        # Keep both calls in the original gate and attention regimes.
+        end = max(first + 896, len(token_ids) - 896)
+        if (end >= starts[1] or not 1776 <= len(token_ids) - first <= 1900
+                or token_ids[:first] != self._system_prefix.ids):
+            return
+        layout = _image_positions(token_ids, observations, self.lm.config)
+        if layout is None:
+            return
+        pending = []
+        cache = [_branch_entry(entry, pending) for entry in self._system_prefix.cache]
+        if not self._replay._supported(self.lm.model, cache):
+            return
+        ids = mx.array([token_ids[first:end]], dtype=mx.int32)
+        tail = self.lm.model.embed_tokens(ids[:, 880:])
+        embeddings = mx.concatenate([retained.features[None], tail], axis=1)
+        positions = mx.array(layout[0][..., first:end])
+        self._prefill(ids, embeddings, positions, cache, 0, end - first, need_hidden=False)
+        following = int(layout[0][0, 0, end - 1]) + 1
+        prefix = _Prefix(token_ids[:end], (retained.serial,), cache, following)
+        self._prepared = _Prepared(prefix, retained.grid, len(token_ids), (perf_counter() - started) * 1000)
+
     def _prepare_turn(self, token_ids, serials, starts, ids, observations, action_only):
         mx = self.mx
+        prepared, self._prepared = self._prepared, None
+        if (prepared is not None and action_only and len(observations) == 2
+                and self.prefill_chunk == 1024 and len(token_ids) == prepared.length
+                and observations[1].grid == prepared.grid
+                and prepared.prefix.matches(token_ids, serials)):
+            self._turn_prefix = prepared.prefix
+        else:
+            prepared = None
         cache, start, cached_tokens, positions, next_position = self._resume(
             token_ids, serials, starts[0], ids, observations)
         # Slice before embedding so a cache hit consumes only the new suffix.
@@ -713,7 +820,7 @@ class AppleBackend:
         else:
             hidden = self._prefill(ids[:, start:], embeddings, positions, cache, 0, stop,
                                    need_hidden=need_hidden)
-        return cache, cached_tokens, next_position, hidden, start
+        return cache, cached_tokens, next_position, hidden, start, prepared
 
     def generate(self, system, frame, max_tokens, *, action_only=True, force_thought=False,
                  observation_index=None):
@@ -745,7 +852,7 @@ class AppleBackend:
         mx.eval(current.features)
         prefill_started = perf_counter()
         # An identical two-image prompt can skip both prefill chunks.
-        # Snapshots are taken only on system-prefix rebuilds. A warm append
+        # Both staged and ordinary slides rebuild from the system. A warm append
         # has different chunk boundaries and can round differently.
         static = (action_only and self.history.history_frames == 2 and len(observations) == 2
                   and not self.history._episodes and observations[0].features is current.features)
@@ -753,6 +860,7 @@ class AppleBackend:
         reused = (static and snapshot is not None and snapshot[0] is current.features
                   and snapshot[1] == token_ids and snapshot[2] == self.prefill_chunk)
         if reused:
+            self._prepared = prepared = None
             self._turn_prefix = None
             self._static = snapshot
             next_position, saved = snapshot[3:]
@@ -761,9 +869,9 @@ class AppleBackend:
             mx.eval(pending)
             cached_tokens, hidden = len(token_ids), None
         else:
-            cache, cached_tokens, next_position, hidden, start = self._prepare_turn(
+            cache, cached_tokens, next_position, hidden, start, prepared = self._prepare_turn(
                 token_ids, serials, starts, ids, observations, action_only)
-            if static and start == starts[0]:
+            if static and (start == starts[0] or prepared is not None):
                 pending = []
                 saved = [_branch_entry(entry, pending) for entry in cache]
                 mx.eval(pending)
@@ -787,6 +895,8 @@ class AppleBackend:
             "prefill_ms": round((decode_started - prefill_started) * 1000, 3),
             "decode_ms": round((decoded - decode_started) * 1000, 3),
             "reused_prefill": reused,
+            "prepared_tokens": start - starts[0] if prepared else 0,
+            "prepare_ms": round(prepared.elapsed_ms, 3) if prepared else 0.0,
             "input_tokens": len(token_ids),
             "cached_prefix_tokens": cached_tokens,
             "output_tokens": len(tokens),

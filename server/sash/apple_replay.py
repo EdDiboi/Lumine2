@@ -10,7 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.cache import ArraysCache, KVCache
 from mlx_vlm.models.qwen3_5 import language as qwen
-from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update
+from mlx_vlm.models.qwen3_5.gated_delta import _compute_g_beta, gated_delta_kernel, gated_delta_update
 
 
 @dataclass
@@ -21,24 +21,94 @@ class Speculation:
     recurrent: dict = field(default_factory=dict)
 
 
-def _linear(layer, x, cache, record, index, lut):
+def _window(prev, rows, keep):
+    """The convolution tail can straddle the preceding block."""
+    if keep >= 3:
+        return mx.contiguous(rows[:, keep - 3:keep])
+    if not keep:
+        return prev
+    return mx.concatenate([prev[:, keep:], rows[:, :keep]], axis=1)
+
+
+@dataclass
+class _ShortBlock:
+    prev: mx.array
+    rows: mx.array
+    k: mx.array
+    v: mx.array
+    g: mx.array
+    beta: mx.array
+    initial: mx.array
+
+    def restore(self, entry, keep):
+        from sash.apple_gdn import restore_state
+
+        entry[0] = _window(self.prev, self.rows, keep)
+        entry[1] = restore_state(self.k, self.v, self.g, self.beta, self.initial, keep)
+
+
+def has_affine_language_layers(model):
+    """Check once at model setup, after the existing version and architecture checks."""
+    from sash.apple_affine import _affine
+
+    if not mx.metal.is_nax_available() or len(model.execution_layers) != 32:
+        return False
+    for i, layer in enumerate(model.execution_layers):
+        if layer.is_linear != (i % 4 != 3):
+            return False
+        mlp = layer.mlp
+        if not (_affine(mlp.gate_proj, 4096, 12288)
+                and _affine(mlp.up_proj, 4096, 12288)
+                and _affine(mlp.down_proj, 12288, 4096)):
+            return False
+        if layer.is_linear:
+            gdn = layer.linear_attn
+            if not (_affine(gdn.in_proj_qkv, 4096, 8192)
+                    and _affine(gdn.in_proj_z, 4096, 4096)
+                    and _affine(gdn.in_proj_b, 4096, 32)
+                    and _affine(gdn.in_proj_a, 4096, 32)
+                    and _affine(gdn.out_proj, 4096, 4096)):
+                return False
+        else:
+            attn = layer.self_attn
+            if not ((attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim) == (16, 4, 256)
+                    and _affine(attn.q_proj, 4096, 8192)
+                    and _affine(attn.k_proj, 4096, 1024)
+                    and _affine(attn.v_proj, 4096, 1024)
+                    and _affine(attn.o_proj, 4096, 4096)):
+                return False
+    return True
+
+
+def _split_gates(gdn, inputs):
+    """Only for merged prefill. Keep the original gate call shapes and K reduction."""
+    b0, a0 = gdn._project_gates(inputs[:, :1024])
+    b1, a1 = gdn._project_gates(inputs[:, 1024:])
+    return mx.concatenate((b0, b1), axis=1), mx.concatenate((a0, a1), axis=1)
+
+
+def _linear_attention(layer, inputs, cache, record, index, lut, split_gates):
     gdn = layer.linear_attn
-    inputs = layer.input_layernorm(x)
     B, S, _ = inputs.shape
     mixed_qkv = gdn.in_proj_qkv(inputs)
-    z = gdn.in_proj_z(inputs).reshape(B, S, -1, gdn.head_v_dim)
-    b, a = gdn._project_gates(inputs)
+    packed = lut is not None and mixed_qkv.dtype == mx.bfloat16 and mixed_qkv.shape == (1, S, 8192)
+    combined = packed and record is None and S >= 768 and not gdn.training
+    if not combined:
+        z = gdn.in_proj_z(inputs).reshape(B, S, -1, gdn.head_v_dim)
+    b, a = _split_gates(gdn, inputs) if split_gates else gdn._project_gates(inputs)
     width = gdn.conv_kernel_size - 1
     conv_state = cache[0]
     if conv_state is None:
         conv_state = mx.zeros((B, width, gdn.conv_dim), dtype=inputs.dtype)
-    if lut is not None and mixed_qkv.dtype == mx.bfloat16 and mixed_qkv.shape == (1, S, 8192):
-        from sash.apple_gdn import packed_qkv
+    state = cache[1]
+    if record is not None:
+        packed = (packed and not gdn.training and state is not None
+                  and state.shape == (1, 32, 128, 128) and state.dtype == mx.float32)
+    if packed:
+        from sash.apple_gdn import cached_qkv
 
-        # At least three tokens are new. The next convolution window is
-        # simply the last three projected rows, independent of the old tail.
-        cache[0] = mx.contiguous(mixed_qkv[:, -width:])
-        q, k, v = packed_qkv(conv_state, mixed_qkv, gdn.conv1d.weight, lut)
+        cache[0] = _window(conv_state, mixed_qkv, S)
+        q, k, v = cached_qkv(conv_state, mixed_qkv, gdn, lut)
     else:
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
         cache.update_window(0, conv_input, width)
@@ -55,52 +125,111 @@ def _linear(layer, x, cache, record, index, lut):
             )
         ]
         q, k = gdn._normalize_qk(q, k)
-    state = cache[1]
-    tail = (q, k, v, a, b)
-    out, final = gated_delta_update(*tail, gdn.A_log, gdn.dt_bias, state=state, use_kernel=not gdn.training)
+    if record is not None and packed:
+        g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
+        out, final = gated_delta_kernel(q, k, v, g, beta, state)
+        record.recurrent[index] = _ShortBlock(conv_state, mixed_qkv, k, v, g, beta, state)
+    elif combined:
+        from sash.apple_gdn import paired_z
+
+        out, final, z = paired_z(gdn, inputs, q, k, v, a, b, state)
+    else:
+        tail = (q, k, v, a, b)
+        update = gated_delta_update
+        if packed:
+            from sash.apple_gdn import paired_update
+
+            update = paired_update
+        out, final = update(*tail, gdn.A_log, gdn.dt_bias, state=state, use_kernel=not gdn.training)
+        if record is not None:
+            record.recurrent[index] = (gdn, state, tail, conv_input)
     cache[1] = final
-    if record is not None:
-        record.recurrent[index] = (gdn, state, tail, conv_input)
     if hasattr(cache, "advance"):
         cache.advance(S)
         qwen._qwen3_5_advance_lengths_info(cache, S)
-    out = gdn.norm(out, z)
-    h = x + gdn.out_proj(out.reshape(B, S, -1))
-    return h + layer.mlp(layer.post_attention_layernorm(h))
+    if (lut is not None and type(gdn.norm) is qwen.Qwen3_5RMSNormGated
+            and gdn.norm.eps == 1e-6 and gdn.norm.weight.shape == (128,)
+            and out.dtype == z.dtype == gdn.norm.weight.dtype == mx.bfloat16
+            and out.shape == z.shape == (1, S, 32, 128)):
+        from sash.apple_gdn import gated_norm
+
+        out = gated_norm(out, z, gdn.norm.weight)
+    else:
+        out = gdn.norm(out, z)
+    return gdn.out_proj(out.reshape(B, S, -1))
 
 
-def _forward(model, h, positions, cache, *, record=None, lut=None):
+def _forward(model, h, positions, cache, *, record=None, lut=None, split_gates=False):
     layers = model.execution_layers
     qwen._set_qwen3_5_decode_left_padding(cache, layers, None)
     mask = qwen._create_qwen3_5_attention_mask(h, cache[model.fa_idx])
+    prefill = lut is not None and record is None
+    if prefill:
+        from sash.apple_attention import attention
+        from sash.apple_affine import prefill_mlp
+        from sash.apple_residual import residual_norm
+
+        rotary = (isinstance(mask, str) and mask == "causal"
+                  and positions.shape == (3, 1, h.shape[1]) and positions.dtype == mx.int32)
+        inputs = layers[0].input_layernorm(h)
     for i, (layer, entry) in enumerate(zip(layers, cache, strict=True)):
-        if layer.is_linear:
-            h = _linear(layer, h, entry, record, i, lut)
+        if prefill:
+            if layer.is_linear:
+                delta = _linear_attention(layer, inputs, entry, record, i, lut, split_gates)
+            elif rotary:
+                delta = attention(layer.self_attn, inputs, entry, positions, mask)
+            else:
+                delta = layer.self_attn(inputs, mask=mask, cache=entry, position_ids=positions)
+            h, inputs = residual_norm(h, delta, layer.post_attention_layernorm)
+            next_norm = layers[i + 1].input_layernorm if i + 1 < len(layers) else model.norm
+            h = prefill_mlp(layer.mlp, inputs, lut, h)
+            inputs = next_norm(h)
+        elif layer.is_linear:
+            h = h + _linear_attention(layer, layer.input_layernorm(h), entry, record, i, lut, False)
+            h = h + layer.mlp(layer.post_attention_layernorm(h))
+        elif lut is not None and 9 <= h.shape[1] <= 17:
+            from sash.apple_sdpa import full_layer
+
+            h = full_layer(layer, h, mask, entry, positions)
         else:
             h = layer(h, mask=mask, cache=entry, position_ids=positions)
         if i % 8 == 2:
             mx.async_eval(h)
-    return model.norm(h)
+    return inputs if prefill else model.norm(h)
 
 
 def verify(model, ids, positions, cache):
     record = Speculation(ids.shape[1])
-    return _forward(model, model.embed_tokens(ids), positions, cache, record=record), record
+    h = model.embed_tokens(ids)
+    lut = None
+    if (2 <= record.length <= 17 and h.shape == (1, record.length, 4096)
+            and h.dtype == mx.bfloat16 and _supported(model, cache)):
+        from sash.apple_gdn import silu_table
+
+        lut = silu_table()
+    return _forward(model, h, positions, cache, record=record, lut=lut), record
 
 
 def _supported(model, cache):
+    if (mx.default_device() != mx.gpu or not mx.metal.is_available() or not mx.metal.is_nax_available()
+            or mx.device_info().get("architecture") != "applegpu_g17s"):
+        return False
+    from sash.apple_attention import supports_qk
+
     layers = model.execution_layers
     if len(layers) != 32 or len(cache) != 32:
         return False
     for layer, entry in zip(layers, cache, strict=True):
         if not layer.is_linear:
-            if type(entry) is not KVCache or not layer.self_attn.rotary_emb.fused_apply:
+            if type(entry) is not KVCache or not supports_qk(layer.self_attn):
                 return False
             continue
         if (type(entry) is not ArraysCache or entry.left_padding is not None
                 or entry.lengths is not None or entry.is_speculating):
             return False
         if entry[0] is not None and (entry[0].shape != (1, 3, 8192) or entry[0].dtype != mx.bfloat16):
+            return False
+        if entry[1] is not None and (entry[1].shape != (1, 32, 128, 128) or entry[1].dtype != mx.float32):
             return False
         gdn = layer.linear_attn
         if (gdn.conv_kernel_size != 4 or gdn.conv_dim != 8192
@@ -111,16 +240,14 @@ def _supported(model, cache):
     return True
 
 
-def prefill(model, ids, embeddings, positions, cache):
+def prefill(model, ids, embeddings, positions, cache, *, split_gates=False):
     """Use packed convolution only on the validated unpadded M5 layout."""
-    if (ids.shape[0] == 1 and ids.shape[1] >= 128 and mx.default_device() == mx.gpu
-            and mx.metal.is_available() and mx.device_info().get("architecture") == "applegpu_g17s"
-            and _supported(model, cache)):
+    if ids.shape[0] == 1 and ids.shape[1] >= 128 and _supported(model, cache):
         h = model.embed_tokens(ids) if embeddings is None else embeddings
         if h.dtype == mx.bfloat16 and h.shape == (1, ids.shape[1], 4096):
             from sash.apple_gdn import silu_table
 
-            return _forward(model, h, positions, cache, lut=silu_table())
+            return _forward(model, h, positions, cache, lut=silu_table(), split_gates=split_gates)
     return model(ids, inputs_embeds=embeddings, position_ids=positions, cache=cache)
 
 
@@ -133,7 +260,11 @@ def rollback(cache, record, keep):
         return
     for i, entry in enumerate(cache):
         if isinstance(entry, ArraysCache):
-            gdn, state, tail, window = record.recurrent[i]
+            saved = record.recurrent[i]
+            if isinstance(saved, _ShortBlock):
+                saved.restore(entry, keep)
+                continue
+            gdn, state, tail, window = saved
             if keep:
                 _, state = gated_delta_update(*(t[:, :keep] for t in tail), gdn.A_log, gdn.dt_bias,
                                               state=state, use_kernel=not gdn.training)

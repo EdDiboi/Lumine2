@@ -276,6 +276,35 @@ class TinyQwenTests(unittest.TestCase):
         self.assertIsNone(backend._system_prefix)
         self.assertEqual(backend.history.entries("x"), [])
 
+    def test_prime_system_matches_cold_and_preserves_prompt_checks(self):
+        backend = self.backend
+        for system in (None, st.IMAGE_PAD, st.VISION_START, "x" * backend.max_len):
+            backend.prime_system(system)
+            self.assertIsNone(backend._system_prefix)
+        backend.prefill_chunk = 8
+        backend.sampling = sampling_settings(seed=42)
+        backend.reset()
+        reference = [backend.generate("x", image, 32) for image in self.images]
+        cold = backend._system_prefix
+        backend.reset()
+        backend.prime_system("x")
+        primed = backend._system_prefix
+        self.assertEqual(primed.ids, cold.ids)
+        self.assertIsNone(backend._turn_prefix)
+        self.assertFalse(backend._recent_replies)
+        self.assertEqual(backend.last_metrics, {})
+        for left, right in zip(cold.cache, primed.cache, strict=True):
+            for x, y in zip(left.state, right.state, strict=True):
+                self.assertTrue(self.mx.array_equal(x, y).item())
+        for i, image in enumerate(self.images):
+            self.assertEqual(backend.generate("x", image, 32), reference[i])
+            if not i:
+                self.assertEqual(backend.last_metrics["cached_prefix_tokens"], len(primed.ids))
+        backend.reset()
+        backend.prime_system("x")
+        backend.generate("xx", self.images[0], 32)
+        self.assertEqual(backend.last_metrics["cached_prefix_tokens"], 0)
+
     def test_metrics_distinguish_cold_warm_and_sliding_prefill(self):
         backend = self.backend
         metrics = []

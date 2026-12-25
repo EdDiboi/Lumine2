@@ -1,0 +1,101 @@
+"""RMSNorm and partial multimodal RoPE for Qwen3.5 prefill."""
+import mlx.core as mx
+from sash import apple_sdpa
+
+
+# Keep Q and K independent so cache-only prefill can discard the final Q.
+# Two half-row reductions, four elements per lane, match MLX's RMSNorm.
+_source = """
+    uint lane = thread_index_in_simdgroup;
+    uint row = thread_position_in_grid.x / 32;
+    uint t = row / HEADS;
+    uint h = row % HEADS;
+    uint len = src_shape[1];
+    uint d = lane * 4;
+    const device bfloat* x = src + t * src_strides[1] + h * PITCH;
+    device bfloat* out = dst + (h * len + t) * 256;
+    float a[4], b[4];
+    float ss0 = 0.0f, ss1 = 0.0f;
+    for (uint j=0; j<4; ++j) {
+        a[j] = float(x[d+j]);
+        b[j] = float(x[128+d+j]);
+        ss0 += a[j]*a[j];
+        ss1 += b[j]*b[j];
+    }
+    float inv = metal::precise::rsqrt((simd_sum(ss0) + simd_sum(ss1)) / 256.0f + 1.e-6f);
+    for (uint j=0; j<4; ++j) {
+        a[j] = float(w[d+j] * bfloat(a[j]*inv));
+        out[128+d+j] = w[128+d+j] * bfloat(b[j]*inv);
+    }
+    float pair[4];
+    for (uint j=0; j<4; ++j) pair[j] = simd_shuffle_xor(a[j], 8);
+    if (d < 32) {
+        for (uint j=0; j<4; ++j) {
+            uint f = d + j;
+            float angle = float(positions[selector[f]*len+t]) * float(freq[f]);
+            float c = metal::cos(angle), s = metal::sin(angle);
+            out[f] = bfloat(a[j]*c - pair[j]*s);
+            out[32+f] = bfloat(pair[j]*c + a[j]*s);
+        }
+    } else if (d >= 64) {
+        for (uint j=0; j<4; ++j) out[d+j] = bfloat(a[j]);
+    }
+    """
+_kernel = mx.fast.metal_kernel(
+    name="lumine_norm_rotary",
+    input_names=["src", "w", "positions", "freq", "selector"],
+    output_names=["dst"], source=_source,
+)
+
+
+def prepare_qk(attn, qg, k, positions):
+    length = qg.shape[1]
+    rot = attn.rotary_emb
+
+    def apply(proj, norm, heads, pitch):
+        return _kernel(
+            inputs=[proj, norm.weight, positions, rot.inv_freq, rot.position_selector],
+            template=[("HEADS", heads), ("PITCH", pitch)],
+            grid=(length * heads * 32, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(1, heads, length, 256)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+
+    return apply(qg, attn.q_norm, 16, 512), apply(k, attn.k_norm, 4, 256)
+
+
+@mx.compile
+def _apply_gate(attention, gate):
+    return attention * mx.sigmoid(gate)
+
+
+def gated_output(attention, qg):
+    """Accept SDPA in BHLD order and the original unsplit BLD projection."""
+    batch, heads, length, width = attention.shape
+    gate = qg.reshape(batch, length, heads, 2 * width)[..., width:]
+    # Keeping the head dimension separate avoids copying the strided gate.
+    output = _apply_gate(attention.transpose(0, 2, 1, 3), gate)
+    return output.reshape(batch, length, heads * width)
+
+
+def supports_qk(attn):
+    rot = attn.rotary_emb
+    return ((attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim) == (16, 4, 256)
+            and attn.q_norm.weight.shape == attn.k_norm.weight.shape == (256,)
+            and attn.q_norm.weight.dtype == attn.k_norm.weight.dtype == mx.bfloat16
+            and attn.q_norm.eps == attn.k_norm.eps == 1.e-6
+            and rot.fused_apply and rot.pairing == "half_split"
+            and rot.inv_freq.dtype == mx.float32 and rot.position_selector.dtype == mx.int32
+            and rot.dim == 64 and rot.inv_freq.shape == rot.position_selector.shape == (32,))
+
+
+def attention(attn, x, cache, positions, mask):
+    n = x.shape[1]
+    qg, k, v = attn.q_proj(x), attn.k_proj(x), attn.v_proj(x)
+    if (qg.dtype != mx.bfloat16 or k.dtype != mx.bfloat16 or v.dtype != mx.bfloat16
+            or qg.shape != (1, n, 8192) or k.shape != (1, n, 1024) or v.shape != k.shape):
+        return attn(x, mask=mask, cache=cache, position_ids=positions)
+    q, k = prepare_qk(attn, qg, k, positions)
+    k, v = cache.update_and_fetch(k, v.reshape(1, n, 4, 256).transpose(0, 2, 1, 3))
+    out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask)
+    return attn.o_proj(gated_output(out, qg))
