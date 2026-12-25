@@ -79,6 +79,7 @@ class SingleImage:
         self.tower = tower
         self.kernel = make_kernel()
         self.grid = None
+        self.fused_mlp = None
 
     def __call__(self, values, grid, thw):
         tower = self.tower
@@ -113,7 +114,10 @@ class SingleImage:
                 y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
                 y = y[..., :72].transpose(0, 2, 1, 3).reshape(n, 1152)
             x = x + attn.proj(y)
-            x = x + block.mlp(block.norm2(x))
+            if packed is not None and self.fused_mlp is not None:
+                x = self.fused_mlp(block.mlp, block.norm2(x), x)
+            else:
+                x = x + block.mlp(block.norm2(x))
             # Start the image tower while the host builds later blocks.
             if i % 8 == 0:
                 mx.async_eval(x)
@@ -138,4 +142,9 @@ def enable(backend):
             and tower.config.hidden_size == 1152 and tower.config.num_heads == 16
             and not tower.deepstack_visual_indexes):
         backend._patch_pixels = PatchPixels(p, tower.patch_embed.proj.weight.dtype)
+        from sash.apple_resize import make_vertical_patcher
+        backend._resize_rgb720 = make_vertical_patcher(backend._patch_pixels)
         backend._fast_vision = SingleImage(tower)
+        if mx.metal.is_nax_available():
+            from sash.apple_vit_mlp import make_mlp
+            backend._fast_vision.fused_mlp = make_mlp(tower)

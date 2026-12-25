@@ -18,6 +18,7 @@ import logging
 import math
 import secrets
 import sys
+import threading
 import time
 import uuid
 
@@ -39,6 +40,9 @@ MAX_FRAME_BYTES = 2 * 1024 * 1024
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_JSON_BYTES = ((MAX_FRAME_BYTES + 2) // 3) * 4 + 6 * MAX_PROMPT_BYTES + 4096
 MAX_INDEX = (1 << 53) - 1
+# A split prefill has a small cost even before worker queueing. Allow
+# back-to-back clients to finish encoding their JPEG before taking the slot.
+FRAME_GRACE_SECONDS = 0.016
 COOKIE = "lumine_session"
 LAN_NETWORKS = tuple(map(ipaddress.ip_network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10",
@@ -107,6 +111,13 @@ def _decode_jpeg(data):
         raise HTTPException(400, "Expected a complete JPEG image") from None
 
 
+def _timed_decode(data):
+    """Decode on the CPU without touching model or session state."""
+    started = time.perf_counter()
+    frame = _decode_jpeg(data)
+    return frame, (time.perf_counter() - started) * 1000
+
+
 @dataclass
 class Turn:
     system: str
@@ -168,7 +179,7 @@ class Session:
         self.last_index = -1
         self.last_signature = self.last_body = None
 
-    def dispatch(self, path, data, headers, owner, secure_cookie, submitted_at=None):
+    def dispatch(self, path, data, headers, owner, secure_cookie, submitted_at=None, image_job=None):
         # Test the lease at submission, after reading the entire request.
         # Waiting behind optional prefill does not count as client idle time.
         now = time.monotonic()
@@ -220,9 +231,9 @@ class Session:
         else:
             turn = _chat_turn(data, self.last_index + 1, self.reasoning)
 
-        return self.complete(turn, queued)
+        return self.complete(turn, queued, image_job)
 
-    def complete(self, turn, queue_ms=0.0):
+    def complete(self, turn, queue_ms=0.0, image_job=None):
         # A JSON completion without a lease is a one-shot request. The normal
         # Windows client owns a lease from /reset throughout a game.
         one_shot = self.session_id is None
@@ -232,11 +243,13 @@ class Session:
             if turn.index == self.last_index and signature == self.last_signature:
                 self.last_used = time.monotonic()
                 return Response(self.last_body, media_type="application/json", headers={
-                    "X-Evaluation-Timing": '{"replayed":true,"generate_ms":0.0}',
+                    "X-Evaluation-Timing": json.dumps({
+                        "replayed": True, "generate_ms": 0.0, "queue_ms": round(queue_ms, 3),
+                    }, separators=(",", ":")),
                 })
             raise HTTPException(409, "Stale or conflicting frame index")
         started = time.perf_counter()
-        frame = _decode_jpeg(turn.frame)
+        frame, decode_ms = _timed_decode(turn.frame) if image_job is None else image_job.result()
         decoded = time.perf_counter()
         if changed_prompt:
             self.backend.reset()
@@ -265,7 +278,8 @@ class Session:
             response.headers["X-Evaluation-Timing"] = json.dumps({
                 **getattr(self.backend, "last_metrics", {}),
                 "queue_ms": round(queue_ms, 3),
-                "image_decode_ms": round((decoded - started) * 1000, 3),
+                "image_decode_ms": round(decode_ms, 3),
+                "image_wait_ms": round((decoded - started) * 1000, 3),
                 "generate_ms": round((generated - generation_started) * 1000, 3),
                 "server_total_ms": round((finished - started) * 1000, 3),
             }, separators=(",", ":"))
@@ -301,19 +315,25 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
     bearer = f"Bearer {api_key}".encode() if api_key else None
     session = Session(backend, session_idle_seconds, reasoning)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumine-model")
+    image_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumine-image")
+    preparing = threading.Event()
+    image_slot = threading.BoundedSemaphore()
     busy = False
     prepare_timer = None
     last_sent = None
     ticket = 0
     prepare = prepare_next_frame and not reasoning and history_frames == 2
 
-    def prepare_prefix(path):
+    def prepare_prefix(path, request_ticket):
         # All MLX state belongs to this worker. Do not hold the HTTP busy
         # flag while the next observation is being collected.
-        if not session.session_id or session.system is None:
+        # A newer request can arrive after the timer fired but before
+        # the worker started. Leave the queued slot to that request.
+        if request_ticket != ticket or not session.session_id or session.system is None:
             return
         if time.monotonic() - session.last_used >= session.idle_seconds:
             return
+        preparing.set()
         try:
             if path == "/reset":
                 session.backend.prime_system(session.system)
@@ -323,6 +343,8 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
             # Preparation builds a private branch and publishes only when
             # complete. A miss or unsupported shape can use ordinary prefill.
             log.warning("Skipped optional prefill for the next frame.")
+        finally:
+            preparing.clear()
 
     async def after_send(path, request_ticket, idle):
         nonlocal prepare_timer, last_sent
@@ -332,8 +354,9 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
             # reply leaves the server. This never delays the response.
             loop = asyncio.get_running_loop()
             last_sent = loop.time()
+            grace = 0.006 if path == "/reset" else FRAME_GRACE_SECONDS
             prepare_timer = loop.call_later(
-                0.0 if idle else 0.006, executor.submit, prepare_prefix, path)
+                0.0 if idle else grace, executor.submit, prepare_prefix, path, request_ticket)
 
     def unload_backend():
         # MLX streams belong to the creating thread. Release the model and
@@ -358,6 +381,7 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
                 await asyncio.get_running_loop().run_in_executor(executor, unload_backend)
             finally:
                 executor.shutdown(wait=True)
+                image_executor.shutdown(wait=True, cancel_futures=True)
 
     async def handle(request: Request):
         nonlocal busy, ticket
@@ -381,7 +405,7 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
         ticket += 1
         request_ticket = ticket
         idle = (path == "/v1/frames" and last_sent is not None
-                and asyncio.get_running_loop().time() - last_sent > 0.05)
+                and asyncio.get_running_loop().time() - last_sent > FRAME_GRACE_SECONDS)
         if prepare_timer is not None:
             prepare_timer.cancel()
         future = None
@@ -403,9 +427,22 @@ def create_app(backend=None, *, backend_factory=None, api_key=None, history_fram
             if path != "/v1/frames" and data and kind != "application/json":
                 raise HTTPException(415, "Expected Content-Type application/json")
             owner = request.headers.get("x-session-id", request.cookies.get(COOKIE))
+            submitted = time.monotonic()
+            image_job = None
+            # Only overlap a JPEG while a known owner is waiting for model work.
+            # The model thread still checks the lease, replay and frame index
+            # before looking at the result, including any decoding error.
+            if (path == "/v1/frames" and preparing.is_set() and owner and owner == session.session_id
+                    and image_slot.acquire(blocking=False)):
+                try:
+                    image_job = image_executor.submit(_timed_decode, data)
+                except RuntimeError:
+                    image_slot.release()
+                else:
+                    image_job.add_done_callback(lambda _: image_slot.release())
             future = asyncio.get_running_loop().run_in_executor(
                 executor, session.dispatch, path, data, request.headers, owner, request.url.scheme == "https",
-                time.monotonic(),
+                submitted, image_job,
             )
             response = await asyncio.shield(future)
             response.headers["Cache-Control"] = "no-store"

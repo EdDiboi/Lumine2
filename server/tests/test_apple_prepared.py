@@ -196,6 +196,67 @@ class PreparedPrefixTests(unittest.TestCase):
         self.assertEqual(np.count_nonzero(rows[1] == -4), 880)
         self.assertIsNone(b._static)
 
+    def test_opening_image_is_reused_on_a_slide_but_never_on_the_first_append(self):
+        b = self.backend()
+        for move in (False, True):
+            with self.subTest(move=move):
+                b.reset()
+                first = _frame(1)
+                b.generate("x", first, 32)
+                initial = b._initial_image.prefix
+                self.assertIsNot(initial.cache, b._turn_prefix.cache)
+                append_start = len(b._turn_prefix.ids)
+                b.generate("x", _Observation(2, first.features, first.grid), 32)
+                self.assertFalse(b.last_metrics["reused_initial"])
+                self.assertEqual(b.last_metrics["cached_prefix_tokens"], append_start)
+                frame = _frame(3) if move else _Observation(3, first.features, first.grid)
+                ids, _, _ = b._prompt("x", b.history.entries("x"), frame)
+                b.generate("x", frame, 32)
+                self.assertTrue(b.last_metrics["reused_initial"])
+                self.assertEqual(b.last_metrics["prepared_tokens"], 0)
+                self.assertEqual(b.last_metrics["cached_prefix_tokens"], len(initial.ids))
+                rows = np.hstack(b._turn_prefix.cache[0].state)
+                np.testing.assert_array_equal(rows[0], ids)
+                self.assertEqual(np.count_nonzero(rows[1] == -1), 880 if move else 1760)
+                if move:
+                    self.assertIsNone(b._initial_image)
+                else:
+                    self.assertIs(b._static.retained, initial)
+                    self.assertIsNot(initial.cache, b._turn_prefix.cache)
+                    b.generate("x", _frame(4), 32)
+                    self.assertTrue(b.last_metrics["reused_retained"])
+                    self.assertIsNone(b._initial_image)
+
+    def test_opening_image_must_match_the_prefix_and_runtime(self):
+        b = self.backend()
+        for change in ("pixels", "template", "layout", "replay", "reset", "copy", "prepared"):
+            with self.subTest(change=change):
+                b.reset()
+                first = _frame(1)
+                b.generate("x", first, 32)
+                b.generate("x", _Observation(2, first.features, first.grid), 32)
+                if change == "pixels":
+                    b._initial_image.features = _frame(0).features
+                elif change == "template":
+                    b._initial_image.prefix.ids = [0] + b._initial_image.prefix.ids[1:]
+                elif change == "layout":
+                    b._initial_image.prefix.ids = b._initial_image.prefix.ids[:-18]
+                elif change == "replay":
+                    b._initial_image.replay = object()
+                elif change == "reset":
+                    b.reset()
+                    self.assertIsNone(b._initial_image)
+                    continue
+                elif change == "prepared":
+                    b.prepare_next_frame("x")
+                if change == "copy":
+                    with patch("sash.apple_backend._branch_cache", side_effect=MemoryError):
+                        b.generate("x", _Observation(3, first.features, first.grid), 32)
+                else:
+                    b.generate("x", _frame(3), 32)
+                self.assertFalse(b.last_metrics["reused_initial"])
+                self.assertEqual(bool(b.last_metrics["prepared_tokens"]), change == "prepared")
+
     def test_motion_after_static_frames_reuses_only_the_retained_image(self):
         for idle in (False, True):
             with self.subTest(idle=idle):

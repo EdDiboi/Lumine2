@@ -62,7 +62,7 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
 
     def fire(self):
         delay, handle, submit = self.timers[-1]
-        self.assertIn(delay, (0.0, 0.006))
+        self.assertIn(delay, (0.0, 0.006, apple_server.FRAME_GRACE_SECONDS))
         self.assertFalse(handle.cancelled())
         return asyncio.wrap_future(submit())
 
@@ -115,7 +115,9 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(threading.get_ident(), threads)
             replay = await self.frame()
             self.assertEqual(replay.content, first.content)
-            self.assertTrue(json.loads(replay.headers["X-Evaluation-Timing"])["replayed"])
+            timing = json.loads(replay.headers["X-Evaluation-Timing"])
+            self.assertTrue(timing["replayed"])
+            self.assertGreaterEqual(timing["queue_ms"], 0)
             self.assertEqual((len(self.model.inputs), len(self.timers)), (1, 2))
 
     async def test_back_to_back_frames_reset_release_and_shutdown_cancel_pending_work(self):
@@ -136,6 +138,28 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
             pending = self.timers[-1][1]
             self.assertFalse(pending.cancelled())
         self.assertTrue(pending.cancelled())
+
+    async def test_superseded_submission_cannot_prepare_a_new_session(self):
+        async with self.service():
+            await self.reset()
+            await self.frame()
+            submit = self.timers[-1][2]
+            await self.reset("replacement")
+            await asyncio.wrap_future(submit())
+            self.model.prepare_next_frame.assert_not_called()
+            await self.fire()
+            self.model.prime_system.assert_called_once_with("replacement")
+
+    async def test_fast_frames_use_grace_then_switch_after_a_pause(self):
+        async with self.service():
+            await self.reset()
+            loop = asyncio.get_running_loop()
+            for i, gap in enumerate((0.008, 0.025, 0.009)):
+                delay, timer, _ = self.timers[-1]
+                with patch.object(loop, "time", return_value=timer.when() - delay + gap):
+                    await self.frame(i)
+                grace = apple_server.FRAME_GRACE_SECONDS
+                self.assertEqual(self.timers[-1][0], 0 if gap > grace else grace)
 
     async def test_late_response_cannot_arm_timer_after_new_reset(self):
         async def supersede():
@@ -180,6 +204,55 @@ class PrepareNextFrameTest(unittest.IsolatedAsyncioTestCase):
             await pending
             await request
             self.assertEqual(len(self.model.inputs), 2)
+
+    async def test_image_can_decode_during_prepare_but_cannot_bypass_validation(self):
+        loop = asyncio.get_running_loop()
+        started, decoded = asyncio.Event(), asyncio.Event()
+        finish = threading.Event()
+        workers = []
+
+        def block(system):
+            workers.append(threading.get_ident())
+            loop.call_soon_threadsafe(started.set)
+            finish.wait(5)
+
+        decode = apple_server._decode_jpeg
+
+        def notify(data):
+            workers.append(threading.get_ident())
+            try:
+                return decode(data)
+            finally:
+                loop.call_soon_threadsafe(decoded.set)
+
+        async with self.service():
+            self.model.prepare_next_frame.side_effect = block
+            await self.reset()
+            await self.frame()
+            with patch.object(apple_server, "_decode_jpeg", notify):
+                for index, body, status in ((0, b"invalid", 409), (1, b"invalid", 400), (1, self.jpeg, 200)):
+                    if index == 1:
+                        # An error has no background task. Explicitly re-arm after a new lease.
+                        await self.reset()
+                        await self.frame()
+                    workers.clear()
+                    started.clear()
+                    decoded.clear()
+                    finish.clear()
+                    pending = self.fire()
+                    try:
+                        await asyncio.wait_for(started.wait(), 2)
+                        request = asyncio.create_task(self.frame(index, status=status, data=body))
+                        await asyncio.wait_for(decoded.wait(), 2)
+                        self.assertFalse(request.done())
+                        self.assertEqual(len(set(workers)), 2)
+                    finally:
+                        finish.set()
+                    await pending
+                    response = await request
+            timing = json.loads(response.headers["X-Evaluation-Timing"])
+            self.assertGreaterEqual(timing["image_decode_ms"], 0)
+            self.assertGreaterEqual(timing["image_wait_ms"], 0)
 
     async def test_later_frame_uses_idle_time_and_reports_worker_wait(self):
         async with self.service():

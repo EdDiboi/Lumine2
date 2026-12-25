@@ -193,6 +193,13 @@ class _StaticPrompt:
 
 
 @dataclass
+class _InitialImage:
+    features: object
+    prefix: _Prefix
+    replay: object
+
+
+@dataclass
 class _Prepared:
     prefix: _Prefix
     grid: tuple[int, int, int]
@@ -385,7 +392,7 @@ class AppleBackend:
         self.last_draft_stats = None
         self._rng = np.random.default_rng(seed)
         self._prepared = None
-        self._last_rgb = self._last_image = self._static = None
+        self._last_rgb = self._last_image = self._static = self._initial_image = None
         self._system_prefix = None
         self._episode_prefix = None
         self._turn_prefix = None
@@ -432,7 +439,12 @@ class AppleBackend:
             self._serial += 1
             return _Observation(self._serial, previous.features, previous.grid)
         tower = self.model.vision_tower
-        prepared = self._patch_pixels(frame) if getattr(self, "_patch_pixels", None) else None
+        resize_rgb = getattr(self, "_resize_rgb720", None)
+        if (resize_rgb is not None and rgb is not None and rgb[0] == (1280, 720)
+                and tuple(self._patch_pixels.processor._resolved_size(720, 1280, factor=32)) == (704, 1280)):
+            prepared = resize_rgb(rgb[1])
+        else:
+            prepared = self._patch_pixels(frame) if getattr(self, "_patch_pixels", None) else None
         if prepared is None:
             pixels = self.processor.image_processor(images=[frame], return_tensors="np")
             thw = tuple(int(v) for v in pixels["image_grid_thw"][0])
@@ -860,6 +872,49 @@ class AppleBackend:
         self._prepared = _Prepared(prefix, retained.grid, len(token_ids),
                                    (perf_counter() - started) * 1000, self._replay)
 
+    def _remember_initial(self, image, ids, start, serials, cache, next_position, replay):
+        # The first image has the same system context as the left image
+        # of a future slide. Save it before the decoder mutates its cache.
+        if (self.history.history_frames != 2 or self.history._episodes
+                or not getattr(self, "_slide_layout", None) or replay is None
+                or self.prefill_chunk != 1024 or image.grid != (1, 44, 80)
+                or not 881 <= len(ids) - start <= 896):
+            return
+        saved = _snapshot_copy(self.mx, cache)
+        if saved is not None:
+            prefix = _Prefix(ids, serials, saved, next_position)
+            self._initial_image = _InitialImage(image.features, prefix, replay)
+
+    def _restore_initial(self, ids, starts, images, serials, action_only, static, handled, replay):
+        # A warm append must see the actual autoregressive state. Only
+        # substitute the initial prefill on a later rebuild of the window.
+        initial = getattr(self, "_initial_image", None)
+        self._initial_image = None
+        if (initial is None or replay is not initial.replay or not action_only
+                or self.history.history_frames != 2 or self.prefill_chunk != 1024
+                or self.history._episodes or len(images) != 2
+                or images[0].features is not initial.features
+                or images[0].grid != images[1].grid or images[0].grid != (1, 44, 80)):
+            return False
+        saved = initial.prefix
+        if ids[:len(saved.ids)] != saved.ids or not 881 <= len(saved.ids) - starts[0] <= 896:
+            return False
+        if static:
+            self._initial_image = initial
+        previous = self._turn_prefix
+        if (handled or self._prepared is not None or previous is None
+                or len(previous.observations) != 2 or previous.matches(ids, serials)
+                or not 1776 <= len(ids) - starts[0] <= 1900
+                or not 880 <= len(ids) - len(saved.ids) <= 1024):
+            return False
+        # After motion the snapshot has no future use. Transfer ownership.
+        cache = _snapshot_copy(self.mx, saved.cache) if static else saved.cache
+        if cache is None:
+            return False
+        prefix = _Prefix(saved.ids, (serials[0],), cache, saved.next_position)
+        self._prepared = _Prepared(prefix, images[0].grid, len(ids), 0.0, replay)
+        return True
+
     def _prepare_turn(self, token_ids, serials, starts, ids, observations, action_only, *, retain=False):
         mx = self.mx
         retained = None
@@ -969,6 +1024,8 @@ class AppleBackend:
             memo = snapshot
         elif reused and snapshot.marker is not None:
             reused = False
+        restored = self._restore_initial(token_ids, starts, observations, serials, action_only,
+                                         static, reused or resumed, replay)
         if reused:
             self._prepared = prepared = None
             self._turn_prefix = None
@@ -987,14 +1044,18 @@ class AppleBackend:
                     self._prepared = None
                     logging.getLogger(__name__).warning("Skipped optional static prefill split.")
             cache, cached_tokens, next_position, hidden, start, prepared, retained = self._prepare_turn(
-                token_ids, serials, starts, ids, observations, action_only, retain=static)
+                token_ids, serials, starts, ids, observations, action_only, retain=static and not restored)
+            if static and restored:
+                retained = self._initial_image.prefix
             if static and (start == starts[0] or prepared is not None):
                 saved = _snapshot_copy(mx, cache)
                 if saved is not None:
                     snapshot = _StaticPrompt(current.features, token_ids, self.prefill_chunk, next_position,
                                              saved, replay, retained=retained)
-            if local:
+            if local or restored:
                 prepared = None
+            if len(observations) == 1 and action_only and start == starts[0]:
+                self._remember_initial(current, token_ids, start, serials, cache, next_position, replay)
         decode_started = perf_counter()
         tokens = self._decode(hidden, cache, next_position, max_tokens, action_only, force_thought, memo)
         reply = self.tokenizer.decode(tokens, skip_special_tokens=False)
@@ -1016,6 +1077,7 @@ class AppleBackend:
             "decode_ms": round((decoded - decode_started) * 1000, 3),
             "reused_prefill": reused,
             "reused_retained": resumed,
+            "reused_initial": restored,
             "prepared_tokens": start - starts[0] if prepared else 0,
             "prepare_ms": round(prepared.elapsed_ms, 3) if prepared else 0.0,
             "input_tokens": len(token_ids),
