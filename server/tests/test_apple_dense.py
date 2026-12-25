@@ -26,11 +26,12 @@ class DensePrefillTests(unittest.TestCase):
         lut = silu_table()
         norm = nn.RMSNorm(4096, eps=1.e-6)
         norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
-        for rows in (17, 767, 768, 769, 774, 784, 785, 895, 896, 897, 901, 912, 913, 1024, 1025,
-                     1775, 1776, 1791, 1792, 1793, 1798, 1808, 1809, 1900, 1901):
+        for rows in (17, 767, 768, 769, 774, 784, 785, 879, 880, 881, 895, 896, 897, 901, 912,
+                     913, 1024, 1025, 1775, 1776, 1791, 1792, 1793, 1798, 1808, 1809, 1900, 1901):
             with self.subTest(rows=rows):
-                x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
-                h = mx.random.normal(x.shape, dtype=mx.bfloat16)
+                step = 2 if rows in (880, 895, 1791) else 1
+                x = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
+                h = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
                 result = dense_mlp(mlp, x, lut, h)
                 if not (768 <= rows <= 1024 or 1776 <= rows <= 1900):
                     self.assertIsNone(result)

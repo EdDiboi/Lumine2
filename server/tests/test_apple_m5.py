@@ -11,27 +11,57 @@ class M5Tests(unittest.TestCase):
             self.skipTest("requires Metal")
         mx.set_default_device(mx.gpu)
 
+    def test_staged_kv_preserves_live_rows_and_clears_spare_capacity(self):
+        import mlx.core as mx
+        from mlx_vlm.models.cache import KVCache
+        from sash.apple_backend import _branch_entry
+
+        src = KVCache()
+        src.keys = mx.full((1, 4, 512, 16), float("nan"), mx.bfloat16)
+        src.values = mx.full((1, 4, 512, 16), float("nan"), mx.bfloat16)
+        seed = mx.arange(257 * 4 * 16).reshape(1, 4, 257, 16).astype(mx.bfloat16)
+        src.update_and_fetch(seed, -seed)
+        for target in (258, 768, 769):
+            pending = []
+            child = _branch_entry(src, pending, capacity=target)
+            mx.eval(pending, child.keys, child.values)
+            self.assertEqual(child.offset, 257)
+            for got, expected in zip((child.keys, child.values), (seed, -seed), strict=True):
+                self.assertEqual(got.shape[2], ((target + src.step - 1) // src.step) * src.step)
+                self.assertTrue(mx.array_equal(got[..., :257, :].view(mx.uint16),
+                                               expected.view(mx.uint16)).item())
+                self.assertTrue(mx.all(got[..., 257:, :] == 0).item())
+            child.trim(1)
+            child.update_and_fetch(-seed[..., :2, :], seed[..., :2, :])
+            mx.eval(child.state)
+            self.assertEqual(src.offset, 257)
+            self.assertTrue(mx.array_equal(src.state[0], seed).item())
+            self.assertTrue(mx.array_equal(src.state[1], -seed).item())
+            self.assertTrue(mx.all(mx.isnan(src.values[..., 257:, :])).item())
+
     def test_packed_convolution_bitwise(self):
         import mlx.core as mx
         import mlx.nn as nn
         if mx.device_info().get("architecture") != "applegpu_g17s":
             self.skipTest("requires the M5 reduction layout")
-        from sash.apple_gdn import packed_qkv, silu_table
+        from types import SimpleNamespace
+        from sash.apple_gdn import cached_qkv, packed_qkv, silu_table
 
         mx.random.seed(174)
         conv = nn.Conv1d(8192, 8192, 4, bias=False, groups=8192)
         conv.weight = mx.random.normal((8192, 4, 1), dtype=mx.bfloat16)
         lut = silu_table()
-        for length in (128, 771, 1024):
+        gdn = SimpleNamespace(conv1d=conv, in_proj_qkv=nn.Linear(1, 1, bias=False))
+        for length in (128, 771, 895, 1024, 1791):
             previous = mx.random.normal((1, 3, 8192), dtype=mx.bfloat16)
             src = mx.random.normal((1, length, 8192), dtype=mx.bfloat16)
             y = nn.silu(conv(mx.concatenate([previous, src], axis=1)))
             q, k, v = [a.reshape(1, length, -1, 128) for a in mx.split(y, [2048, 4096], axis=-1)]
             reference = (128**-1 * mx.fast.rms_norm(q, None, 1e-6 / 128),
                          128**-0.5 * mx.fast.rms_norm(k, None, 1e-6 / 128), v)
-            actual = packed_qkv(previous, src, conv.weight, lut)
-            for value, expected in zip(actual, reference, strict=True):
-                self.assertTrue(mx.array_equal(value.view(mx.uint16), expected.view(mx.uint16)).item())
+            for actual in (packed_qkv(previous, src, conv.weight, lut), cached_qkv(previous, src, gdn, lut)):
+                for value, expected in zip(actual, reference, strict=True):
+                    self.assertTrue(mx.array_equal(value.view(mx.uint16), expected.view(mx.uint16)).item())
 
     def test_all_short_replay_prefixes_bitwise(self):
         from types import SimpleNamespace

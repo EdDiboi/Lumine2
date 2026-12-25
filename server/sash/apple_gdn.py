@@ -55,6 +55,80 @@ _kernel = mx.fast.metal_kernel(
     """)
 
 
+# For dense prefill each lane shares four convolution weights and three
+# overlapping inputs across consecutive rows. Keep the original four-channel
+# FP32 reduction and the BF16 rounding before each Q/K scale.
+_prefill_conv = mx.fast.metal_kernel(
+    name="lumine_gdn_prefill_conv",
+    input_names=["prev", "src", "weight", "lut"],
+    output_names=["q", "k", "v"],
+    source="""
+    uint lane = thread_index_in_simdgroup;
+    uint tid = thread_position_in_grid.x;
+    uint T = src_shape[1];
+    uint t0 = tid / 1024 * D;
+    uint head = (tid / 32) % 32;
+    // A SIMD group handles either matching Q and K heads or two V heads.
+    bool qk_head = head < 16;
+    uint d0 = (qk_head ? head : head * 2) * 32 + lane;
+    uint d1 = d0 + (qk_head ? 512 : 32);
+    auto w = reinterpret_cast<const device bfloat4*>(weight);
+    auto x = reinterpret_cast<const device bfloat4*>(src);
+    auto history = reinterpret_cast<const device bfloat4*>(prev);
+    bfloat4 input[2][D + 3];
+    float4 wt[2][4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 2; ++j) {
+        uint d = j ? d1 : d0;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i)
+            wt[j][i] = float4(w[i * 2048 + d]);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 3; ++i) {
+            uint tx = t0 + i;
+            input[j][i] = (tx < 3) ? history[tx * 2048 + d] : x[(tx - 3) * 2048 + d];
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < D; ++i)
+            input[j][3 + i] = x[min(t0 + i, T - 1) * 2048 + d];
+    }
+    #pragma clang loop unroll(full)
+    for (uint dt = 0; dt < D; ++dt) {
+        uint t = t0 + dt;
+        if (t >= T) return;
+        bfloat4 y[2];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 2; ++j) {
+            float4 acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i)
+                acc += float4(input[j][dt + i]) * wt[j][i];
+            float sum = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i) {
+                y[j][i] = lut[as_type<ushort>(bfloat(acc[i]))];
+                sum += float(y[j][i]) * float(y[j][i]);
+            }
+            if (qk_head) {
+                float rstd = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1.e-6f / 128.0f);
+                bfloat scale = j ? bfloat(0.08838834764831845f) : bfloat(1.0f/128.0f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i)
+                    y[j][i] = bfloat(float(y[j][i]) * rstd) * scale;
+            }
+        }
+        if (qk_head) {
+            reinterpret_cast<device bfloat4*>(q)[t * 512 + d0] = y[0];
+            reinterpret_cast<device bfloat4*>(k)[t * 512 + d0] = y[1];
+        } else {
+            reinterpret_cast<device bfloat4*>(v)[t * 1024 + d0 - 1024] = y[0];
+            reinterpret_cast<device bfloat4*>(v)[t * 1024 + d1 - 1024] = y[1];
+        }
+    }
+    """,
+)
+
+
 def packed_qkv(prev, src, weight, lut):
     return _run_qkv(prev, src, mx.contiguous(weight[:, :, 0].T), lut)
 
@@ -67,6 +141,17 @@ def cached_qkv(prev, src, gdn, lut):
     if pair is None or pair[0] is not weight:
         pair = (weight, mx.contiguous(weight[:, :, 0].T))
         object.__setattr__(gdn, "_lumine_conv", pair)
+    length = src.shape[1]
+    if ((768 <= length <= 1024 or 1776 <= length <= 1900)
+            and type(getattr(gdn, "in_proj_qkv", None)) is nn.Linear
+            and prev.dtype == src.dtype == weight.dtype == lut.dtype == mx.bfloat16):
+        rows = 4 if length <= 1024 else 2
+        return _prefill_conv(
+            inputs=[prev, src, pair[1], lut], template=[("D", rows)],
+            grid=(((length + rows - 1) // rows) * 1024, 1, 1), threadgroup=(128, 1, 1),
+            output_shapes=[(1, length, heads, 128) for heads in (16, 16, 32)],
+            output_dtypes=[mx.bfloat16] * 3,
+        )
     return _run_qkv(prev, src, pair[1], lut)
 
 
@@ -312,8 +397,13 @@ def _paired_z_kernel():
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint T = x_shape[1];
-    // The first 256 threadgroups use two SIMD groups for recurrence and
-    // two for projection. Every later group uses all four for projection.
+    // Start dense Z with 64 projection-only groups. Rotating the grid
+    // preserves both the 512 recurrent pieces and every projection tile.
+    if constexpr (DENSE_Z) {
+        gid = gid < 64 ? gid + threadgroups_per_grid.x - 64 : gid - 64;
+    }
+    // The first 256 logical groups split their SIMD groups evenly
+    // between recurrence and projection. The rest only project.
     if (gid < 256 && sg < 2) {
         uint h = gid / 8;
         uint group = (gid % 8) * 2 + sg;
@@ -321,6 +411,10 @@ def _paired_z_kernel():
         return;
     }
     uint tile = gid * 4 + sg - min(gid + 1, 256u) * 2;
+    if constexpr (Z_START > 0) {
+        T -= Z_START;
+        if (tile >= 64 * ((T + 31) / 32)) return;
+    }
     uint tr = tile % 4 + tile / 256 * 4, tc = tile / 4 % 64;
     uint full = T / 128;
     if constexpr (DENSE_Z) {
@@ -345,7 +439,7 @@ def _paired_z_kernel():
                 #pragma clang loop unroll(full)
                 for (uint h = 0; h < 2; ++h) {
                     uint row = min(tr * 32 + m * 16 + h * 8 + r, T - 1);
-                    auto a = *(const device bfloat4*)(x + row * 4096 + (p + j) * 16 + c);
+                    auto a = *(const device bfloat4*)(x + (row + Z_START) * 4096 + (p + j) * 16 + c);
                     #pragma clang loop unroll(full)
                     for (uint i = 0; i < 4; ++i) act[j][m][4 * h + i] = a[i];
                 }
@@ -389,28 +483,31 @@ def _paired_z_kernel():
     )
 
 
-def paired_z(gdn, x, q, k, v, a, b, state):
+def paired_z(gdn, x, q, k, v, a, b, state, *, z_start=0):
     """Return the recurrence and Z projection for a packed inference prefill."""
     from sash.apple_affine import _affine, _dense, _prefill
 
     length = q.shape[1]
+    if z_start and (z_start != 880 or length <= z_start):
+        raise ValueError("A retained image must leave at least one Z row")
     proj = gdn.in_proj_z
     # For K=N=4096 the validated NAX prefill sizes use a single K reduction.
     dense = _dense(proj, 4096, 4096)
     if not (_prefill(x) and x.shape == (1, length, 4096) and gdn.head_v_dim == 128
             and _paired_layout(q, k, v, a, b, gdn.A_log, gdn.dt_bias, state)
-            and (dense or _affine(proj, 4096, 4096)) and mx.metal.is_nax_available()):
+            and (dense or (not z_start and _affine(proj, 4096, 4096))) and mx.metal.is_nax_available()):
         out, final = paired_update(q, k, v, a, b, gdn.A_log, gdn.dt_bias, state=state)
-        z = gdn.in_proj_z(x).reshape(*x.shape[:2], -1, gdn.head_v_dim)
+        z = gdn.in_proj_z(x).reshape(*x.shape[:2], -1, gdn.head_v_dim)[:, z_start:]
         return out, final, z
     if state is None:
         state = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
     g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
-    tiles = 64 * ((x.shape[1] + 31) // 32)
+    # Keep all recurrence groups even if the new Z suffix is only a few rows.
+    tiles = max(512, 64 * ((length - z_start + 31) // 32))
     return _paired_z_kernel()(
         inputs=[x, proj.weight if dense else _packed_z(proj), q, k, v, g, beta, state],
-        template=[("DENSE_Z", dense)],
+        template=[("DENSE_Z", dense), ("Z_START", z_start)],
         grid=((512 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
-        output_shapes=[v.shape, state.shape, v.shape],
+        output_shapes=[v.shape, state.shape, (1, length - z_start, 32, 128)],
         output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
     )

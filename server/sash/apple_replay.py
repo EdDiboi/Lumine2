@@ -95,11 +95,73 @@ def _split_gates(gdn, inputs):
     return mx.concatenate((b0, b1), axis=1), mx.concatenate((a0, a1), axis=1)
 
 
-def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, residual=None):
+@dataclass
+class ImageRows:
+    """Only first-layer RMSNorm, QKV and Z depend on the image rows alone here."""
+    left: object
+    current: object = None
+    offset: int = 0
+    previous: tuple | None = None
+    suffix: tuple | None = None
+
+    def begin(self, layer, h):
+        from sash.apple_affine import _dense, _prefill
+        from sash.apple_dense import _linear_output, _pack_input
+
+        gdn = layer.linear_attn
+        norm = layer.input_layernorm
+        rows = h.shape[1]
+        self.previous = self.suffix = None
+        if (gdn.training or type(norm) is not nn.RMSNorm or norm.eps != 1e-6
+                or norm.weight.shape != (4096,) or norm.weight.dtype != mx.bfloat16
+                or not _dense(gdn.in_proj_qkv, 4096, 8192)
+                or not _dense(gdn.in_proj_z, 4096, 4096)
+                or not _prefill(h) or h.shape[-1] != 4096 or rows <= 880
+                or (self.current is not None and not 0 <= self.offset <= rows - 880)):
+            self.current = None
+            return norm(h)
+        self.weights = (norm.weight, gdn.in_proj_qkv.weight, gdn.in_proj_z.weight)
+        saved = self.left.projected if self.left is not None else None
+        if (saved is None or saved[0] is not self.left.features
+                or any(w is not s for w, s in zip(self.weights, saved[1], strict=True))
+                or (self.current is not None and self.offset < 880)):
+            return norm(h)
+        # Preserve the prefill K reduction even when the new suffix is
+        # only a few text rows and a regular matmul would split K.
+        self.previous = saved[2]
+        x = norm(h[:, 880:])
+        tm = 3 if rows <= 928 or 1777 <= rows <= 1792 else 4
+        tiles = (rows - 880 + 16 * tm - 1) // (16 * tm)
+        packed = _pack_input(x, tiles, tm)
+        mixed = _linear_output(packed, gdn.in_proj_qkv.weight, x, 64)
+        self.suffix = x, mixed
+        return mx.concatenate((self.previous[0], x), axis=1)
+
+    def finish(self, inputs, mixed, z):
+        if self.current is not None:
+            start = self.offset
+            if self.previous is not None:
+                inputs, mixed = self.suffix
+                start -= 880
+            # Keep views into just the fresh suffix on a cache hit.
+            values = tuple(t[:, start:start + 880] for t in (inputs, mixed, z))
+            self.current.projected = self.current.features, self.weights, values
+        if self.previous is not None:
+            return mx.concatenate((self.previous[2], z), axis=1)
+        return z
+
+
+def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, residual=None, panel=None, image=None):
     gdn = layer.linear_attn
     B, S, _ = inputs.shape
     dense = lut is not None and record is None and S >= 768 and type(gdn.in_proj_qkv) is nn.Linear
-    if dense or residual is not None:
+    if image is not None and image.previous is not None:
+        mixed_qkv = mx.concatenate((image.previous[1], image.suffix[1]), axis=1)
+    elif panel is not None:
+        from sash.apple_dense import dense_gdn_qkv
+
+        mixed_qkv, b, a = dense_gdn_qkv(gdn, inputs, panel)
+    elif dense or residual is not None:
         from sash.apple_affine import project_query
 
         mixed_qkv = project_query(gdn.in_proj_qkv, inputs)
@@ -109,7 +171,8 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
     combined = packed and record is None and S >= 768 and not gdn.training
     if not combined:
         z = gdn.in_proj_z(inputs).reshape(B, S, -1, gdn.head_v_dim)
-    b, a = _split_gates(gdn, inputs) if split_gates else gdn._project_gates(inputs)
+    if panel is None:
+        b, a = _split_gates(gdn, inputs) if split_gates else gdn._project_gates(inputs)
     width = gdn.conv_kernel_size - 1
     conv_state = cache[0]
     if conv_state is None:
@@ -146,7 +209,10 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
     elif combined:
         from sash.apple_gdn import paired_z
 
-        out, final, z = paired_z(gdn, inputs, q, k, v, a, b, state)
+        offset = 880 if image is not None and image.previous is not None else 0
+        out, final, z = paired_z(gdn, inputs, q, k, v, a, b, state, z_start=offset)
+        if image is not None:
+            z = image.finish(inputs, mixed_qkv, z)
     else:
         tail = (q, k, v, a, b)
         update = gated_delta_update
@@ -188,7 +254,7 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *, 
     return gdn.out_proj(out)
 
 
-def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None):
+def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None, image=None):
     layers = model.execution_layers
     qwen._set_qwen3_5_decode_left_padding(cache, layers, None)
     mask = qwen._create_qwen3_5_attention_mask(h, cache[model.fa_idx])
@@ -201,17 +267,26 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
         rotary = (isinstance(mask, str) and mask == "causal"
                   and positions.shape == (3, 1, h.shape[1]) and positions.dtype == mx.int32)
         project_add = _prefill(h) and _affine(layers[0].linear_attn.out_proj, 4096, 4096)
-        inputs = layers[0].input_layernorm(h)
+        pack_inputs = _prefill(h) and type(layers[0].mlp.gate_proj) is nn.Linear
+        if pack_inputs:
+            from sash.apple_dense import dense_input
     for i, (layer, entry) in enumerate(zip(layers, cache, strict=True)):
         if prefill:
+            rows = image if i == 0 else None
+            if rows is not None:
+                inputs, panel = rows.begin(layer, h), None
+            elif pack_inputs:
+                inputs, panel = dense_input(layer, h)
+            else:
+                inputs, panel = layer.input_layernorm(h), None
             # Round each projected value to BF16 before adding the residual.
             residual = h if project_add and (layer.is_linear or rotary) else None
             if layer.is_linear:
                 out = _linear_attention(layer, inputs, entry, record, i, lut,
-                                        merged_layout == "affine8", residual=residual)
+                                        merged_layout == "affine8", residual=residual, panel=panel, image=rows)
             elif rotary:
                 out = attention(layer.self_attn, inputs, entry, positions, mask, residual=residual,
-                                split_kv=merged_layout == "bf16")
+                                split_kv=merged_layout == "bf16", packed=panel)
             else:
                 out = layer.self_attn(inputs, mask=mask, cache=entry, position_ids=positions)
             packed_output = None
@@ -227,8 +302,6 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
                 else:
                     h, inputs = out, layer.post_attention_layernorm(out)
                 h = prefill_mlp(layer.mlp, inputs, lut, h)
-            next_norm = layers[i + 1].input_layernorm if i + 1 < len(layers) else model.norm
-            inputs = next_norm(h)
         elif layer.is_linear:
             h = h + _linear_attention(layer, layer.input_layernorm(h), entry, record, i, lut, False)
             h = h + layer.mlp(layer.post_attention_layernorm(h))
@@ -240,7 +313,7 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
             h = layer(h, mask=mask, cache=entry, position_ids=positions)
         if i % 8 == 2:
             mx.async_eval(h)
-    return inputs if prefill else model.norm(h)
+    return model.norm(h)
 
 
 def verify(model, ids, positions, cache):
@@ -287,14 +360,14 @@ def _supported(model, cache):
     return True
 
 
-def prefill(model, ids, embeddings, positions, cache, *, merged_layout=None):
+def prefill(model, ids, embeddings, positions, cache, *, merged_layout=None, image=None):
     """Use packed convolution only on the validated unpadded M5 layout."""
     if ids.shape[0] == 1 and ids.shape[1] >= 128 and _supported(model, cache):
         h = model.embed_tokens(ids) if embeddings is None else embeddings
         if h.dtype == mx.bfloat16 and h.shape == (1, ids.shape[1], 4096):
             from sash.apple_gdn import silu_table
 
-            return _forward(model, h, positions, cache, lut=silu_table(), merged_layout=merged_layout)
+            return _forward(model, h, positions, cache, lut=silu_table(), merged_layout=merged_layout, image=image)
     return model(ids, inputs_embeds=embeddings, position_ids=positions, cache=cache)
 
 

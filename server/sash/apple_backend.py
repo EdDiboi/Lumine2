@@ -154,6 +154,7 @@ class _Observation:
     serial: int
     features: object
     grid: tuple[int, int, int]
+    projected: object = None
 
 
 @dataclass
@@ -239,7 +240,21 @@ def _image_positions(token_ids, observations, config):
 
 def _branch_entry(entry, pending, *, capacity=0):
     from mlx_vlm.apc_adapters import clone_cache_entry
-    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.cache import ArraysCache, KVCache
+
+    if capacity and type(entry) is KVCache and 0 < entry.offset < capacity:
+        # A staged branch needs an independent buffer with a zero tail.
+        # Pad the live prefix directly. Cloning it before growing the
+        # allocation would copy the entire system prompt twice.
+        import mlx.core as mx
+
+        branch = KVCache()
+        step = branch.step
+        length = ((capacity + step - 1) // step) * step
+        widths = [(0, 0), (0, 0), (0, length - entry.offset), (0, 0)]
+        branch.keys, branch.values = (mx.pad(x, widths) for x in entry.state)
+        branch.offset = entry.offset
+        return branch
 
     if (type(entry) is ArraysCache and not getattr(entry, "is_speculating", True)
             and entry.left_padding is None and entry.lengths is None):
@@ -437,7 +452,11 @@ class AppleBackend:
             if previous.features.shape[0] + max_tokens > self.max_len:
                 raise InputBudgetError("Current image and output budget exceed the MLX context limit")
             self._serial += 1
-            return _Observation(self._serial, previous.features, previous.grid)
+            # Refresh the serial and retain only the latest image projections.
+            # They are checked against the feature and weight objects on use.
+            self._last_image = _Observation(self._serial, previous.features, previous.grid,
+                                            previous.projected)
+            return self._last_image
         tower = self.model.vision_tower
         resize_rgb = getattr(self, "_resize_rgb720", None)
         if (resize_rgb is not None and rgb is not None and rgb[0] == (1280, 720)
@@ -492,7 +511,7 @@ class AppleBackend:
             raise ValueError("Prompt and observation counts differ")
         return ids, starts, observations
 
-    def _prefill(self, ids, embeddings, positions, cache, start, stop, *, need_hidden=True):
+    def _prefill(self, ids, embeddings, positions, cache, start, stop, *, need_hidden=True, image=None):
         """Bound transient language activations on a cold or sliding prefix."""
         # Keep the original reduction shapes for the narrow projections
         # that change arithmetic on a merged two-image slide. The 8-bit
@@ -513,7 +532,8 @@ class AppleBackend:
             coords = self.mx.contiguous(positions[..., left:right])
             if getattr(self, "_replay", None) and right - left >= 128 and len(cache) == 32:
                 hidden = self._replay.prefill(self.lm.model, chunk, inputs, coords, cache,
-                                              merged_layout=layout if merge else None)
+                                              merged_layout=layout if merge else None,
+                                              image=image if left == 0 and right == stop else None)
             else:
                 hidden = self.lm.model(chunk, inputs_embeds=inputs, position_ids=coords, cache=cache)
             # MLX builds a lazy graph. The cache contains all dependencies for
@@ -871,7 +891,9 @@ class AppleBackend:
         tail = self.lm.model.embed_tokens(ids[:, 880:])
         embeddings = mx.concatenate([retained.features[None], tail], axis=1)
         positions = mx.array(layout[0][..., first:end])
-        self._prefill(ids, embeddings, positions, cache, 0, end - first, need_hidden=False)
+        image = (self._replay.ImageRows(retained) if self._slide_layout == "bf16"
+                 and retained.projected is not None and hasattr(self._replay, "ImageRows") else None)
+        self._prefill(ids, embeddings, positions, cache, 0, end - first, need_hidden=False, image=image)
         following = int(layout[0][0, 0, end - 1]) + 1
         prefix = _Prefix(token_ids[:end], (retained.serial,), cache, following)
         self._prepared = _Prepared(prefix, retained.grid, len(token_ids),
@@ -969,8 +991,17 @@ class AppleBackend:
             hidden = self._prefill(ids[:, start:], embeddings, positions, cache, boundary, stop,
                                    need_hidden=need_hidden)
         else:
+            image = None
+            if (action_only and getattr(self, "_slide_layout", None) == "bf16"
+                    and hasattr(self._replay, "ImageRows")
+                    and self.prefill_chunk == 1024 and self.history.history_frames == 2
+                    and len(observations) == 2 and not self.history._episodes
+                    and all(o.grid == (1, 44, 80) and o.features.shape == (880, 4096) for o in observations)
+                    and 0 <= starts[1] - start <= stop - 880):
+                left = observations[0] if start == starts[0] else None
+                image = self._replay.ImageRows(left, observations[1], starts[1] - start)
             hidden = self._prefill(ids[:, start:], embeddings, positions, cache, 0, stop,
-                                   need_hidden=need_hidden)
+                                   need_hidden=need_hidden, image=image)
         return cache, cached_tokens, next_position, hidden, start, prepared, retained
 
     def generate(self, system, frame, max_tokens, *, action_only=True, force_thought=False,

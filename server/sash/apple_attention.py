@@ -81,12 +81,12 @@ def _dense_kv(proj, x):
     return mx.concatenate((proj(x[:, :1024]), proj(x[:, 1024:])), axis=1)
 
 
-def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False):
+def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False, packed=None):
     from sash.apple_affine import project_query
     from sash.apple_dense import dense_project, dense_qkv
 
     n = x.shape[1]
-    projected = dense_qkv(attn, x, split_kv) if residual is None else None
+    projected = dense_qkv(attn, x, split_kv, packed=packed) if residual is None else None
     if projected is None:
         qg = project_query(attn.q_proj, x)
         if split_kv:
