@@ -71,6 +71,12 @@ class PairedZTests(unittest.TestCase):
             previous = current
 
     def test_split_update_bitwise(self):
+        self._check_split_update(False)
+
+    def test_affine_split_update_bitwise(self):
+        self._check_split_update(True)
+
+    def _check_split_update(self, affine):
         import mlx.core as mx
         import mlx.nn as nn
 
@@ -94,6 +100,11 @@ class PairedZTests(unittest.TestCase):
         layer.eval()
         gdn = layer.linear_attn
         gdn.norm.weight = mx.random.normal((128,), dtype=mx.bfloat16)
+        if affine:
+            for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
+                linear = getattr(gdn, name)
+                setattr(gdn, name, nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8))
+            layer.eval()
         mx.eval(layer.parameters())
         lut = apple_gdn.silu_table()
         history = mx.random.normal((1, 3, 8192), dtype=mx.bfloat16)
@@ -105,9 +116,12 @@ class PairedZTests(unittest.TestCase):
             bits = mx.uint32 if ref.dtype == mx.float32 else mx.uint16
             self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
 
-        for rows in (895, 896, 1791, 1798):
-            x, panel = dense_input(layer, mx.random.normal((1, rows, 4096), dtype=mx.bfloat16))
-            self.assertIsNotNone(panel)
+        lengths = (895, 896, 897, 902, 1791, 1798) if affine else (895, 896, 1791, 1798)
+        for rows in lengths:
+            h = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
+            x, panel = dense_input(layer, h)
+            self.assertEqual(panel is None, affine)
+            residual = h if affine else None
 
             # Preserve the reference's 1024-row chunking, including the two thin gates.
             def project(proj, inputs=x):
@@ -136,7 +150,7 @@ class PairedZTests(unittest.TestCase):
                     with (patch.object(apple_gdn, "_conv_heads", wraps=apple_gdn._conv_heads) as heads,
                           patch.object(apple_gdn, "split_update", side_effect=inspect) as update):
                         projected = apple_replay._linear_attention(
-                            layer, x, cache, None, 0, lut, rows > 1024, panel=panel)
+                            layer, x, cache, None, 0, lut, rows > 1024, panel=panel, residual=residual)
                     update.assert_called_once()
                     # Inspect every projected row before convolution discards the raw channels.
                     left, right = (call.args[1] for call in heads.call_args_list)
@@ -145,7 +159,22 @@ class PairedZTests(unittest.TestCase):
                     check("QKV right", right, mx.concatenate((q1, k1, v1), axis=-1))
                     check("history", cache[0], src[:, -3:])
                     check("state", cache[1], final)
-                    check("output", projected, project(gdn.out_proj, gdn.norm(y, z).reshape(x.shape)))
+                    ref = project(gdn.out_proj, gdn.norm(y, z).reshape(x.shape))
+                    check("output", projected, h + ref if affine else ref)
+
+        if affine:
+            # The packed right half depends on all three quantized arrays.
+            previous = apple_gdn._packed_z(gdn.in_proj_qkv)
+            gdn.in_proj_qkv.scales = mx.array(gdn.in_proj_qkv.scales)
+            self.assertIsNot(previous, apple_gdn._packed_z(gdn.in_proj_qkv))
+            self.assertNotIn("_prefill_z_tiles", gdn.in_proj_qkv.parameters())
+            for n in (894, 903):
+                x = mx.zeros((1, n, 4096), dtype=mx.bfloat16)
+                with patch.object(apple_gdn, "split_update", wraps=split_update) as update:
+                    apple_replay._linear_attention(layer, x, [history, state], None, 0, lut,
+                                                    False, residual=x)
+                    update.assert_not_called()
+            return
 
         # A broadcastable parameter bypasses the split. Preserve the ordinary
         # long-window projection schedule when that optimization is inactive.

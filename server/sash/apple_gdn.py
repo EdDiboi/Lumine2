@@ -222,15 +222,17 @@ def restore_state(k, v, g, beta, state, keep):
 # in RMSNorm and keep SiLU and its final multiplication in FP32.
 _gated_norm = mx.fast.metal_kernel(
     name="lumine_gdn_gated_norm",
-    input_names=["x", "z", "weight"],
+    input_names=["x", "right", "z", "weight"],
     output_names=["out"],
     source="""
     uint lane = thread_index_in_simdgroup;
     uint base = thread_position_in_grid.x * 4;
+    uint index = SPLIT ? (base / 4096) * 2048 + base % 2048 : base;
+    auto data = SPLIT && (base & 2048u) ? right : x;
     float acc = 0.0f;
     float value[4];
     for (uint j = 0; j < 4; ++j) {
-        value[j] = float(x[base + j]);
+        value[j] = float(data[index + j]);
         acc += value[j] * value[j];
     }
     float rstd = metal::precise::rsqrt(simd_sum(acc) / 128.0f + 1.e-6f);
@@ -244,11 +246,12 @@ _gated_norm = mx.fast.metal_kernel(
     """)
 
 
-def gated_norm(x, z, weight):
+def gated_norm(x, z, weight, *, right=None):
     return _gated_norm(
-        inputs=[x, z, weight],
-        grid=(x.size // 4, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[x.shape], output_dtypes=[mx.bfloat16],
+        inputs=[x, x if right is None else right, z, weight],
+        template=[("SPLIT", right is not None)],
+        grid=(z.size // 4, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[z.shape], output_dtypes=[mx.bfloat16],
     )[0]
 
 
@@ -372,6 +375,9 @@ _pack_z = mx.fast.metal_kernel(
     source=_z_coordinates + """
     uint i = thread_position_in_grid.x;
     uint row = (i / (256 * 4 * 32)) * 64 + (i / 32 % 4) * 16 + r;
+    // For QKV retain only Q1, K1 and V1. Z uses all 4096 rows.
+    if (w_shape[0] == 8192)
+        row += row < 1024 ? 1024 : (row < 2048 ? 2048 : 4096);
     uint col = (i / (4 * 32) % 256) * 16 + c;
     for (uint h = 0; h < 2; ++h) {
         uint off = (row + 8 * h) * 4096 + col;
@@ -416,7 +422,7 @@ def _paired_z_kernel():
     constexpr uint first = STAGE == 2 ? 16 : 0;
     constexpr uint heads = STAGE ? 16 : 32;
     constexpr uint shift = STAGE ? 128 : 64;
-    if constexpr (DENSE_Z) {
+    if constexpr (DENSE_Z || STAGE) {
         gid = gid < shift ? gid + threadgroups_per_grid.x - shift : gid - shift;
     }
     constexpr uint nrec = STAGE ? 4 : 2;
@@ -434,8 +440,8 @@ def _paired_z_kernel():
     }
     uint tr = tile % 4 + tile / 256 * 4, tc = tile / 4 % 64;
     uint full = T / 128;
-    if constexpr (DENSE_Z) {
-        // Reuse each 64-row slice of the unmodified weight across token tiles.
+    if constexpr (DENSE_Z || STAGE) {
+        // Reuse each 64-row slice of the weight across token tiles.
         uint row_tiles = (T + 31) / 32;
         tr = tile % row_tiles;
         tc = tile / row_tiles;
@@ -533,12 +539,19 @@ def paired_z(gdn, x, q, k, v, a, b, state, *, z_start=0):
     )
 
 
-def split_update(gdn, x, panel, initial, prev, lut):
+def split_update(gdn, x, panel, initial, prev, lut, gates=None):
     """Project QKV in two independent head groups and overlap both updates."""
-    from sash.apple_dense import dense_gdn_qkv
-
     length = x.shape[1]
-    src, b, a = dense_gdn_qkv(gdn, x, panel, half=True)
+    dense = panel is not None
+    if dense:
+        from sash.apple_dense import dense_gdn_qkv
+
+        src, b, a = dense_gdn_qkv(gdn, x, panel, half=True)
+    else:
+        from sash.apple_affine import first_qkv
+
+        src = first_qkv(gdn.in_proj_qkv, x)
+        b, a = gdn._project_gates(x) if gates is None else gates
     g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
     if initial is None:
         initial = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
@@ -550,8 +563,8 @@ def split_update(gdn, x, panel, initial, prev, lut):
     def stage(which, rows, projection):
         q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
         return _paired_z_kernel()(
-            inputs=[x, projection.weight, q, k, v, g, beta, initial],
-            template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", which)],
+            inputs=[x, projection.weight if dense else _packed_z(projection), q, k, v, g, beta, initial],
+            template=[("DENSE_Z", dense), ("Z_START", 0), ("STAGE", which)],
             grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[v.shape, (1, 16, 128, 128), x.shape],
             output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],

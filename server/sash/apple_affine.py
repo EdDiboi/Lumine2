@@ -114,6 +114,11 @@ _linear_body = """    int kdim=x_shape[2], rows=x_shape[1], n=w_shape[0];
     uint r=((lane>>2)&4) | ((lane>>1)&3);
     uint c=(((lane>>2)&2) | (lane&1))*4;
     uint filter=col+sg*16+lane/2;
+#ifdef GDN_FIRST
+    // Read Q0, K0 and V0 directly from the original affine groups.
+    n=4096;
+    filter+=min(col/1024,2u)*1024;
+#endif
     auto weights=w+filter*(kdim/4)+(lane&1)*8;
     auto scales=s+filter*(kdim/64);
     auto offsets=bias+filter*(kdim/64);
@@ -371,6 +376,15 @@ _tail_out_kernel = mx.fast.metal_kernel(
 )
 
 
+_first_qkv_kernel = mx.fast.metal_kernel(
+    name="prefill_affine_first_qkv",
+    input_names=["x", "w", "s", "bias"],
+    output_names=["y"],
+    header=_header,
+    source="#define GDN_FIRST\n" + _prefix + _linear_flat + _matmul + _query,
+)
+
+
 _tail_query_kernel = mx.fast.metal_kernel(
     name="prefill_affine_tail_query",
     input_names=["x", "w", "s", "bias"],
@@ -406,6 +420,15 @@ def _prefill(x):
 
 def _weights(proj):
     return [proj.weight, proj.scales, proj.biases]
+
+
+def first_qkv(proj, x):
+    """Project the first sixteen value heads and their query and key heads."""
+    return _first_qkv_kernel(
+        inputs=[x, *_weights(proj)],
+        grid=(128 * 64 * ((x.shape[1] + 63) // 64), 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[x.shape], output_dtypes=[mx.bfloat16],
+    )[0]
 
 
 def project_query(proj, x):

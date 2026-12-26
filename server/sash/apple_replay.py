@@ -191,6 +191,19 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
         if _dense(gdn.in_proj_z, 4096, 4096):
             (out, right), final, z, cache[0] = split_update(gdn, inputs, panel, cache[1], cache[0], lut)
             return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, True, True, right=right)
+    if (residual is not None and panel is None and record is None and lut is not None
+            and image is None and input_projections is None and not gdn.training
+            and B == 1 and inputs.dtype == mx.bfloat16 and inputs.shape[2] == 4096
+            and (895 <= S <= 902 or 1791 <= S <= 1798)
+            and gdn.A_log.shape == gdn.dt_bias.shape == (32,)):
+        from sash.apple_affine import _affine
+        from sash.apple_gdn import split_update
+
+        if (_affine(gdn.in_proj_qkv, 4096, 8192) and _affine(gdn.in_proj_z, 4096, 4096)
+                and _affine(gdn.in_proj_b, 4096, 32) and _affine(gdn.in_proj_a, 4096, 32)):
+            gates = _split_gates(gdn, inputs) if split_gates else None
+            (out, right), final, z, cache[0] = split_update(gdn, inputs, None, cache[1], cache[0], lut, gates)
+            return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, False, True, right=right)
     if input_projections is not None:
         mixed_qkv, z = input_projections
     elif image is not None and image.previous is not None:
@@ -287,13 +300,13 @@ def _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, dense,
         projected = dense_gated_project(gdn.out_proj, out, z, gdn.norm.weight, right=right)
         if projected is not None:
             return projected
-    if right is not None:
-        out = mx.concatenate((out, right), axis=2)
     if fast:
         from sash.apple_gdn import gated_norm
 
-        out = gated_norm(out, z, gdn.norm.weight)
+        out = gated_norm(out, z, gdn.norm.weight, right=right)
     else:
+        if right is not None:
+            out = mx.concatenate((out, right), axis=2)
         out = gdn.norm(out, z)
     out = out.reshape(B, S, -1)
     if paired:
