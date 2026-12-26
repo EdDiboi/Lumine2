@@ -193,33 +193,27 @@ class JointVerifierTests(unittest.TestCase):
                         self.assertEqual(got.dtype, ref.dtype)
                         self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item())
 
-    def test_marker_block_and_all_rollbacks(self):
+    def _joint_fixture(self):
         import mlx.core as mx
         from mlx_vlm.models.cache import ArraysCache, KVCache
-        from mlx_vlm.models.qwen3_5.language import Qwen3_5DecoderLayer
-        from sash import apple_replay, apple_sdpa
-        from sash.apple_backend import _branch_cache
-        from sash.apple_gdn import silu_table
-        from sash.apple_joint import verify_after_marker
+        from mlx_vlm.models.qwen3_5.language import Qwen3_5Model
+        from sash import apple_sdpa
 
         if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
             self.skipTest("requires supported M5 attention")
         mx.random.seed(731)
         cfg = SimpleNamespace(
-            hidden_size=4096, intermediate_size=12288, full_attention_interval=4,
+            hidden_size=4096, intermediate_size=12288, full_attention_interval=2,
+            num_hidden_layers=2, vocab_size=18,
             linear_num_value_heads=32, linear_num_key_heads=16, linear_key_head_dim=128,
             linear_value_head_dim=128, linear_conv_kernel_dim=4, rms_norm_eps=1e-6,
             num_attention_heads=16, num_key_value_heads=4, head_dim=256, attention_bias=False,
             max_position_embeddings=262144, rope_parameters=dict(
                 partial_rotary_factor=0.25, rope_theta=10_000_000, mrope_section=[11, 11, 10]))
-        layers = [Qwen3_5DecoderLayer(cfg, index) for index in (0, 3)]
-        for layer in layers:
-            layer.set_dtype(mx.bfloat16)
-            layer.eval()
-            mx.eval(layer.parameters())
-        table = mx.random.normal((18, 4096), dtype=mx.bfloat16)
-        model = SimpleNamespace(execution_layers=layers, fa_idx=1, norm=layers[0].input_layernorm,
-                                embed_tokens=lambda ids: table[ids])
+        model = Qwen3_5Model(cfg)
+        model.set_dtype(mx.bfloat16)
+        model.eval()
+        mx.eval(model.parameters())
         cache = [ArraysCache(2), KVCache()]
         cache[0][0] = mx.random.normal((1, 3, 8192), dtype=mx.bfloat16)
         cache[0][1] = mx.random.normal((1, 32, 128, 128))
@@ -236,6 +230,84 @@ class JointVerifierTests(unittest.TestCase):
                 for u, v in zip(x.state, y.state, strict=True):
                     equal(u, v)
 
+        return model, cache, equal, same
+
+    def test_predicted_rejection_then_compact_forward(self):
+        import mlx.core as mx
+        from sash import apple_compact, apple_joint, apple_replay
+        from sash.apple_backend import _branch_cache
+
+        if mx.default_device() != mx.gpu or not apple_compact._supported():
+            self.skipTest("requires supported M5 Max compact decode")
+        model, initial, equal, same = self._joint_fixture()
+        # Give the two special tokens distinct rows in the small embedding table.
+        start, end = st.ACTION_START_ID, st.ACTION_END_ID
+        embed = model.embed_tokens
+        model.embed_tokens = lambda ids: embed(mx.where(ids == start, 16, mx.where(ids == end, 17, ids)))
+        block = [*range(1, 12), end]
+        retry = [9, 10, 11, end]
+        b = AppleBackend.__new__(AppleBackend)
+        b.mx, b.lm, b._replay = mx, SimpleNamespace(model=model), apple_replay
+        b.history, b.prefill_chunk = SimpleNamespace(history_frames=2), 1024
+        b._slide_layout, b.draft_tokens, b.sampling = "bf16", 16, sampling_settings(seed=42)
+        b._recent_replies = deque([[start, *block]])
+        b.grammar = SimpleNamespace(token_ids=block, initial_state=0, thought_state=-1,
+                                    next_state=lambda state, token: state + 1)
+        b._column = {token: i for i, token in enumerate(block)}
+        b._costs_host = np.zeros((32, len(block)), dtype=np.int32)
+
+        def run(compact):
+            cache = _branch_cache(mx, initial)
+            b._joint_weights_supported = b._compact_decode = compact
+            b._rng = np.random.default_rng(b.sampling["seed"])
+            outputs = []
+
+            def logits(hidden):
+                # The real sampler accepts 2, rejects a 50% chance of 3, then draws
+                # 9. The real suffix search now finds the final four rows of block.
+                outputs.append(hidden)
+                n = hidden.shape[1]
+                targets = {1: [1], 12: [2, 3], 4: retry[1:]}[n]
+                rows = np.full((1, n, len(block)), -np.inf, dtype=np.float32)
+                for i, token in enumerate(targets):
+                    rows[0, i, b._column[token]] = 0
+                if n == 12:
+                    rows[0, 1, b._column[9]] = 0
+                return mx.array(rows)
+
+            b._compact_logits = logits
+            # The fixture contains one GDN layer and one attention layer.
+            with (patch.object(apple_replay, "_supported", return_value=True),
+                  patch.object(apple_joint, "verify_after_marker", wraps=apple_joint.verify_after_marker) as joint,
+                  patch.object(apple_replay, "compact_forward", wraps=apple_replay.compact_forward) as short,
+                  patch.object(apple_replay, "rollback", wraps=apple_replay.rollback) as rollback,
+                  patch.object(b, "_score_block", wraps=b._score_block) as score):
+                tokens = b._decode(None, cache, 619, 32, action_only=True, force_thought=False)
+            self.assertEqual(tokens, [start, 1, 2, *retry])
+            self.assertEqual([c.args[0] for c in score.call_args_list], [retry] if compact else [block, retry])
+            self.assertEqual([(c.args[1].length, c.args[2]) for c in rollback.call_args_list], [(12, 2), (4, 3)])
+            self.assertEqual((joint.call_count, short.call_count), (int(compact), int(compact)))
+            if compact:
+                self.assertTrue(joint.call_args.kwargs["compact"])
+                self.assertEqual(short.call_args.args[1].tolist(), [retry])
+            return cache, outputs, b._rng.bit_generator.state, b.last_draft_stats
+
+        ref, expected, *state = run(False)
+        result, actual, *updated = run(True)
+        self.assertEqual(state, updated)
+        for x, y in zip(expected, actual, strict=True):
+            equal(x, y)
+        same(ref, result)
+
+    def test_marker_block_and_all_rollbacks(self):
+        import mlx.core as mx
+        from sash import apple_replay
+        from sash.apple_backend import _branch_cache
+        from sash.apple_gdn import silu_table
+        from sash.apple_joint import verify_after_marker
+
+        model, cache, equal, same = self._joint_fixture()
+        layers = model.execution_layers
         lengths = [(n, compact) for n in range(9, 18) for compact in (False, True)]
         for n, compact in lengths:
             with self.subTest(n=n, compact=compact):
