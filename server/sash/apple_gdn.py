@@ -709,6 +709,6 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     final = mx.concatenate((f0, f1), axis=1)
     # Submit the three-row history with its layer. Otherwise its slices
     # retain both full QKV halves until the final cache evaluation.
-    if dense and image is None and length in (895, 896):
+    if dense and image is None:
         z = mx.depends([z], [tail, final])[0]
     return (y0, y1), final, z.reshape(1, length, 32, 128), tail

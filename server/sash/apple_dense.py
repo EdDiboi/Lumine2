@@ -383,6 +383,12 @@ def _panel_rows(packed, rows):
     return packed.reshape(1, -1)[:, :rows]
 
 
+def _panel_threads(rows, default):
+    # Wider groups improve throughput on the two-frame windows when other
+    # work is sharing the GPU. Each SIMD group still owns a complete tile.
+    return 256 if 895 <= rows <= 912 or 1791 <= rows <= 1808 else default
+
+
 def dense_gdn_qkv(gdn, x, packed, *, half=False):
     """Use only when dense_input has verified all three BF16 projections."""
     tiles, _, tm, _, _ = packed.shape
@@ -393,7 +399,7 @@ def dense_gdn_qkv(gdn, x, packed, *, half=False):
         inputs=[packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if rows in (895, 896) else x,
                 gdn.in_proj_b.weight, gdn.in_proj_a.weight],
         template=[("K", 4096), ("N", width), ("TM", 2 if active else tm)],
-        grid=(tiles * (width + tm * 64), 1, 1), threadgroup=(64, 1, 1),
+        grid=(tiles * (width + tm * 64), 1, 1), threadgroup=(_panel_threads(rows, 64), 1, 1),
         output_shapes=[(1, rows, width), (1, rows, 32), (1, rows, 32)], output_dtypes=[mx.bfloat16] * 3,
     )
 
@@ -529,8 +535,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     tiles = (rows + 16 * tm - 1) // (16 * tm)
     gate_tm = 2 if tm == 4 and (880 <= rows <= 896 or 1280 <= rows < 1536) else tm
     partial_gate = 897 <= rows <= 912 or 1793 <= rows <= 1808
-    gate_threads = 64 if partial_gate or (gate_tm == 4 and rows <= 1024) else 128
-    down_threads = 128 if tm == 4 and rows > 1024 else 64
+    gate_threads = _panel_threads(rows, 64 if gate_tm == 4 and rows <= 1024 else 128)
+    down_threads = _panel_threads(rows, 128 if tm == 4 and rows > 1024 else 64)
     if norm is None:
         packed = _pack_input(x, tiles, tm)
     else:
@@ -569,7 +575,7 @@ def dense_qkv(attn, x, split_kv, *, packed=None):
     tiles = (rows + 16 * tm - 1) // (16 * tm)
     if packed is None:
         packed = _pack_input(x, tiles, tm)
-    threads = 128 if rows > 1024 else 64
+    threads = _panel_threads(rows, 128 if rows > 1024 else 64)
     if rows in (895, 896):
         x = _panel_rows(packed, rows)
     # Native Q is faster for full 64-row tiles on the long window.
@@ -649,7 +655,7 @@ def dense_gated_project(proj, x, z, weight, *, right=None):
         output_shapes=[(tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16],
     )[0]
     # At K=4096 the source supplies only src_shape[1], the row count.
-    return _linear_output(packed, proj.weight, x, 128 if rows > 1024 else 64)
+    return _linear_output(packed, proj.weight, x, _panel_threads(rows, 128 if rows > 1024 else 64))
 
 
 def _projection_layout(proj, rows, width):
