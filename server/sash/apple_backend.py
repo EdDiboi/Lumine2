@@ -361,6 +361,7 @@ class AppleBackend:
         self.tokenizer = processor.tokenizer
         st.validate(self.tokenizer)
         pieces, reserved, markers, digest = tokenizer_token_bytes(self.tokenizer)
+        self._action_sep = markers[st.ACTION_SEP]
         self.grammar = compile_token_table(ActionDFA(ALLOWED_KEYS), pieces, reserved, markers,
                                            model.config.text_config.vocab_size, digest)
         self.history = AppleHistory(history_frames, reasoning_history_rounds, history_trim=history_trim,
@@ -687,7 +688,8 @@ class AppleBackend:
                         has_thought_text = bool(content.replace("\ufffd", "").strip())
             elif self.draft_tokens and st.ACTION_START_ID in tokens:
                 # The action body cannot contain a thought, so it can be verified in blocks.
-                return self._decode_action(hidden, cache, next_position, budget, tokens, state, static)
+                return self._decode_action(hidden, cache, next_position, budget, tokens, state, static,
+                                           action_only=action_only)
             else:
                 logits = self._compact_logits(hidden)
                 # Apply the remaining output budget before the nucleus cutoff.
@@ -767,6 +769,41 @@ class AppleBackend:
                         return draft
         return []
 
+    def _predict_followup(self, tokens, state, remaining, block):
+        """Predict a retained prefix and next draft if the last key slot repeats."""
+        sep = self._action_sep
+        starts = [i for i, token in enumerate(tokens) if token == sep]
+        if not 2 <= len(starts) <= 6:
+            return None
+        previous, current = starts[-2:]
+        slot, partial = tokens[previous + 1:current], tokens[current + 1:]
+        if slot[:len(partial)] != partial:
+            return None
+        expected = slot[len(partial):] + ([sep] + slot) * (6 - len(starts))
+        if len(expected) >= remaining:  # Reserve the end marker.
+            return None
+
+        accepted = 0
+        for token, wanted in zip(block[1:], expected):
+            if token != wanted:
+                break
+            state = self.grammar.next_state(state, token)
+            accepted += 1
+        if accepted == len(expected):
+            return None
+        pending = expected[accepted]
+        keep = accepted + 1
+        left = remaining - keep
+        column = self._column.get(pending)
+        after = self.grammar.next_state(state, pending)
+        if column is None or after < 0 or self._costs_host[state][column] > left:
+            return None
+        draft = self._draft(tokens + expected[:keep], after, left)
+        # Only 2+2, 2+3 and 3+2 share the short projection layout.
+        if not draft or len(block) + 1 + len(draft) > 5:
+            return None
+        return keep, (pending, *draft)
+
     def _predict_first_block(self, budget):
         """Predict a likely first block. Sampling and the actual draft remain authoritative."""
         if (getattr(self, "_slide_layout", None) not in ("bf16", "affine8")
@@ -819,7 +856,8 @@ class AppleBackend:
         mx.eval(logits, [entry.state for entry in cache])
         return np.array(logits), transaction
 
-    def _decode_action(self, hidden, cache, next_position, budget, tokens, state, static=None, *, predict=None):
+    def _decode_action(self, hidden, cache, next_position, budget, tokens, state, static=None, *,
+                       predict=None, action_only=True):
         """Sample the action body, verifying copied draft blocks in one forward pass each."""
         from mlx_vlm.speculative.cache_state import rollback_speculative_cache
 
@@ -848,6 +886,11 @@ class AppleBackend:
                 static.cache = _branch_cache(mx, cache)
                 static.marker = rows
         _, column = _verify_draft(rows, [], distribution(rows, [state], len(tokens)), self._rng)
+        followup = (action_only and static is None and tokens == [st.ACTION_START_ID]
+                    and getattr(self, "_compact_decode", False) and self._slide_layout == "bf16"
+                    and getattr(self, "_action_sep", None) is not None
+                    and temperature <= 1 and top_p <= 0.99)
+        child = None
         drafted = accepted_total = blocks = 0
         while True:
             if column < 0:
@@ -874,10 +917,27 @@ class AppleBackend:
                 cache[:] = predicted.cache
                 rows, transaction = self._finish_block(predicted.hidden, cache, predicted.record)
                 predicted = None
+            elif child is not None and child.matches(first, block):
+                # Both the actual rollback length and the entire fresh draft agree.
+                cache[:] = child.cache
+                rows, transaction = self._finish_block(child.hidden, cache, child.record)
+                child = None
             else:
                 # Release a missed private branch before scoring its replacement.
-                predicted = None
-                rows, transaction = self._score_block(block, first, cache, replay)
+                predicted = child = None
+                paired = None
+                if followup and replay and len(block) in (2, 3):
+                    prediction = self._predict_followup(tokens, state, budget - len(tokens), block)
+                    if prediction is not None:
+                        from sash.apple_followup import pair
+
+                        paired = pair(self, block, first, cache, prediction)
+                if paired is None:
+                    rows, transaction = self._score_block(block, first, cache, replay)
+                else:
+                    hidden, transaction, child = paired
+                    del paired
+                    rows, transaction = self._finish_block(hidden, cache, transaction)
             walk_states = [state]
             for token in draft:
                 walk_states.append(grammar.next_state(walk_states[-1], token))

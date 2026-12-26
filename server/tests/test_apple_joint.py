@@ -299,6 +299,144 @@ class JointVerifierTests(unittest.TestCase):
             equal(x, y)
         same(ref, result)
 
+    def test_followup_requires_both_the_position_and_the_full_block(self):
+        import mlx.core as mx
+        from sash.apple_followup import Child
+
+        sep, repeated, changed, other, end = 1, 2, 3, 4, st.ACTION_END_ID
+        vocab = [sep, repeated, changed, other, end]
+        b = AppleBackend.__new__(AppleBackend)
+        b.mx, b.sampling = mx, sampling_settings()
+        b._slide_layout, b._action_sep = "bf16", sep
+        b._column = {token: i for i, token in enumerate(vocab)}
+        b._costs_host = np.zeros((15, len(vocab)), dtype=np.int32)
+        b.grammar = SimpleNamespace(token_ids=vocab, next_state=lambda state, token: state + 1)
+        b._replay = SimpleNamespace(rollback=Mock())
+        b._finish_block = lambda hidden, cache, record: (hidden, record)
+
+        def rows(*targets):
+            values = np.full((len(targets), len(vocab)), -np.inf, dtype=np.float32)
+            for i, token in enumerate(targets):
+                values[i, b._column[token]] = 0
+            return values
+
+        b._compact_logits = lambda hidden: mx.array(rows(sep))
+
+        def draft(tokens, state, left):
+            if tokens[-1] == sep:
+                return [repeated if len(tokens) == 2 else changed]
+            return [end]
+
+        b._draft = draft
+        for mode in ("repeat", "wrong position", "wrong block"):
+            def score(block, first, cache, replay):
+                if block == [sep, repeated]:
+                    return rows(repeated, sep), "initial"
+                if block == [sep, changed]:
+                    # Accept a different parent length or reject and choose another key.
+                    choice = {"repeat": repeated, "wrong position": changed, "wrong block": other}[mode]
+                    return rows(choice, repeated), "parent"
+                return rows(end, end), "ordinary"
+
+            def pair(backend, block, first, cache, prediction):
+                self.assertEqual(block, [sep, changed])
+                self.assertEqual(prediction, (1, (repeated, end)))
+                return (*score(block, first, cache, b._replay),
+                        Child(first + 1, prediction[1], [], rows(end, end), "transferred"))
+
+            reference = None
+            for enabled in (False, True):
+                b._compact_decode = enabled
+                b._rng = np.random.default_rng(56)
+                b._replay.rollback.reset_mock()
+                b._score_block = Mock(side_effect=score)
+                with patch("sash.apple_followup.pair", side_effect=pair) as run:
+                    ids = b._decode_action(None, [], 620, 64, [st.ACTION_START_ID], 0)
+                self.assertEqual(run.call_count, int(enabled))
+                actual = ids, b._rng.bit_generator.state, b.last_draft_stats
+                if not enabled:
+                    reference = actual
+                self.assertEqual(actual, reference)
+                record = "transferred" if enabled and mode == "repeat" else "ordinary"
+                b._replay.rollback.assert_called_with([], record, 1)
+
+    def test_short_pair_matches_sequential_compact_verifiers(self):
+        import mlx.core as mx
+        from mlx_vlm.models.cache import ArraysCache, KVCache
+        from sash import apple_compact, apple_replay
+        from sash.apple_followup import pair
+
+        if mx.default_device() != mx.gpu or not apple_compact._supported():
+            self.skipTest("requires supported M5 Max compact decode")
+        model, initial, equal, same = self._joint_fixture()
+        b = SimpleNamespace(mx=mx, lm=SimpleNamespace(model=model), _replay=apple_replay,
+                            history=SimpleNamespace(history_frames=2), prefill_chunk=1024,
+                            _slide_layout="bf16", _joint_weights_supported=True, _compact_decode=True)
+
+        def fork(cache):
+            # KVCache.state exposes only live rows. Keep the rejected rows and spare storage too.
+            gdn, kv = cache
+            copy = KVCache()
+            copy.keys, copy.values = mx.array(kv.keys), mx.array(kv.values)
+            copy.offset = kv.offset
+            return [ArraysCache.from_state(list(gdn.state), gdn.meta_state), copy]
+
+        def check(ref, got):
+            same(ref, got)
+            equal(ref[1].keys, got[1].keys)
+            equal(ref[1].values, got[1].values)
+
+        def forward(cache, first, block):
+            ids = mx.array([list(block)], dtype=mx.int32)
+            positions = mx.contiguous(mx.broadcast_to(mx.arange(first, first + len(block)), (3, 1, len(block))))
+            return apple_replay.compact_forward(model, ids, positions, cache)
+
+        def check_rollbacks(ref, record, got, transaction):
+            self.assertEqual(record.length, transaction.length)
+            check(ref, got)
+            for rows in range(record.length):
+                with self.subTest(retained=rows):
+                    left, right = fork(ref), fork(got)
+                    apple_replay.rollback(left, record, rows)
+                    apple_replay.rollback(right, transaction, rows)
+                    check(left, right)
+
+        # The fixture has just one layer of each kind.
+        with patch.object(apple_replay, "_supported", return_value=True):
+            untouched = fork(initial)
+            for keep, future in ((0, (4, 5)), (3, (4, 5)), (1, (4,)), (1, (4, 5, 6, 7))):
+                self.assertIsNone(pair(b, [1, 2], 620, untouched, (keep, future)))
+            with patch.object(b, "_compact_decode", False):
+                self.assertIsNone(pair(b, [1, 2], 620, untouched, (1, (4, 5))))
+            with patch.object(apple_compact, "_weight", return_value=None):
+                self.assertIsNone(pair(b, [1, 2], 620, untouched, (1, (4, 5))))
+            check(initial, untouched)
+
+            # Grow the parent, grow only the child, or leave nonzero slack after both writes.
+            for n, m, spare in ((2, 2, 0), (2, 3, 2), (3, 2, 7)):
+                block, future = [1, 2, 3][:n], (8, 9, 10)[:m]
+                seed = fork(initial)
+                seed[1].trim(spare)
+                for keep in range(1, n + 1):
+                    with self.subTest(parent=n, child=m, keep=keep):
+                        ref, got = fork(seed), fork(seed)
+                        expected, record = forward(ref, 620, block)
+                        hidden, transaction, child = pair(b, block, 620, got, (keep, future))
+                        equal(expected, hidden)
+                        check_rollbacks(ref, record, got, transaction)
+                        first = 620 + keep
+                        self.assertTrue(child.matches(first, list(future)))
+                        self.assertFalse(child.matches(first, [*future[:-1], 11]))
+                        self.assertFalse(child.matches(first, future[:-1]))
+                        for retained in range(1, n + 1):
+                            self.assertEqual(child.matches(620 + retained, list(future)), retained == keep)
+
+                        apple_replay.rollback(ref, record, keep)
+                        apple_replay.rollback(got, transaction, keep)
+                        expected, record = forward(ref, first, future)
+                        equal(expected, child.hidden)
+                        check_rollbacks(ref, record, child.cache, child.record)
+
     def test_compact_followup_and_all_rollbacks(self):
         import mlx.core as mx
         from sash import apple_replay
