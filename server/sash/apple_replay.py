@@ -129,32 +129,48 @@ class ImageRows:
     offset: int = 0
     previous: tuple | None = None
     suffix: tuple | None = None
+    affine: bool = field(init=False, default=False)
 
     def begin(self, layer, h):
-        from sash.apple_affine import _dense, _prefill
+        from sash.apple_affine import _affine, _dense, _prefill, _weights
         from sash.apple_dense import _linear_output, _pack_input
 
         gdn = layer.linear_attn
         norm = layer.input_layernorm
         rows = h.shape[1]
         self.previous = self.suffix = None
+        qkv, z = gdn.in_proj_qkv, gdn.in_proj_z
+        self.affine = (895 <= rows <= 910 or 1791 <= rows <= 1810) and (
+            _affine(qkv, 4096, 8192) and _affine(z, 4096, 4096))
         if (gdn.training or type(norm) is not nn.RMSNorm or norm.eps != 1e-6
                 or norm.weight.shape != (4096,) or norm.weight.dtype != mx.bfloat16
-                or not _dense(gdn.in_proj_qkv, 4096, 8192)
-                or not _dense(gdn.in_proj_z, 4096, 4096)
+                or not (self.affine or (_dense(qkv, 4096, 8192) and _dense(z, 4096, 4096)))
                 or not _prefill(h) or h.shape[-1] != 4096 or rows <= 880
                 or (self.current is not None and not 0 <= self.offset <= rows - 880)):
             self.current = None
             return norm(h)
-        self.weights = (norm.weight, gdn.in_proj_qkv.weight, gdn.in_proj_z.weight)
+        self.weights = ((norm.weight, *_weights(qkv), *_weights(z)) if self.affine
+                        else (norm.weight, qkv.weight, z.weight))
         saved = self.left.projected if self.left is not None else None
-        if (saved is None or saved[0] is not self.left.features
+        if (not isinstance(saved, tuple) or len(saved) != 3 or saved[0] is not self.left.features
+                or not isinstance(saved[1], tuple) or len(self.weights) != len(saved[1])
                 or any(w is not s for w, s in zip(self.weights, saved[1], strict=True))
                 or (self.current is not None and self.offset < 880)):
             return norm(h)
+        # Both recurrence stages must see a full image. A short saved
+        # projection would leave fewer rows than the kernel's input length.
+        shapes = ((1, 880, 4096),) * 3 if self.affine else (
+            (1, 880, 4096), (1, 880, 8192), (1, 880, 32, 128))
+        if (not isinstance(saved[2], tuple) or len(saved[2]) != 3
+                or any(not isinstance(t, mx.array) or t.dtype != mx.bfloat16 or t.shape != shape
+                       for t, shape in zip(saved[2], shapes, strict=True))):
+            return norm(h)
+        self.previous = saved[2]
+        if self.affine:
+            # Keep the original input and reduction shapes for both thin gates.
+            return norm(h)
         # Preserve the prefill K reduction even when the new suffix is
         # only a few text rows and a regular matmul would split K.
-        self.previous = saved[2]
         x = norm(h[:, 880:])
         tm = 3 if rows <= 928 or 1777 <= rows <= 1792 else 4
         tiles = (rows - 880 + 16 * tm - 1) // (16 * tm)
@@ -181,6 +197,8 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
                       residual=None, panel=None, image=None, input_projections=None, draft=None):
     gdn = layer.linear_attn
     B, S, _ = inputs.shape
+    if index != 0:
+        image = None
     dense = lut is not None and record is None and S >= 768 and type(gdn.in_proj_qkv) is nn.Linear
     if (panel is not None and dense and not gdn.training
             and (880 <= S <= 912 or 1280 <= S < 1536 or 1776 <= S <= 1808)
@@ -192,9 +210,12 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
             (out, right), final, z, cache[0] = split_update(gdn, inputs, panel, cache[1], cache[0], lut)
             return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, True, True, right=right)
     if (residual is not None and panel is None and record is None and lut is not None
-            and image is None and input_projections is None and not gdn.training
+            and input_projections is None and not gdn.training
             and B == 1 and inputs.dtype == mx.bfloat16 and inputs.shape[2] == 4096
-            and (895 <= S <= 902 or 1280 <= S < 1536 or 1791 <= S <= 1798)
+            and (895 <= S <= 902 or 1280 <= S < 1536 or 1791 <= S <= 1798
+                 or (image is not None and image.affine
+                     and (image.previous is not None or image.current is not None)
+                     and (903 <= S <= 910 or 1799 <= S <= 1810)))
             and gdn.A_log.shape == gdn.dt_bias.shape == (32,)):
         from sash.apple_affine import _affine
         from sash.apple_gdn import split_update
@@ -202,8 +223,11 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
         if (_affine(gdn.in_proj_qkv, 4096, 8192) and _affine(gdn.in_proj_z, 4096, 4096)
                 and _affine(gdn.in_proj_b, 4096, 32) and _affine(gdn.in_proj_a, 4096, 32)):
             gates = _split_gates(gdn, inputs) if split_gates else None
-            (out, right), final, z, cache[0] = split_update(gdn, inputs, None, cache[1], cache[0], lut, gates)
+            retained = image if image is not None and image.affine else None
+            (out, right), final, z, cache[0] = split_update(gdn, inputs, None, cache[1], cache[0], lut, gates, retained)
             return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, False, True, right=right)
+    if image is not None and image.affine:
+        image = None
     if input_projections is not None:
         mixed_qkv, z = input_projections
     elif image is not None and image.previous is not None:

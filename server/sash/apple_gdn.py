@@ -539,10 +539,12 @@ def paired_z(gdn, x, q, k, v, a, b, state, *, z_start=0):
     )
 
 
-def split_update(gdn, x, panel, initial, prev, lut, gates=None):
+def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     """Project QKV in two independent head groups and overlap both updates."""
     length = x.shape[1]
     dense = panel is not None
+    saved = image.previous if image is not None else None
+    start = 880 if saved is not None else 0
     if dense:
         from sash.apple_dense import dense_gdn_qkv
 
@@ -550,7 +552,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None):
     else:
         from sash.apple_affine import first_qkv
 
-        src = first_qkv(gdn.in_proj_qkv, x)
+        src = first_qkv(gdn.in_proj_qkv, x[:, start:] if start else x)
         b, a = gdn._project_gates(x) if gates is None else gates
     g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
     if initial is None:
@@ -558,20 +560,30 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None):
     if prev is None:
         prev = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
     weight = _conv_weight(gdn)
-    tiles = 64 * ((length + 31) // 32)
+    # The mixed kernel rotates 128 threadgroups. Even a short suffix
+    # must launch at least that many, including the 64 recurrence groups.
+    tiles = max(256, 64 * ((length - start + 31) // 32))
 
     def stage(which, rows, projection):
+        if start:
+            rows = mx.concatenate((saved[which - 1], rows), axis=1)
         q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
         return _paired_z_kernel()(
             inputs=[x, projection.weight if dense else _packed_z(projection), q, k, v, g, beta, initial],
-            template=[("DENSE_Z", dense), ("Z_START", 0), ("STAGE", which)],
+            template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which)],
             grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
-            output_shapes=[v.shape, (1, 16, 128, 128), x.shape],
+            output_shapes=[v.shape, (1, 16, 128, 128), src.shape],
             output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
         )
 
     y0, f0, other = stage(1, src, gdn.in_proj_qkv)
     y1, f1, z = stage(2, other, gdn.in_proj_z)
+    if image is not None and image.current is not None:
+        offset = image.offset - start
+        values = tuple(t[:, offset:offset + 880] for t in (src, other, z))
+        image.current.projected = image.current.features, image.weights, values
+    if start:
+        z = mx.concatenate((saved[2], z), axis=1)
     left = mx.split(src[:, -3:], [1024, 2048], axis=-1)
     right = mx.split(other[:, -3:], [1024, 2048], axis=-1)
     tail = mx.concatenate([t for pair in zip(left, right, strict=True) for t in pair], axis=-1)

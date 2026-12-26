@@ -974,7 +974,7 @@ class AppleBackend:
         tail = self.lm.model.embed_tokens(ids[:, 880:])
         embeddings = mx.concatenate([retained.features[None], tail], axis=1)
         positions = mx.array(layout[0][..., first:end])
-        image = (self._replay.ImageRows(retained) if self._slide_layout == "bf16"
+        image = (self._replay.ImageRows(retained) if self._slide_layout in ("bf16", "affine8")
                  and retained.projected is not None and hasattr(self._replay, "ImageRows") else None)
         self._prefill(ids, embeddings, positions, cache, 0, end - first, need_hidden=False, image=image)
         following = int(layout[0][0, 0, end - 1]) + 1
@@ -1075,7 +1075,7 @@ class AppleBackend:
                                    need_hidden=need_hidden)
         else:
             image = None
-            if (action_only and getattr(self, "_slide_layout", None) == "bf16"
+            if (action_only and getattr(self, "_slide_layout", None) in ("bf16", "affine8")
                     and hasattr(self._replay, "ImageRows")
                     and self.prefill_chunk == 1024 and self.history.history_frames == 2
                     and len(observations) == 2 and not self.history._episodes
