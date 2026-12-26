@@ -1,12 +1,25 @@
 """Paired BF16 M5 projection for one marker and 16 or 17 verifier rows."""
+from functools import lru_cache
+
 import mlx.core as mx
+
 from sash.apple_affine import _header
 
 
-_pair_nax = mx.fast.metal_kernel(
-    name="lumine_pair_nax", input_names=["marker", "draft", "weight"],
-    output_names=["single", "rows"], header=_header, compile_options={"math_mode": "safe"},
-    source=r"""
+@lru_cache(maxsize=2)
+def _kernel(packed):
+    header = _header
+    names = ["marker", "draft", "weight"]
+    if packed:
+        from sash.apple_compact import _unpack
+
+        header += _unpack
+        names += ["mainw", "subw"]
+    return mx.fast.metal_kernel(
+        name="lumine_pair_nax_packed" if packed else "lumine_pair_nax",
+        input_names=names, output_names=["single", "rows"],
+        header=header + f"\n#define LUMINE_PACKED {int(packed)}\n",
+        compile_options={"math_mode": "safe"}, source=r"""
     // Each SIMD group handles two K stripes 128 apart. This keeps the
     // single-row GEMV's sequential adds in one lane while the four NAX
     // verifier stripes have fully independent accumulators.
@@ -15,6 +28,9 @@ _pair_nax = mx.fast.metal_kernel(
     uint c = (((lane >> 2) & 2) | (lane & 1)) * 4;
     uint s = simdgroup_index_in_threadgroup;
     uint col = threadgroup_position_in_grid.x * 16;
+#if LUMINE_PACKED
+    bfloat4 second[4][2];
+#endif
     Acc partial[2][TM] = {};
     float sum[2][4] = {};
     #pragma clang loop unroll(disable)
@@ -30,7 +46,22 @@ _pair_nax = mx.fast.metal_kernel(
                     float4 x = float4(*(const device bfloat4*)(marker + off));
                     #pragma clang loop unroll(full)
                     for (uint h=0; h<2; ++h) {
+#if LUMINE_PACKED
+                        // Each octet holds this lane's two four-weight stripes.
+                        // Save the upper quad until its original arithmetic step.
+                        bfloat4 w;
+                        if (j == 0) {
+                            constexpr uint B = K == 12288 || N == 12288 ? 107 : 108;
+                            uint i = (col + r + 8*h)*(K/8) + (p/256)*32 + (off%128)/4;
+                            uint4 bits = unpack_octet(weight, mainw, subw, i, B);
+                            w = as_type<bfloat4>(bits.xy);
+                            second[b+t][h] = as_type<bfloat4>(bits.zw);
+                        } else {
+                            w = second[b+t][h];
+                        }
+#else
                         auto w = *(const device bfloat4*)(weight + (col + r + 8*h)*K + off);
+#endif
                         #pragma clang loop unroll(full)
                         for (uint q=0; q<4; ++q) {
                             g[t][h*4+q] = w[q];
@@ -92,11 +123,17 @@ _pair_nax = mx.fast.metal_kernel(
 """)
 
 
-def pair(marker, draft, weight):
+def pair(marker, draft, weight, packed=None):
     n, k = weight.shape
     length = draft.shape[1]
     assert length in (16, 17) and n % 16 == 0 and k % 256 == 0
-    return _pair_nax(
-        inputs=[marker, draft, weight], template=[("N", n), ("K", k), ("TM", length - 15)],
+    inputs = [marker, draft, weight]
+    if packed is not None:
+        mainw, subw = packed
+        assert mainw.shape == (n, k // 4) and subw.shape == (n, k // 8)
+        assert mainw.dtype == subw.dtype == mx.uint32
+        inputs.extend(packed)
+    return _kernel(packed is not None)(
+        inputs=inputs, template=[("N", n), ("K", k), ("TM", length - 15)],
         grid=(n*4, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[(1, 1, n), (1, length, n)], output_dtypes=[mx.bfloat16]*2)

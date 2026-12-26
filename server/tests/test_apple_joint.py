@@ -132,6 +132,38 @@ class JointVerifierTests(unittest.TestCase):
             proj.weight = storage[4:].reshape(weight.shape)
             self.assertTrue(joint_weights_supported(model))
 
+    def test_packed_joint_nax_matches_plain_with_escapes(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from sash.apple_compact import _supported, prepare
+        from sash.apple_joint_nax import pair
+
+        if mx.default_device() != mx.gpu or not _supported():
+            self.skipTest("requires supported M5 attention")
+        rng = np.random.default_rng(1403)
+        mx.random.seed(4907)
+        for n, k in ((1024, 4096), (4096, 12288)):
+            base = (107 if k == 12288 else 108) << 7
+            words = rng.integers(0, 4096, size=(n, k), dtype=np.uint16)
+            words = base + (words & 2047) + ((words & 2048) << 4)
+            # Natural sentinel, lower and upper escapes, signed zero.
+            words[0, :4] = words[0, 128:132] = base + 0x87ff
+            words[1, :4] = [base - 1, base + 2048, 0, 0x8000]
+            weight = mx.array(words).view(mx.bfloat16)
+            proj = nn.Linear(1, 1, bias=False)
+            proj.eval()
+            proj.weight = weight
+            packed = prepare(proj)
+            self.assertTrue(mx.all(packed[0][:2, 0] == 0xffffffff).item())
+            marker = mx.random.normal((1, 1, k), dtype=mx.bfloat16)
+            for length in (16, 17):
+                draft = mx.random.normal((1, length, k), dtype=mx.bfloat16)
+                with self.subTest(n=n, k=k, length=length):
+                    expected = pair(marker, draft, weight)
+                    actual = pair(marker, draft, weight, packed)
+                    for ref, got in zip(expected, actual, strict=True):
+                        self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item())
+
     def test_affine_projection_and_fallback(self):
         import mlx.core as mx
         import mlx.nn as nn

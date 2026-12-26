@@ -337,6 +337,11 @@ class AppleBackend:
                 self._slide_layout is not None and apple_draft.supported()
                 and apple_replay.joint_weights_supported(self.lm.model))
             self.runtime_info["m5_fast_path"] = "packed-vision-recurrent-replay"
+            if self._slide_layout == "bf16" and self._joint_weights_supported:
+                from sash.apple_compact import initialize
+
+                self._compact_decode = initialize(self.lm.model)
+                self.runtime_info["compact_decode"] = self._compact_decode
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
                force_thinking_steps, max_len, history_trim=1, *, sampling=None, draft_tokens=0,
@@ -688,7 +693,12 @@ class AppleBackend:
                     return self._decode_action(None, cache, next_position, budget, tokens, state,
                                                predict=block)
             position = mx.full((3, 1, 1), next_position + index, dtype=mx.int32)
-            hidden = self.lm.model(mx.array([[token]]), position_ids=position, cache=cache)
+            ids = mx.array([[token]])
+            if (action_only and getattr(self, "_compact_decode", False)
+                    and self._replay._supported(self.lm.model, cache)):
+                hidden, _ = self._replay.compact_forward(self.lm.model, ids, position, cache)
+            else:
+                hidden = self.lm.model(ids, position_ids=position, cache=cache)
             # A forced marker may not consume the preceding logits. Evaluate
             # the recurrent and attention cache on each step in either mode.
             mx.eval(hidden, [entry.state for entry in cache])
@@ -776,7 +786,10 @@ class AppleBackend:
                                     (3, 1, len(block)))
         positions = mx.contiguous(positions)
         ids = mx.array([block], dtype=mx.int32)
-        if replay:
+        if (getattr(self, "_compact_decode", False) and (len(block) <= 9 or len(block) in (16, 17))
+                and (replay or len(block) == 1) and self._replay._supported(self.lm.model, cache)):
+            hidden, transaction = self._replay.compact_forward(self.lm.model, ids, positions, cache)
+        elif replay:
             affine = (getattr(self, "_joint_weights_supported", False)
                       and self._slide_layout == "affine8" and len(block) == 17)
             hidden, transaction = replay.verify(self.lm.model, ids, positions, cache, affine=affine)
@@ -809,7 +822,9 @@ class AppleBackend:
         if predict is not None:
             from sash.apple_joint import verify_after_marker
 
-            hidden, predicted = verify_after_marker(self.lm.model, tokens[0], predict, next_position, cache)
+            hidden, predicted = verify_after_marker(
+                self.lm.model, tokens[0], predict, next_position, cache,
+                compact=getattr(self, "_compact_decode", False))
 
         rows = static.marker if static is not None else None
         if rows is None:

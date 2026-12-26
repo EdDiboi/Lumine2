@@ -84,7 +84,7 @@ _project = mx.fast.metal_kernel(
 """)
 
 
-def _pair(proj, m, d):
+def _pair(proj, m, d, *, compact=False):
     if proj.weight.dtype == mx.uint32:
         from sash.apple_joint_affine import pair
 
@@ -95,10 +95,23 @@ def _pair(proj, m, d):
             or m.shape != (1, 1, k) or d.shape != (1, length, k) or not 9 <= length <= 17
             or k not in (4096, 12288) or n not in (1024, 4096, 8192, 12288) or "bias" in proj):
         return proj(m), proj(d)
+    packed = None
+    if compact:
+        # A replaced weight must pass alignment checks even when a short
+        # joint projection uses the original array directly.
+        cached = vars(proj).get("_compact_bf16")
+        if cached is None or cached[0] is not proj.weight:
+            from sash.apple_compact import prepare
+
+            packed = prepare(proj)
+            if packed is None:
+                return proj(m), proj(d)
+        else:
+            packed = cached[1]
     if length in (16, 17):
         from sash.apple_joint_nax import pair
 
-        return pair(m, d, proj.weight)
+        return pair(m, d, proj.weight, packed)
     return _project(
         inputs=[m, d, proj.weight], template=[("N", n), ("K", k)],
         grid=(n*16, (length+3)//4, 1), threadgroup=(64, 1, 1),
@@ -112,8 +125,11 @@ def _attend(a, q, k, v, cache, positions, mask):
     return context * mx.sigmoid(gate)
 
 
-def verify_after_marker(model, token, block, first, cache):
+def verify_after_marker(model, token, block, first, cache, *, compact=False):
     """Separate causal streams on a supported unpadded BF16 slide."""
+    def project(proj, left, right):
+        return _pair(proj, left, right, compact=compact)
+
     m = model.embed_tokens(mx.array([[token]]))
     d = model.embed_tokens(mx.array([block], dtype=mx.int32))
     point = mx.full((3, 1, 1), first, dtype=mx.int32)
@@ -126,18 +142,18 @@ def verify_after_marker(model, token, block, first, cache):
         x, y = layer.input_layernorm(m), layer.input_layernorm(d)
         if layer.is_linear:
             gdn = layer.linear_attn
-            q, r = _pair(gdn.in_proj_qkv, x, y)
-            z, w = _pair(gdn.in_proj_z, x, y)
+            q, r = project(gdn.in_proj_qkv, x, y)
+            z, w = project(gdn.in_proj_z, x, y)
             a = _linear_attention(layer, x, entry, None, i, None, False, input_projections=(q, z))
             # GDN replaces both slots without mutating their input tensors.
             fork = ArraysCache.from_state(list(entry.state), entry.meta_state)
             b = _linear_attention(layer, y, fork, record, i, lut, False, input_projections=(r, w))
-            a, b = _pair(gdn.out_proj, a, b)
+            a, b = project(gdn.out_proj, a, b)
         else:
             attn = layer.self_attn
-            q, r = _pair(attn.q_proj, x, y)
-            k, s = _pair(attn.k_proj, x, y)
-            v, t = _pair(attn.v_proj, x, y)
+            q, r = project(attn.q_proj, x, y)
+            k, s = project(attn.k_proj, x, y)
+            v, t = project(attn.v_proj, x, y)
             a = _attend(attn, q, k, v, entry, point, None)
             # Preserve the entire marker KV allocation, including unused rows,
             # because a miss can change the next verifier's length.
@@ -146,14 +162,14 @@ def verify_after_marker(model, token, block, first, cache):
             fork.values = mx.array(entry.values)
             fork.offset = entry.offset
             b = _attend(attn, r, s, t, fork, positions, "causal")
-            a, b = _pair(attn.o_proj, a, b)
+            a, b = project(attn.o_proj, a, b)
         branch.append(fork)
         m, d = m + a, d + b
         x, y = layer.post_attention_layernorm(m), layer.post_attention_layernorm(d)
         mlp = layer.mlp
-        g, h = _pair(mlp.gate_proj, x, y)
-        u, v = _pair(mlp.up_proj, x, y)
-        a, b = _pair(mlp.down_proj, qwen.swiglu(g, u), qwen.swiglu(h, v))
+        g, h = project(mlp.gate_proj, x, y)
+        u, v = project(mlp.up_proj, x, y)
+        a, b = project(mlp.down_proj, qwen.swiglu(g, u), qwen.swiglu(h, v))
         m, d = m + a, d + b
         mx.async_eval(m, d)
     return model.norm(m), _Prediction(block, model.norm(d), branch, record)

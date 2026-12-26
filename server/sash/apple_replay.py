@@ -322,7 +322,11 @@ def _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, dense,
     return gdn.out_proj(out) if draft is None else draft.project(gdn.out_proj, out)
 
 
-def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None, image=None, draft=None):
+def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None,
+             image=None, draft=None, compact=False):
+    if compact:
+        from sash import apple_compact as draft
+
     layers = model.execution_layers
     qwen._set_qwen3_5_decode_left_padding(cache, layers, None)
     mask = qwen._create_qwen3_5_attention_mask(h, cache[model.fa_idx])
@@ -375,15 +379,27 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
                                       draft=draft)
             x = layer.post_attention_layernorm(h)
             h = h + (layer.mlp(x) if draft is None else draft.mlp(layer.mlp, x))
+        elif compact:
+            h = draft.full_layer(layer, h, mask, entry, positions)
         elif lut is not None and 9 <= h.shape[1] <= 17:
             from sash.apple_sdpa import full_layer
 
             h = full_layer(layer, h, mask, entry, positions, draft=draft)
         else:
             h = layer(h, mask=mask, cache=entry, position_ids=positions)
-        if i % 8 == 2:
+        if i % 8 == 2 or compact:
             mx.async_eval(h)
     return model.norm(h)
+
+
+def compact_forward(model, ids, positions, cache):
+    """Keep the original rollback record for each multi-token verifier."""
+    from sash.apple_gdn import silu_table
+
+    h = model.embed_tokens(ids)
+    record = Speculation(ids.shape[1]) if ids.shape[1] > 1 else None
+    lut = silu_table() if record is not None else None
+    return _forward(model, h, positions, cache, record=record, lut=lut, compact=True), record
 
 
 def verify(model, ids, positions, cache, *, affine=False):

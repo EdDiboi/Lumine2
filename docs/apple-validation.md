@@ -16,6 +16,18 @@ LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
 
 The two checkpoints have different weights. Compare each one to its own baseline. The launcher never converts or downloads a model. To use the ordinary request schedule, run `deploy/macos/start.sh` with `LUMINE_MODEL_PATH` set to the same checkpoint.
 
+### Optional BF16 decode cache
+
+On an M5 Max, use the following command to trade 9.66 GiB of additional unified memory for faster short and 16–17 token verification passes.
+
+```bash
+LUMINE_COMPACT_DECODE=1 LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
+```
+
+The cache packs groups of eight BF16 weights and reads the original group whenever a value does not fit. It preserves the original precision and accumulation order. The service checks the device, projection layouts, MLX allocation limit and available memory at startup. If the cache cannot be built, the regular path remains available. Set `LUMINE_COMPACT_DECODE=0` or omit the variable to disable it. This option leaves the 8-bit checkpoint and language prefill unchanged.
+
+On a 140-frame replay, 55 frames used short passes of one to nine rows. The median paired decode saving was 14.8 ms on those frames and 0.6 ms across the full replay. The remaining frames typically used the existing joint projection with 12 verifier rows. All 1,824,950 action scores, sampled tokens, final cache tensors and sampling states matched with the option on and off.
+
 ### When preparation helps
 
 In a two-frame Instant session, the next prompt reuses the current image and the reply just generated. A history slide changes the context of that image, so recurrent state has to be recomputed. With `--prepare-next-frame`, the model can do this after the reply is sent, while the client is waiting. A rapid follow-up request can cancel pending work. Once work has started, the next request waits on the same model thread. An immediate capture loop may leave too little time to benefit. There is no automatic delay in the client.
