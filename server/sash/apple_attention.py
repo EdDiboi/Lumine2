@@ -76,12 +76,13 @@ def supports_qk(attn):
 
 
 def _dense_kv(proj, x):
-    # The original 1,024-row call and its suffix both use split-K for
-    # 4,096 by 1,024 BF16 projections. A single large call would not.
+    # Preserve the original reduction order for narrow projections.
+    # MLX selects different kernels for some single large calls.
     return mx.concatenate((proj(x[:, :1024]), proj(x[:, 1024:])), axis=1)
 
 
-def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False, packed=None):
+def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False, packed=None,
+              split_system=False):
     from sash.apple_affine import project_query
     from sash.apple_dense import dense_project, dense_qkv
 
@@ -89,7 +90,7 @@ def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False,
     projected = dense_qkv(attn, x, split_kv, packed=packed) if residual is None else None
     if projected is None:
         qg = project_query(attn.q_proj, x)
-        if split_kv:
+        if split_kv or split_system:
             k, v = _dense_kv(attn.k_proj, x), _dense_kv(attn.v_proj, x)
         else:
             k, v = attn.k_proj(x), attn.v_proj(x)
@@ -101,8 +102,18 @@ def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False,
     else:
         qg, k, v = projected
     q, k = prepare_qk(attn, qg, k, positions)
-    k, v = cache.update_and_fetch(k, v)
-    out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask, qg=qg)
+    if split_system:
+        # Below 512 queries MLX rounds scores to BF16 before softmax.
+        # Recreate both causal calls with the original logical cache lengths.
+        parts = []
+        for span in (slice(0, 1024), slice(1024, n)):
+            keys, values = cache.update_and_fetch(k[:, :, span], v[:, :, span])
+            parts.append(apple_sdpa.attention(q[:, :, span], keys, values, cache=cache,
+                                              scale=attn.scale, mask=mask, qg=qg[:, span]))
+        out = mx.concatenate(parts, axis=1)
+    else:
+        k, v = cache.update_and_fetch(k, v)
+        out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask, qg=qg)
     if residual is not None:
         from sash.apple_affine import project_residual
 

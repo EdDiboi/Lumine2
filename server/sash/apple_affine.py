@@ -414,8 +414,10 @@ def _affine(proj, k, n):
 
 
 def _prefill(x):
-    return (x.dtype == mx.bfloat16 and x.ndim == 3 and x.shape[0] == 1
-            and (768 <= x.shape[1] <= 1024 or 1776 <= x.shape[1] <= 1900))
+    if x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1:
+        return False
+    rows = x.shape[1]
+    return 768 <= rows <= 1024 or 1280 <= rows < 1536 or 1776 <= rows <= 1900
 
 
 def _weights(proj):

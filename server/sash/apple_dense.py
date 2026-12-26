@@ -392,7 +392,8 @@ def dense_input(layer, x):
 def _row_blocks(rows):
     # Three 16-row blocks leave less padding for narrow partial tiles.
     # The 64-row schedule is faster on the adjacent full tiles.
-    return 3 if 769 <= rows <= 784 or 897 <= rows <= 912 or 1793 <= rows <= 1808 else 4
+    return 3 if (769 <= rows <= 784 or 897 <= rows <= 912 or 1793 <= rows <= 1808
+                 or (1280 <= rows < 1536 and (rows + 47) // 48 * 48 < (rows + 63) // 64 * 64)) else 4
 
 
 def dense_mlp(mlp, x, lut, residual, *, norm=None):
@@ -407,7 +408,7 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     rows = x.shape[1]
     tm = _row_blocks(rows)
     tiles = (rows + 16 * tm - 1) // (16 * tm)
-    gate_tm = 2 if tm == 4 and 880 <= rows <= 896 else tm
+    gate_tm = 2 if tm == 4 and (880 <= rows <= 896 or 1280 <= rows < 1536) else tm
     gate_threads = 64 if gate_tm == 4 and rows <= 1024 else 128
     down_threads = 128 if tm == 4 and rows > 1024 else 64
     if norm is None:
@@ -434,7 +435,7 @@ def dense_qkv(attn, x, split_kv, *, packed=None):
         return None
     rows = x.shape[1]
     if (not (769 <= rows <= 784 or 880 <= rows <= 912
-             or (split_kv and 1776 <= rows <= 1808))
+             or (split_kv and (1280 <= rows < 1536 or 1776 <= rows <= 1808)))
             or not _dense(attn.q_proj, 4096, 8192)
             or not _dense(attn.k_proj, 4096, 1024)
             or not _dense(attn.v_proj, 4096, 1024)):
@@ -524,7 +525,8 @@ def dense_gated_project(proj, x, z, weight, *, right=None):
 
 def _projection_layout(proj, rows, width):
     return (width in (4096, 8192)
-            and (769 <= rows <= 784 or 880 <= rows <= 912 or 1793 <= rows <= 1808)
+            and (769 <= rows <= 784 or 880 <= rows <= 912
+                 or 1280 <= rows < 1536 or 1793 <= rows <= 1808)
             and _dense(proj, 4096, width))
 
 

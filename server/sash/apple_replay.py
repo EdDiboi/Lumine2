@@ -183,7 +183,7 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
     B, S, _ = inputs.shape
     dense = lut is not None and record is None and S >= 768 and type(gdn.in_proj_qkv) is nn.Linear
     if (panel is not None and dense and not gdn.training
-            and (880 <= S <= 912 or 1776 <= S <= 1808)
+            and (880 <= S <= 912 or 1280 <= S < 1536 or 1776 <= S <= 1808)
             and gdn.A_log.shape == gdn.dt_bias.shape == (32,)):
         from sash.apple_affine import _dense
         from sash.apple_gdn import split_update
@@ -194,7 +194,7 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
     if (residual is not None and panel is None and record is None and lut is not None
             and image is None and input_projections is None and not gdn.training
             and B == 1 and inputs.dtype == mx.bfloat16 and inputs.shape[2] == 4096
-            and (895 <= S <= 902 or 1791 <= S <= 1798)
+            and (895 <= S <= 902 or 1280 <= S < 1536 or 1791 <= S <= 1798)
             and gdn.A_log.shape == gdn.dt_bias.shape == (32,)):
         from sash.apple_affine import _affine
         from sash.apple_gdn import split_update
@@ -358,7 +358,8 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
                                         merged_layout == "affine8", residual=residual, panel=panel, image=rows)
             elif rotary:
                 out = attention(layer.self_attn, inputs, entry, positions, mask, residual=residual,
-                                split_kv=merged_layout == "bf16", packed=panel)
+                                split_kv=merged_layout == "bf16", packed=panel,
+                                split_system=merged_layout is not None and 1280 <= h.shape[1] < 1536)
             else:
                 out = layer.self_attn(inputs, mask=mask, cache=entry, position_ids=positions)
             packed_output = None

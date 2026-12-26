@@ -532,6 +532,21 @@ class AppleBackend:
                  and positions.shape == (3, 1, stop) and positions.dtype == self.mx.int32
                  and self.mx.default_device() == self.mx.gpu
                  and self._replay._supported(self.lm.model, cache))
+        # For a fresh text prefix, share the large projections across both
+        # chunks. Narrow reductions and attention retain the original split.
+        if (layout in ("bf16", "affine8") and self.prefill_chunk == 1024
+                and start == 0 and 1280 <= stop < 1536 and not need_hidden
+                and embeddings is None and image is None
+                and ids.ndim == 2 and ids.shape[0] == 1 and ids.shape[1] >= stop
+                and ids.dtype == self.mx.int32
+                and positions.ndim == 3 and positions.shape[:2] == (3, 1)
+                and positions.shape[2] >= stop and positions.dtype == self.mx.int32
+                and self.mx.default_device() == self.mx.gpu
+                and self._replay._supported(self.lm.model, cache)
+                and all(entry.empty() for entry in cache)):
+            text = self.lm.model.embed_tokens(ids[:, :stop])
+            if text.shape == (1, stop, 4096) and text.dtype == self.mx.bfloat16:
+                merge, embeddings = True, text
         step = stop if merge else self.prefill_chunk
         for left in range(start, stop, step):
             right = min(left + step, stop)

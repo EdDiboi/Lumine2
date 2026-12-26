@@ -117,7 +117,7 @@ class PairedZTests(unittest.TestCase):
             self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
 
         lengths = (895, 896, 897, 902, 1791, 1798) if affine else (895, 896, 1791, 1798)
-        for rows in lengths:
+        for rows in (*lengths, 1297, 1328, 1431, 1479):
             h = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
             x, panel = dense_input(layer, h)
             self.assertEqual(panel is None, affine)

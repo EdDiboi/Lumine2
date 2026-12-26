@@ -26,7 +26,7 @@ class DenseInputTests(unittest.TestCase):
         norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
         gdn = SimpleNamespace(in_proj_qkv=linear(8192), in_proj_b=linear(32), in_proj_a=linear(32))
         layer = SimpleNamespace(input_layernorm=norm, is_linear=True, linear_attn=gdn)
-        for n in (769, 774, 784, 880, 895, 896, 897, 902, 912, 1793, 1798, 1808):
+        for n in (769, 774, 784, 880, 895, 896, 897, 902, 912, 1297, 1328, 1431, 1479, 1793, 1798, 1808):
             with self.subTest(rows=n):
                 step = 2 if n in (895, 1793) else 1
                 x = mx.random.normal((1, n * step, 4096), dtype=mx.bfloat16)[:, ::step]
@@ -39,7 +39,7 @@ class DenseInputTests(unittest.TestCase):
                     self.assertEqual(a.dtype, b.dtype)
                     self.assertTrue(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item())
 
-        for n in (17, 768, 785, 879, 913, 1024, 1776, 1792, 1809):
+        for n in (17, 768, 785, 879, 913, 1024, 1279, 1536, 1776, 1792, 1809):
             x = mx.zeros((1, n, 4096), dtype=mx.bfloat16)
             self.assertIsNone(dense_input(layer, x)[1])
         x = mx.zeros((1, 896, 4096), dtype=mx.bfloat16)

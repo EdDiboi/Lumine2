@@ -26,7 +26,8 @@ class DensePairTests(unittest.TestCase):
             return proj
 
         attn = SimpleNamespace(q_proj=linear(8192), k_proj=linear(1024), v_proj=linear(1024))
-        for rows in (769, 774, 784, 880, 895, 896, 897, 901, 912, 1776, 1791, 1792, 1793, 1798, 1808):
+        for rows in (769, 774, 784, 880, 895, 896, 897, 901, 912, 1280, 1297, 1328, 1366, 1431, 1479, 1535,
+                     1776, 1791, 1792, 1793, 1798, 1808):
             with self.subTest(rows=rows):
                 split = rows > 1024
                 step = 2 if rows in (895, 1798) else 1
@@ -41,9 +42,12 @@ class DensePairTests(unittest.TestCase):
                     self.assertEqual(got.dtype, ref.dtype)
                     self.assertTrue(mx.array_equal(got.view(mx.uint16), mx.contiguous(ref).view(mx.uint16)).item())
 
-        for rows in (17, 768, 785, 879, 913, 1024, 1775, 1809):
+        for rows in (17, 768, 785, 879, 913, 1024, 1279, 1536, 1775, 1809):
             x = mx.zeros((1, rows, 4096), dtype=mx.bfloat16)
             self.assertIsNone(dense_qkv(attn, x, rows > 1024))
+        # A single larger chunk uses a different native K/V reduction.
+        x = mx.zeros((1, 1366, 4096), dtype=mx.bfloat16)
+        self.assertIsNone(dense_qkv(attn, x, False))
         x = mx.zeros((1, 1798, 4096), dtype=mx.bfloat16)
         self.assertIsNone(dense_qkv(attn, x, False))
         attn.v_proj.bias = mx.zeros((1024,), dtype=mx.bfloat16)

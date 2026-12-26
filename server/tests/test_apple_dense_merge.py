@@ -1,4 +1,4 @@
-"""Regression checks for two-frame prefill with dense BF16 language weights."""
+"""Regression checks for two-frame and initial prompt prefill."""
 import importlib.util
 import unittest
 from types import SimpleNamespace
@@ -10,6 +10,41 @@ from sash.apple_backend import AppleBackend
 
 
 class SlideScheduleTests(unittest.TestCase):
+    def test_only_fresh_supported_system_prompts_merge(self):
+        b = AppleBackend.__new__(AppleBackend)
+        b.mx = SimpleNamespace(int32=np.int32, bfloat16=np.float16, default_device=lambda: "gpu", gpu="gpu",
+                               contiguous=np.ascontiguousarray, async_eval=Mock(), eval=Mock())
+
+        def schedule(n, layout="bf16", *, hidden=False, supported=True, chunk=1024,
+                     empty=True, dtype=np.float16, axes=3, token_type=np.int32):
+            b._slide_layout, b.prefill_chunk = layout, chunk
+            b._replay = SimpleNamespace(_supported=lambda *args: supported,
+                                        prefill=Mock(return_value=np.empty((1, 1, 1))))
+
+            def embed(ids):
+                return np.broadcast_to(dtype(0), (1, ids.shape[1], 4096))
+
+            b.lm = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed))
+            cache = [SimpleNamespace(state=[], empty=lambda: True) for _ in range(32)]
+            cache[-1].empty = lambda: empty
+            # The prompt has trailing image placeholders outside the system prefix.
+            ids = np.arange(n + 9, dtype=token_type)[None]
+            positions = np.broadcast_to(ids.astype(np.int32), (axes, 1, n + 9))
+            b._prefill(ids, None, positions, cache, 0, n, need_hidden=hidden)
+            return [(call.args[1].shape[1], call.kwargs["merged_layout"])
+                    for call in b._replay.prefill.call_args_list]
+
+        for layout in ("bf16", "affine8"):
+            for rows in (1280, 1297, 1328, 1366, 1431, 1479, 1535):
+                self.assertEqual(schedule(rows, layout), [(rows, layout)])
+        for rows in (1279, 1536, 1792):
+            self.assertEqual(schedule(rows), [(1024, None), (rows - 1024, None)])
+        for kwargs in (dict(layout=None), dict(hidden=True), dict(supported=False),
+                       dict(empty=False), dict(dtype=np.float32), dict(axes=1), dict(token_type=np.int64)):
+            self.assertEqual(schedule(1297, **kwargs), [(1024, None), (273, None)])
+        self.assertEqual(schedule(1297, chunk=2048), [(1297, None)])
+        self.assertEqual(schedule(1328, chunk=512), [(512, None), (512, None), (304, None)])
+
     def test_only_supported_action_slides_merge(self):
         b = AppleBackend.__new__(AppleBackend)
         b.mx = SimpleNamespace(int32=np.int32, bfloat16=np.float16, default_device=lambda: "gpu", gpu="gpu",
@@ -68,6 +103,47 @@ class DenseMergeTests(unittest.TestCase):
         model = SimpleNamespace(execution_layers=[SimpleNamespace(is_linear=False) for _ in range(32)])
         self.assertFalse(apple_replay._supported(model, [KVCache() for _ in range(32)]))
 
+    def test_affine_system_preserves_short_attention_and_kv_reductions(self):
+        import mlx.core as mx
+        from mlx_vlm.models.cache import KVCache
+        from mlx_vlm.models.qwen3_5.language import Qwen3_5Attention
+        from sash import apple_attention, apple_sdpa
+
+        if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
+            self.skipTest("requires supported M5 attention")
+        mx.random.seed(428)
+        attn = Qwen3_5Attention(SimpleNamespace(
+            hidden_size=4096, head_dim=256, num_attention_heads=16, num_key_value_heads=4,
+            attention_bias=False, rms_norm_eps=1e-6, max_position_embeddings=262144,
+            rope_parameters=dict(partial_rotary_factor=0.25, rope_theta=10_000_000, mrope_section=[11, 11, 10])))
+        attn.set_dtype(mx.bfloat16)
+        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            setattr(attn, name, getattr(attn, name).to_quantized(group_size=64, bits=8))
+        attn.eval()
+        mx.eval(attn.parameters())
+
+        def run(x, pos, merged):
+            cache = KVCache()
+            rows = x.shape[1]
+            spans = [(0, rows)] if merged else [(0, 1024), (1024, rows)]
+            parts = []
+            for start, end in spans:
+                value = x[:, start:end]
+                parts.append(apple_attention.attention(
+                    attn, value, cache, mx.contiguous(pos[..., start:end]), "causal",
+                    residual=value, split_system=merged))
+            self.assertEqual(cache.offset, rows)
+            return mx.concatenate(parts, axis=1), *cache.state
+
+        for rows in (1280, 1297, 1366, 1479, 1535):
+            with self.subTest(rows=rows):
+                x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
+                pos = mx.broadcast_to(mx.arange(rows), (3, 1, rows))
+                expected = run(x, pos, False)
+                actual = run(x, pos, True)
+                for name, got, ref in zip(("output", "K", "V"), actual, expected, strict=True):
+                    self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item(), name)
+
     def test_merged_hidden_and_cache_bits(self):
         import mlx.core as mx
         from mlx_vlm.models.cache import ArraysCache, KVCache
@@ -101,21 +177,26 @@ class DenseMergeTests(unittest.TestCase):
 
         def run(x, pos, merged):
             cache = [ArraysCache(2), KVCache()]
-            cache[0][0], cache[0][1] = prev
-            cache[1].state = prefix
-            cache[1].prefix_cache_reserve(3328)
+            offset = 0 if x.shape[1] < 1536 else 1297
+            if offset:
+                cache[0][0], cache[0][1] = prev
+                cache[1].state = prefix
+                cache[1].prefix_cache_reserve(3328)
             spans = [(0, x.shape[1])] if merged else [(0, 1024), (1024, x.shape[1])]
             outputs = [apple_replay._forward(
                 model, x[:, left:right], mx.contiguous(pos[..., left:right]), cache,
                 lut=silu_table(), merged_layout="bf16" if merged else None) for left, right in spans]
-            self.assertEqual(cache[1].offset, 1297 + x.shape[1])
+            self.assertEqual(cache[1].offset, offset + x.shape[1])
             return mx.concatenate(outputs, axis=1), *cache[0].state, *cache[1].state
 
-        for rows in (1776, 1791, 1792, 1797, 1798, 1900):
+        for rows in (1280, 1297, 1328, 1366, 1431, 1479, 1535, 1776, 1791, 1792, 1797, 1798, 1900):
             with self.subTest(rows=rows):
                 x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
                 t = mx.arange(rows)
-                pos = mx.stack((t // 880, (t // 40) % 22, t % 40))[:, None, :] + 1297
+                if rows < 1536:
+                    pos = mx.stack((t, t, t))[:, None, :]
+                else:
+                    pos = mx.stack((t // 880, (t // 40) % 22, t % 40))[:, None, :] + 1297
                 with patch.object(apple_dense, "dense_mlp", return_value=None):
                     expected = run(x, pos, False)
                 with (patch.object(apple_attention, "_dense_kv", wraps=apple_attention._dense_kv) as kv,

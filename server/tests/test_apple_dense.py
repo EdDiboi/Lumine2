@@ -27,13 +27,14 @@ class DensePrefillTests(unittest.TestCase):
         norm = nn.RMSNorm(4096, eps=1.e-6)
         norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
         for rows in (17, 767, 768, 769, 774, 784, 785, 879, 880, 881, 895, 896, 897, 901, 912,
-                     913, 1024, 1025, 1775, 1776, 1791, 1792, 1793, 1798, 1808, 1809, 1900, 1901):
+                     913, 1024, 1025, 1279, 1280, 1297, 1328, 1431, 1479, 1535, 1536,
+                     1775, 1776, 1791, 1792, 1793, 1798, 1808, 1809, 1900, 1901):
             with self.subTest(rows=rows):
                 step = 2 if rows in (880, 895, 1791) else 1
                 x = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
                 h = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
                 result = dense_mlp(mlp, x, lut, h)
-                if not (768 <= rows <= 1024 or 1776 <= rows <= 1900):
+                if not (768 <= rows <= 1024 or 1280 <= rows < 1536 or 1776 <= rows <= 1900):
                     self.assertIsNone(result)
                     continue
                 expected = h + mlp(x)
@@ -42,7 +43,7 @@ class DensePrefillTests(unittest.TestCase):
                 expected = summed + mlp(norm(summed))
                 packed = dense_mlp(mlp, x, lut, h, norm=norm)
                 self.assertTrue(mx.array_equal(expected.view(mx.uint16), packed.view(mx.uint16)).item())
-                if rows >= 1776:
+                if rows > 1024:
                     two = h + mx.concatenate((mlp(x[:, :1024]), mlp(x[:, 1024:])), axis=1)
                     self.assertTrue(mx.array_equal(two.view(mx.uint16), result.view(mx.uint16)).item())
 
