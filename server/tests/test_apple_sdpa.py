@@ -131,6 +131,20 @@ class CachedSDPATests(unittest.TestCase):
                         k, v = self.append(rows)
                         self.check(self.normal(rows, 16), k, v, "prefill" if rows >= 512 else "draft")
 
+    def test_prefill_value_lookahead_at_every_tail_length(self):
+        # The last causal block for an early query tile may still be
+        # hundreds of rows before the last block in the backing cache.
+        mx = self.mx
+        self.append(3327)
+        for remainder in range(32):
+            rows = 895 + remainder % 2
+            end = 3072 + remainder
+            with self.subTest(rows=rows, end=end):
+                self.cache.values[:, :, end:, :] = mx.array(float("nan"), mx.bfloat16)
+                self.cache.trim(self.cache.offset - (end - rows))
+                k, v = self.append(rows)
+                self.check(self.normal(rows, 16), k, v, "prefill")
+
     def test_capacity_and_offset_guard(self):
         self.append(3328)
         self.cache.trim(3328 - 3095)

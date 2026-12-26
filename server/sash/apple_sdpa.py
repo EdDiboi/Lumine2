@@ -35,9 +35,22 @@ inline HalfTile tile(const device bfloat* p, int stride) {
     return data;
 }
 
+// A 32 by 32 right operand. Transposed keys swap the tile coordinates.
+struct Fragment {HalfTile tile[4];};
+
+template<bool transpose>
+inline Fragment fetch(const device bfloat* w) {
+    Fragment f;
+    LOOP for(short i=0; i<4; ++i) {
+        short row = transpose ? i%2 : i/2;
+        short col = transpose ? i/2 : i%2;
+        f.tile[i]=tile(w+16*(row*256+col),256);
+    }
+    return f;
+}
 template<bool transpose, typename T>
 inline void multiply(thread FloatTile& out0, thread FloatTile& out1, thread const T& a0, thread const T& a1,
-                     const device bfloat* w) {
+                     thread const Fragment& w) {
     constexpr auto desc = matmul2d_descriptor(
         16, 32, 32, false, transpose, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, metal::execution_simdgroup> op;
@@ -50,14 +63,8 @@ inline void multiply(thread FloatTile& out0, thread FloatTile& out1, thread cons
         l[j]=a0[j]; l[j+8]=a1[j];
         acc[j]=out0[j]; acc[j+8]=out1[j];
     }
-    // Each step consumes two adjacent 16-wide fragments. Keys are
-    // transposed, so their outer and inner tile coordinates swap.
-    LOOP for (short i=0; i<4; ++i) {
-        short row = transpose ? i%2 : i/2;
-        short col = transpose ? i/2 : i%2;
-        HalfTile x = tile(w + 16*(row*256 + col), 256);
-        LOOP for (short j=0; j<8; ++j) r[8*i+j]=x[j];
-    }
+    LOOP for (short i=0; i<4; ++i)
+        LOOP for (short j=0; j<8; ++j) r[8*i+j]=w.tile[i][j];
     op.run(l,r,acc);
     LOOP for (short j=0; j<8; ++j) {
         out0[j]=acc[j];
@@ -115,16 +122,17 @@ _BODY = r"""
     // Keep the first 64 QK channels ready for each 32-key block.
     FloatTile next[2] = {FloatTile(0.f),FloatTile(0.f)};
     LOOP for(short d=0; d<4; d+=2)
-        multiply<true>(next[0],next[1],qt[d],qt[d+1],k+16*d);
+        multiply<true>(next[0],next[1],qt[d],qt[d+1],fetch<true>(k+16*d));
     // Peel the final block so the hot loop has no lookahead branch.
     LOOP for(short last=0; last<2; ++last) {
         const int begin=last ? stop-1 : 0;
         const int end=last ? stop : stop-1;
         for(int j=begin; j<end; ++j) {
+            const device bfloat* rows_v = (last && j == (nk-1)/32) ? vt : v;
             const int slot=group^(j&1);
             FloatTile s[2] = {next[0],next[1]};
             LOOP for(short d=4; d<8; d+=2)
-                multiply<true>(s[0],s[1],qt[d],qt[d+1],k+16*d);
+                multiply<true>(s[0],s[1],qt[d],qt[d+1],fetch<true>(k+16*d));
             LOOP for(short b=0; b<2; ++b)
                 LOOP for(short i=0; i<8; ++i)
                     exchange[slot][(b*8+i)*32+lane]=s[b][i];
@@ -154,6 +162,8 @@ _BODY = r"""
                 LOOP for(short r=0; r<2; ++r)
                     LOOP for(short c=0; c<4; ++c)
                         s[b][4*r+c]=metal::fast::exp2(s[b][4*r+c]-hi[r]);
+            Fragment values[4];
+            values[0]=fetch<false>(rows_v);
             float2 scale=metal::fast::exp2(peak-hi);
             peak=hi;
             mass*=scale;
@@ -165,15 +175,15 @@ _BODY = r"""
                     LOOP for(short c=0; c<4; ++c)
                         ot[d][4*r+c]*=scale[r];
             simdgroup_barrier(mem_flags::mem_none);
-            const device bfloat* rows_v = (j == (nk-1)/32) ? vt : v;
-            // Start the next QK tile while finishing the last four value tiles.
-            // The last iteration must never read past the valid key allocation.
+            // Interleave the last two value products with the next block's
+            // first two key products. Never look ahead on the last block.
             if(!last) k+=32*256;
             next[0]=next[1]=FloatTile(0.f);
             LOOP for(short d=0; d<8; d+=2) {
+                if(d<6) values[d/2+1]=fetch<false>(rows_v+16*(d+2));
+                multiply<false>(ot[d],ot[d+1],s[0],s[1],values[d/2]);
                 if(!last && d>=4)
-                    multiply<true>(next[0],next[1],qt[d-4],qt[d-3],k+16*(d-4));
-                multiply<false>(ot[d],ot[d+1],s[0],s[1],rows_v+d*16);
+                    multiply<true>(next[0],next[1],qt[d-4],qt[d-3],fetch<true>(k+16*(d-4)));
             }
             v+=32*256;
         }

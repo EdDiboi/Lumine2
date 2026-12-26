@@ -71,6 +71,19 @@ class DenseProjectionTests(unittest.TestCase):
                 self.assertIsNotNone(actual)
                 self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
 
+        for rows in (1790, 1791, 1792):
+            with self.subTest(split=rows):
+                x = mx.random.normal((1, rows, 32, 128), dtype=mx.bfloat16)
+                z = mx.random.normal(x.shape, dtype=mx.bfloat16)
+                left, right = mx.split(x, 2, axis=2)
+                got = dense_gated_project(proj, left, z, weight, right=right)
+                if rows == 1790:
+                    self.assertIsNone(got)
+                    continue
+                norm = gated_norm(x, z, weight).reshape(1, rows, 4096)
+                expected = mx.concatenate((proj(norm[:, :1024]), proj(norm[:, 1024:])), axis=1)
+                self.assertTrue(mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item())
+
         for rows in (17, 768, 879, 913, 1024, 1792):
             x = mx.zeros((1, rows, 32, 128), dtype=mx.bfloat16)
             self.assertIsNone(dense_gated_project(proj, x, x, weight))

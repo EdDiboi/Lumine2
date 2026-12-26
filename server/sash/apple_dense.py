@@ -164,15 +164,7 @@ _kv = mx.fast.metal_kernel(
 )
 
 
-_gate = mx.fast.metal_kernel(
-    name="prefill_panel_dense_gate",
-    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
-    source="""
-    constexpr uint pairs = TM == 2 ? 2 : 1;
-    constexpr uint K = 4096, ncol = 768 / pairs, channels = 16 * pairs;
-    auto left_base = gate;
-    auto right_base = up;
-    """ + _project + """
+_gate_store = """
     #pragma clang loop unroll(full)
     for (uint m = 0; m < TM; ++m) {
         #pragma clang loop unroll(full)
@@ -188,8 +180,79 @@ _gate = mx.fast.metal_kernel(
             ((device BF*)y)[slot*32+lane] = v;
         }
     }
-    """,
+    """
+
+_gate = mx.fast.metal_kernel(
+    name="prefill_panel_dense_gate",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source="""
+    constexpr uint pairs = TM == 2 ? 2 : 1;
+    constexpr uint K = 4096, ncol = 768 / pairs, channels = 16 * pairs;
+    auto left_base = gate;
+    auto right_base = up;
+    """ + _project + _gate_store,
 )
+
+# At 895 and 896 rows there are exactly fourteen packed tiles. Each SIMD
+# group consumes half a tile and computes 32 gate channels and 32 up channels.
+_gate_pipeline = mx.fast.metal_kernel(
+    name="prefill_panel_dense_gate_pipeline",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_header + """
+// Keep the next K slice ready while multiplying the current slice.
+// Each fragment covers 16 rows of inputs or 16 projection channels.
+struct GateSlice {
+    BF act[2], weights[4];
+
+    void read(const device BF* a, const device bfloat* gate, const device bfloat* up,
+              uint k) thread {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m)
+            act[m] = a[(k/16*4 + m)*32];
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 4; ++n) {
+            auto p = (n & 1 ? up : gate) + (n/2)*16*4096 + k;
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; ++h) {
+                auto v = *(const device bfloat4*)(p + h*8*4096);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i) weights[n][4*h+i] = v[i];
+            }
+        }
+    }
+
+    void multiply(thread Acc (&out)[2][4]) const thread {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 4; n += 2)
+                accumulate(out[m][n], out[m][n+1], act[m], weights[n], weights[n+1]);
+        }
+    }
+};
+""",
+    source=_layout + """
+    constexpr uint pairs = 2, subtiles = 2, packed_tm = 4;
+    uint idx = thread_position_in_grid.x / 32;
+    uint tile = idx % 28, col = idx / 28;
+    auto a = (const device BF*)x + (tile/2*1024 + tile%2*2)*32 + lane;
+    uint offset = (col*32 + r)*4096 + c;
+    auto left = gate + offset;
+    auto right = up + offset;
+    Acc total[2][4] = {};
+    GateSlice current;
+    current.read(a, left, right, 0);
+    #pragma clang loop unroll(disable)
+    for (uint k = 16; k < 4096; k += 16) {
+        GateSlice next;
+        next.read(a, left, right, k);
+        current.multiply(total);
+        current = next;
+    }
+    current.multiply(total);
+    """ + _gate_store,
+)
+
 
 # Only the MLP down projection adds a residual here. Attention already
 # combines its residual with the next RMSNorm, so it just writes BF16.
@@ -369,8 +432,7 @@ def dense_input(layer, x):
     rows = x.shape[1]
     if layer.is_linear:
         gdn = layer.linear_attn
-        # The split GDN update can use packed 64-row tiles on the long window
-        # without changing the native Q or output projection at that length.
+        # At 1776 through 1792 rows, reserve 64-row panels for split GDN.
         split_long = (1776 <= rows <= 1792 and not getattr(gdn, "training", True)
                       and _dense(gdn.in_proj_qkv, 4096, 8192)
                       and _dense(gdn.in_proj_z, 4096, 4096)
@@ -421,7 +483,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
             output_shapes=[x.shape, (tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
-    act = _gate(
+    gate_kernel = _gate_pipeline if rows in (895, 896) else _gate
+    act = gate_kernel(
         inputs=[packed, mlp.gate_proj.weight, mlp.up_proj.weight, lut], template=[("TM", gate_tm)],
         grid=(tiles * 768 * 32, 1, 1), threadgroup=(gate_threads, 1, 1),
         output_shapes=[(tiles, 768, tm, 32, 8)], output_dtypes=[mx.bfloat16],
@@ -509,7 +572,9 @@ _gated_pack = mx.fast.metal_kernel(
 def dense_gated_project(proj, x, z, weight, *, right=None):
     """The caller checked the BF16 gated norm and combined prefill layout."""
     rows = x.shape[1]
-    if not _projection_layout(proj, rows, 4096):
+    # The split update can feed the packed output directly on full 64-row tiles.
+    split_long = right is not None and 1791 <= rows <= 1792 and _dense(proj, 4096, 4096)
+    if not (split_long or _projection_layout(proj, rows, 4096)):
         return None
     tm = _row_blocks(rows)
     tiles = (rows + 16 * tm - 1) // (16 * tm)
