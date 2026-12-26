@@ -16,9 +16,11 @@ LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
 
 The two checkpoints have different weights. Compare each one to its own baseline. The launcher never converts or downloads a model. To use the ordinary request schedule, run `deploy/macos/start.sh` with `LUMINE_MODEL_PATH` set to the same checkpoint.
 
+The [BF16 replay results](#bf16-replay-with-paired-verification) separate work done before a request, prefill on arrival and full response time.
+
 ### Optional BF16 decode cache
 
-On an M5 Max, use the following command to trade 9.66 GiB of additional unified memory to speed up action verification. The cache is used for short passes and joint verification of the forced marker with 9–17 proposed tokens.
+On an M5 Max, use the following command to trade 9.66 GiB of additional unified memory to speed up action verification. The cache supports standalone verification of 1–14 and 16–17 tokens, as well as joint verification of the forced marker with 9–17 proposed tokens.
 
 ```bash
 LUMINE_COMPACT_DECODE=1 LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
@@ -27,6 +29,14 @@ LUMINE_COMPACT_DECODE=1 LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/mac
 The cache packs groups of eight BF16 weights and reads the original group whenever a value does not fit. It preserves the original precision and accumulation order. The service checks the device, projection layouts, MLX allocation limit and available memory at startup. If the cache cannot be built, the regular path remains available. Set `LUMINE_COMPACT_DECODE=0` or omit the variable to disable it. This option leaves the 8-bit checkpoint and language prefill unchanged.
 
 A 140-frame test decoded each observation with and without the cache from identical model and sampling states. The cache was faster on 88 frames. The median paired saving was 3.69 ms. Latency varied under GPU load, and mean decode time was nearly unchanged at 175.33 ms without the cache and 175.76 ms with it. All 1,824,950 scores, sampled tokens, final cache tensors and sampling states matched. A separate 12-row test also verified recovery from a forced prediction miss.
+
+A second test at `3c2fdce` ran four decodes from the same state on every frame. It alternated the order between off/on/on/off and on/off/off/on. Averaging the two passes per setting, the cache was faster on 115 of 140 frames. Mean decode time went from 123.72 to 108.45 ms. The median paired saving was 2.65 ms. A few large savings on multi-pass turns account for much of the difference in means. All 1,824,950 scores, sampled tokens, final cache tensors and sampling states matched across the four passes.
+
+At `74fd3d8`, the cache also handles standalone verification of 10–14 tokens. It reads packed weights in two passes, retaining the original reduction order. The 140-frame replay contained 26 such blocks across 24 frames. Each block ran twice per setting from the same initial state, reversing the order on alternate blocks. The update was faster on 19 blocks and saved a median of 1.94 ms per eligible block. The scores and all 64 active cache tensors matched on each comparison. This change affects decoding only.
+
+The change at `a62b13d` shares projections between two short verification blocks when a recent key sequence is likely to repeat. The two blocks have independent attention and recurrent states. Only the ordinary sampler can accept tokens. A continuation is reused only if both the position after rollback and the complete next block match. Otherwise the decoder scores the new block normally.
+
+The decoder comparison against `74fd3d8` used the same starting state for both decoders on 140 frames. The 16 paired computations affected 12 frames. Those frames ran twice per decoder in mirrored order, with a single comparison on each remaining frame. The new decoder saved a median of 30.61 ms on the affected frames and was faster on all 12. Across all 140 frames the median paired saving was 0.07 ms and the mean was 3.84 ms. Sampled tokens, all 1,824,950 scores, random states, draft counts, cache offsets and the full cache allocations matched, including unused K/V rows. The timing excludes comparison overhead.
 
 ### When preparation helps
 
@@ -67,6 +77,77 @@ done
 ```
 
 The test checks every JPEG, response, sampled token sequence, parsed action batch and block of compact verifier scores. Timing summaries exclude the first two observations. For longer recordings, use the same `--offset`, `--frames` and `--seed` for each command.
+
+### M5 Max latency at `3c2fdce`
+
+The same 128 GB M5 Max ran `c72750d` and `3c2fdce` with MLX 0.32.5 and mlx-vlm 0.8.2. The optimized BF16 runs enabled `LUMINE_COMPACT_DECODE=1`. The affine runs used the existing 8-bit checkpoint. Both models used Instant mode, two frames of history, 1280 × 720 images at JPEG quality 95, seed 42, 16 draft tokens, a 1,024-token prefill chunk, temperature 1 and top-p 0.99.
+
+Each run used the same 140 distinct frames. The first two requests fill the history. Times in milliseconds below cover the remaining 138. Total prefill adds preparation and on-request prefill per frame before taking the median. Response includes JPEG encoding through action parsing and excludes any deliberate client delay.
+
+| Checkpoint | Request schedule | Median prefill on request, before → after | Median total prefill, after | Median response, before → after | Response p95, after |
+|---|---|---:|---:|---:|---:|
+| Original BF16 | Direct model call | 496.8 → 421.9 | 421.9 | 711.5 → 647.7 | 795.9 |
+| Original BF16 | Back-to-back HTTP | 488.4 → 412.4 | 412.4 | 701.9 → 535.7 | 769.1 |
+| Original BF16 | HTTP with a 200 ms gap | 502.1 → 207.1 | 412.8 | 734.8 → 330.6 | 747.9 |
+| Affine 8-bit | Direct model call | 471.4 → 424.8 | 424.8 | 657.2 → 539.8 | 682.1 |
+| Affine 8-bit | Back-to-back HTTP | 482.1 → 418.3 | 418.3 | 676.5 → 528.8 | 678.2 |
+| Affine 8-bit | HTTP with a 200 ms gap | 477.8 → 265.0 | 529.9 | 686.3 → 470.9 | 678.8 |
+
+With a 200 ms gap, every rolling request used a prepared branch. The median preparation time was 205.5 ms for BF16 and 264.5 ms for 8-bit. Adding the worker wait to on-request prefill gave 210.1 ms for BF16 and 327.3 ms for 8-bit. Median time between replies was 530.6 ms for BF16 and 671.0 ms for 8-bit. The service prepared no branches in the back-to-back test.
+
+Neither checkpoint reached the 200 ms prefill goal on any of the 138 rolling requests with a gap. A separate BF16 run of the same length measured 208.2 ms median on-request prefill, 216.2 ms including worker wait, 419.0 ms total prefill and 363.8 ms median response with a p95 of 588.6 ms. GPU activity varied across these runs.
+
+Every comparison matched all 140 JPEGs, sampled token sequences, parsed action batches and verifier scores (1,824,950 scores per BF16 run and 1,626,875 per affine run). The HTTP runs also matched the response contents. The checks cover recorded inputs and do not establish equal behavior on every scene.
+
+To reproduce, add `--offset 0 --frames 140 --seed 42` to each command above and set the BF16 cache option only for the optimized BF16 runs. For direct calls use `experiment/benchmark_apple_replay.py` with the same frame and model arguments, omitting the HTTP options.
+
+In the 8-bit run with a gap, median total prefill rose from 477.8 to 529.9 ms even though the reply arrived sooner. The optimized BF16 and 8-bit runs recorded roughly 10.5% and 25.3% concurrent GPU time for other clients, respectively. No corresponding load measurement is available for the original runs. For a closer comparison of the schedules under changing load, see the interleaved test below.
+
+### Interleaved prefill and cache checks at `8aae93d`
+
+The 8-bit path can reuse first-layer image projections when the retained features and projection weights are identical. The BF16 and 8-bit paths check the saved shapes and data types before reuse. Convolution and the recurrent update still run against the new context.
+
+Three independent sessions shared one loaded checkpoint and JPEG decoder. The test rotated the original backend from `c72750d` and the updated backend with and without preparation. Each of the six orders ran 23 times in the 138 rolling frames. Preparation completed before the active call. Times are medians in milliseconds. The cache comparisons add time outside prefill, so use the HTTP test above for response latency.
+
+| Checkpoint | Original prefill | Direct prefill | Active after preparation | Preparation + active | Paired extra work vs. direct |
+|---|---:|---:|---:|---:|---:|
+| Original BF16 | 660.5 | 513.8 | 273.7 | 551.7 | 29.9 |
+| Affine 8-bit | 627.5 | 497.7 | 267.4 | 533.1 | 33.7 |
+
+Both schedules used less total prefill time than the original on all 138 rolling frames. Preparing between requests shortened active prefill but increased total work relative to the optimized direct path. The last column takes the median of the per-frame differences.
+
+The test checked all 64 active cache tensors before and after decoding on all 140 frames. Each comparison covered 42,795,761,664 bytes on BF16 and 42,775,019,520 bytes on 8-bit. All cache values, offsets, sampled tokens, replies, actions, verifier scores and sampling states matched. The original BF16 files also passed all 11 size and SHA-256 checks in `experiment/fetch_checkpoint.py`.
+
+A separate 140-frame 8-bit HTTP replay of `8aae93d` with a 200 ms gap measured medians of 265.3 ms active prefill, 325.9 ms with worker wait, 529.4 ms total prefill and 471.4 ms response. All 1,626,875 verifier scores and all replies matched the baseline.
+
+The equivalent BF16 run at `74fd3d8` measured 271.2 ms active prefill, 340.1 ms with worker wait, 543.5 ms total prefill and 500.4 ms response. Other clients accounted for approximately 24.5% of recorded GPU time. All 1,824,950 verifier scores and all replies matched the baseline. The change at `74fd3d8` is confined to action decoding. The active prefill difference between separate runs cannot be attributed to that change.
+
+#### Change from the earlier optimized build
+
+A separate test compared `e76e2c7` with `8aae93d` on the same resident checkpoint. Both builds finished preparation before the next frame and alternated which ran first. The test covered frames 0–17, then 93–110 for BF16 or 85–110 for 8-bit. The first two frames of each segment were excluded from timing. All tokens, scores, actions and sampling states matched.
+
+Each number below is the median saving in milliseconds calculated per pair. The last two columns cover JPEG encoding through parsing without HTTP or preparation. The stage medians do not sum to the total.
+
+| Checkpoint | Active prefill | Preparation + active | Vision | Decode | Model call | Faster calls |
+|---|---:|---:|---:|---:|---:|---:|
+| Original BF16 | 1.69 | 3.63 | 6.31 | 35.44 | 41.49 | 32 / 32 |
+| Affine 8-bit | 1.08 | 4.94 | 5.86 | 9.53 | 14.54 | 30 / 40 |
+
+### BF16 replay with paired verification
+
+A separate 140-frame loopback run at `a62b13d` measured medians of 208.9 ms active prefill, 216.6 ms with worker wait, 419.6 ms total prefill and 373.6 ms response. The client waited 200 ms after each reply. Other clients used about 14.5% of GPU time. All 140 replies and 1,824,950 scores matched the original backend. On the 138 rolling frames, active prefill and response times were lower than the original replay on every frame. Total prefill was lower on 124 frames. The fastest active prefill was 206.6 ms. The p95 was 288.3 ms for active prefill and 716.3 ms for response.
+
+Two additional 20-frame BF16 tests at `74fd3d8` used the Chinese prompt with seed 113 on frames 116–135 and the English prompt with seed 2027 on frames 82–101. Both direct and prepared sessions matched the original backend across all 947,625 scores, sampled tokens, replies, actions, history, random states and active cache entries before and after decoding. The English segment also passed at `a62b13d`, along with 22 further turns covering English, reasoning, smaller images, disabled drafts and shorter prefill chunks (11,157,880 scores).
+
+The interleaved comparison at `a62b13d` reversed the order of the three BF16 sessions on each of the 140 frames relative to `8aae93d`. Median prefill was 505.4 ms on the original, 416.8 ms on the optimized direct path and 211.1 ms after preparation. Preparation plus active prefill took 420.3 ms at the median. Against the original, direct prefill was faster on 137 of 138 rolling frames. The prepared path used less total prefill time on 138 of 138. All 64 active cache tensors matched before and after decoding on each frame, including all 42,795,761,664 bytes per comparison.
+
+A second 140-frame loopback run of the installed BF16 build used the same settings. Median active prefill was 207.4 ms, or 212.3 ms with worker wait. Total prefill was 415.0 ms and median response was 332.1 ms. The p95 was 209.2 ms for active prefill and 519.9 ms for response. No rolling request reached 200 ms of active prefill. Other clients used about 10.6% of GPU time. All 1,824,950 scores and 140 replies matched the original backend.
+
+To isolate changes since the earlier optimized build, `e76e2c7` and `a62b13d` alternated on the full 140-frame sequence. Both finished preparation before each timed call. Both active and total prefill were faster on all 138 rolling frames. The median paired saving was 3.96 ms for active prefill and 8.82 ms including earlier preparation. The median savings were 4.27 ms for vision and 24.65 ms for decoding. JPEG encoding through action parsing, excluding preparation and HTTP, was faster on 127 frames with a median paired saving of 33.46 ms. All 1,824,950 verifier scores, sampled tokens, replies, actions and sampling states matched.
+
+### Affine replay on the same build
+
+A 140-frame 8-bit replay at `a62b13d` with a 200 ms gap measured medians of 211.6 ms active prefill, 218.2 ms with worker wait, 422.1 ms total prefill and 329.3 ms response. Other GPU clients used approximately 12.2% of GPU time. All 140 replies and 1,626,875 scores matched the original 8-bit run. This checkpoint does not use the optional BF16 cache.
 
 ### M5 Max latency at 0c549f9
 
