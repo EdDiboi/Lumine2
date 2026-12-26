@@ -35,6 +35,17 @@ class LoopbackReportTests(unittest.TestCase):
         self.assertEqual(result["prepared_slides"], 0)
         self.assertEqual(result["prefill_with_preparation"], result["prefill"])
 
+    def test_strict_prefill_target_counts_each_scope_after_startup(self):
+        turns = [self.sample(0, 10, 0), self.sample(0, 40, 0),
+                 self.sample(50, 199.999, 0.001), self.sample(0, 200, 0),
+                 self.sample(1, 195, 3), self.sample(30, 180, 2)]
+        result = summarize(turns)
+        self.assertEqual(result["slides"], 4)
+        self.assertEqual(result["prefill"]["under_200_ms"], 3)
+        self.assertEqual(result["prefill_with_queue"]["under_200_ms"], 2)
+        self.assertEqual(result["prefill_with_preparation"]["under_200_ms"], 1)
+        self.assertEqual(result["over_200_ms"], 4)
+
     def test_reject_different_gap_reply_and_score_count(self):
         turn = dict(index=10, reply="a", scores=123)
         original = dict(gap_ms=200, turns=[turn])

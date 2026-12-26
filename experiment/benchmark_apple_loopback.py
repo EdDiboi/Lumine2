@@ -97,6 +97,11 @@ def summarize(turns):
                     p50_ms=round(float(np.median(values)), 3),
                     p95_ms=round(float(np.percentile(values, 95)), 3))
 
+    def prefill_stats(values):
+        # Timing fields arrive in milliseconds at microsecond resolution.
+        # Round the sum before testing the strict threshold on each slide.
+        return dict(**stats(values), under_200_ms=sum(round(ms, 3) < 200 for ms in values))
+
     wall = [t["wall_ms"] for t in warm]
     period = [t["interreply_ms"] for t in warm]
     prefill = [t["server"]["prefill_ms"] for t in warm]
@@ -112,11 +117,11 @@ def summarize(turns):
                 actual_gap=stats([t["gap_ms"] for t in warm]),
                 prepared_slides=sum(t["prepared_tokens"] > 0 for t in warm),
                 prepare=stats([t["prepare_ms"] for t in warm]),
-                prefill=stats(prefill),
+                prefill=prefill_stats(prefill),
                 queue=stats(queue) if has_queue else None,
-                prefill_with_queue=stats([ms + q for ms, q in zip(prefill, queue, strict=True)])
+                prefill_with_queue=prefill_stats([ms + q for ms, q in zip(prefill, queue, strict=True)])
                 if has_queue else None,
-                prefill_with_preparation=stats([
+                prefill_with_preparation=prefill_stats([
                     ms + t["prepare_ms"] for ms, t in zip(prefill, warm, strict=True)]),
                 decode=stats([t["server"]["decode_ms"] for t in warm]),
                 vision=stats([t["server"]["vision_ms"] for t in warm]),

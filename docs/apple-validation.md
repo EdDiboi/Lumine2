@@ -78,6 +78,8 @@ done
 
 The test checks every JPEG, response, sampled token sequence, parsed action batch and block of compact verifier scores. Timing summaries exclude the first two observations. For longer recordings, use the same `--offset`, `--frames` and `--seed` for each command.
 
+For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
+
 ### M5 Max latency at `3c2fdce`
 
 The same 128 GB M5 Max ran `c72750d` and `3c2fdce` with MLX 0.32.5 and mlx-vlm 0.8.2. The optimized BF16 runs enabled `LUMINE_COMPACT_DECODE=1`. The affine runs used the existing 8-bit checkpoint. Both models used Instant mode, two frames of history, 1280 × 720 images at JPEG quality 95, seed 42, 16 draft tokens, a 1,024-token prefill chunk, temperature 1 and top-p 0.99.
