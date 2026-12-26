@@ -182,6 +182,15 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
     gdn = layer.linear_attn
     B, S, _ = inputs.shape
     dense = lut is not None and record is None and S >= 768 and type(gdn.in_proj_qkv) is nn.Linear
+    if (panel is not None and dense and not gdn.training
+            and (880 <= S <= 912 or 1776 <= S <= 1808)
+            and gdn.A_log.shape == gdn.dt_bias.shape == (32,)):
+        from sash.apple_affine import _dense
+        from sash.apple_gdn import split_update
+
+        if _dense(gdn.in_proj_z, 4096, 4096):
+            (out, right), final, z, cache[0] = split_update(gdn, inputs, panel, cache[1], cache[0], lut)
+            return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, True, True, right=right)
     if input_projections is not None:
         mixed_qkv, z = input_projections
     elif image is not None and image.previous is not None:
@@ -256,27 +265,38 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
         out, final = update(*tail, gdn.A_log, gdn.dt_bias, state=state, use_kernel=not gdn.training)
         if record is not None:
             record.recurrent[index] = (gdn, state, tail, conv_input)
+    return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, dense, combined,
+                                    paired=input_projections is not None, draft=draft)
+
+
+def _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, dense, combined,
+                             *, right=None, paired=False, draft=None):
+    B = out.shape[0]
     cache[1] = final
     if hasattr(cache, "advance"):
         cache.advance(S)
         qwen._qwen3_5_advance_lengths_info(cache, S)
-    if (lut is not None and type(gdn.norm) is qwen.Qwen3_5RMSNormGated
+    fast = (lut is not None and type(gdn.norm) is qwen.Qwen3_5RMSNormGated
             and gdn.norm.eps == 1e-6 and gdn.norm.weight.shape == (128,)
             and out.dtype == z.dtype == gdn.norm.weight.dtype == mx.bfloat16
-            and out.shape == z.shape == (1, S, 32, 128)):
-        if dense and combined and residual is None:
-            from sash.apple_dense import dense_gated_project
+            and out.shape == (1, S, 32 if right is None else 16, 128)
+            and z.shape == (1, S, 32, 128))
+    if fast and dense and combined and residual is None:
+        from sash.apple_dense import dense_gated_project
 
-            projected = dense_gated_project(gdn.out_proj, out, z, gdn.norm.weight)
-            if projected is not None:
-                return projected
+        projected = dense_gated_project(gdn.out_proj, out, z, gdn.norm.weight, right=right)
+        if projected is not None:
+            return projected
+    if right is not None:
+        out = mx.concatenate((out, right), axis=2)
+    if fast:
         from sash.apple_gdn import gated_norm
 
         out = gated_norm(out, z, gdn.norm.weight)
     else:
         out = gdn.norm(out, z)
     out = out.reshape(B, S, -1)
-    if input_projections is not None:
+    if paired:
         return out
     if residual is not None:
         from sash.apple_affine import project_residual

@@ -55,23 +55,22 @@ _kernel = mx.fast.metal_kernel(
     """)
 
 
-# For dense prefill each lane shares four convolution weights and three
-# overlapping inputs across consecutive rows. Keep the original four-channel
-# FP32 reduction and the BF16 rounding before each Q/K scale.
-_prefill_conv = mx.fast.metal_kernel(
-    name="lumine_gdn_prefill_conv",
+# Each SIMD group handles one Q/K pair or two V heads. Source and outputs
+# are local to the selected heads. The history and the transposed convolution
+# weights retain the full channel layout across turns.
+_head_conv = mx.fast.metal_kernel(
+    name="lumine_gdn_head_conv",
     input_names=["prev", "src", "weight", "lut"],
     output_names=["q", "k", "v"],
     source="""
     uint lane = thread_index_in_simdgroup;
-    uint tid = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.x / 32;
     uint T = src_shape[1];
-    uint t0 = tid / 1024 * D;
-    uint head = (tid / 32) % 32;
-    // A SIMD group handles either matching Q and K heads or two V heads.
-    bool qk_head = head < 16;
-    uint d0 = (qk_head ? head : head * 2) * 32 + lane;
-    uint d1 = d0 + (qk_head ? 512 : 32);
+    uint t0 = (row / H) * D;
+    uint head = row % H;
+    bool qk = head < H / 2;
+    uint local0 = (qk ? head : head * 2) * 32 + lane;
+    uint full0 = local0 + (qk ? FIRST * 16 : (32 - H + FIRST) * 32);
     auto w = reinterpret_cast<const device bfloat4*>(weight);
     auto x = reinterpret_cast<const device bfloat4*>(src);
     auto history = reinterpret_cast<const device bfloat4*>(prev);
@@ -79,18 +78,19 @@ _prefill_conv = mx.fast.metal_kernel(
     float4 wt[2][4];
     #pragma clang loop unroll(full)
     for (uint j = 0; j < 2; ++j) {
-        uint d = j ? d1 : d0;
+        uint d = local0 + j * (qk ? H * 16 : 32);
+        uint full = full0 + j * (qk ? 512 : 32);
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 4; ++i)
-            wt[j][i] = float4(w[i * 2048 + d]);
+            wt[j][i] = float4(w[i * 2048 + full]);
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 3; ++i) {
             uint tx = t0 + i;
-            input[j][i] = (tx < 3) ? history[tx * 2048 + d] : x[(tx - 3) * 2048 + d];
+            input[j][i] = (tx < 3) ? history[tx * 2048 + full] : x[(tx - 3) * (64 * H) + d];
         }
         #pragma clang loop unroll(full)
         for (uint i = 0; i < D; ++i)
-            input[j][3 + i] = x[min(t0 + i, T - 1) * 2048 + d];
+            input[j][3 + i] = x[min(t0 + i, T - 1) * (64 * H) + d];
     }
     #pragma clang loop unroll(full)
     for (uint dt = 0; dt < D; ++dt) {
@@ -109,7 +109,7 @@ _prefill_conv = mx.fast.metal_kernel(
                 y[j][i] = lut[as_type<ushort>(bfloat(acc[i]))];
                 sum += float(y[j][i]) * float(y[j][i]);
             }
-            if (qk_head) {
+            if (qk) {
                 float rstd = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1.e-6f / 128.0f);
                 bfloat scale = j ? bfloat(0.08838834764831845f) : bfloat(1.0f/128.0f);
                 #pragma clang loop unroll(full)
@@ -117,23 +117,36 @@ _prefill_conv = mx.fast.metal_kernel(
                     y[j][i] = bfloat(float(y[j][i]) * rstd) * scale;
             }
         }
-        if (qk_head) {
-            reinterpret_cast<device bfloat4*>(q)[t * 512 + d0] = y[0];
-            reinterpret_cast<device bfloat4*>(k)[t * 512 + d0] = y[1];
+        if (qk) {
+            reinterpret_cast<device bfloat4*>(q)[t * (16 * H) + local0] = y[0];
+            reinterpret_cast<device bfloat4*>(k)[t * (16 * H) + local0] = y[1];
         } else {
-            reinterpret_cast<device bfloat4*>(v)[t * 1024 + d0 - 1024] = y[0];
-            reinterpret_cast<device bfloat4*>(v)[t * 1024 + d1 - 1024] = y[1];
+            uint offset = t * (32 * H) + local0 - 32 * H;
+            reinterpret_cast<device bfloat4*>(v)[offset] = y[0];
+            reinterpret_cast<device bfloat4*>(v)[offset + 32] = y[1];
         }
     }
     """,
 )
 
 
+def _conv_heads(prev, src, packed, lut, first, heads, rows=4):
+    length = src.shape[1]
+    return _head_conv(
+        inputs=[prev, src, packed, lut],
+        template=[("FIRST", first), ("H", heads), ("D", rows)],
+        grid=(((length + rows - 1) // rows) * heads * 32, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, length, h, 128) for h in (heads // 2, heads // 2, heads)],
+        output_dtypes=[mx.bfloat16] * 3,
+    )
+
+
 def packed_qkv(prev, src, weight, lut):
     return _run_qkv(prev, src, mx.contiguous(weight[:, :, 0].T), lut)
 
 
-def cached_qkv(prev, src, gdn, lut):
+def _conv_weight(gdn):
     # Keep the transposed tensor outside the module's trainable parameters.
     # A replaced weight invalidates the cached layout.
     weight = gdn.conv1d.weight
@@ -141,18 +154,18 @@ def cached_qkv(prev, src, gdn, lut):
     if pair is None or pair[0] is not weight:
         pair = (weight, mx.contiguous(weight[:, :, 0].T))
         object.__setattr__(gdn, "_lumine_conv", pair)
+    return pair[1]
+
+
+def cached_qkv(prev, src, gdn, lut):
+    packed = _conv_weight(gdn)
     length = src.shape[1]
     if ((768 <= length <= 1024 or 1776 <= length <= 1900)
             and type(getattr(gdn, "in_proj_qkv", None)) is nn.Linear
-            and prev.dtype == src.dtype == weight.dtype == lut.dtype == mx.bfloat16):
+            and prev.dtype == src.dtype == packed.dtype == lut.dtype == mx.bfloat16):
         rows = 4 if length <= 1024 else 2
-        return _prefill_conv(
-            inputs=[prev, src, pair[1], lut], template=[("D", rows)],
-            grid=(((length + rows - 1) // rows) * 1024, 1, 1), threadgroup=(128, 1, 1),
-            output_shapes=[(1, length, heads, 128) for heads in (16, 16, 32)],
-            output_dtypes=[mx.bfloat16] * 3,
-        )
-    return _run_qkv(prev, src, pair[1], lut)
+        return _conv_heads(prev, src, packed, lut, 0, 32, rows)
+    return _run_qkv(prev, src, packed, lut)
 
 
 def _run_qkv(prev, src, packed, lut):
@@ -250,13 +263,13 @@ _paired_body = """    uint j = lane % 8;
     float s[2][16];
     for (uint r = 0; r < 2; ++r)
         for (uint i = 0; i < 16; ++i)
-            s[r][i] = initial[start + r * 128 + i];
+            s[r][i] = initial[first * 16384 + start + r * 128 + i];
 
     for (int t = 0; t < T; ++t) {
-        uint offset = key + t * 512;
+        uint offset = key + t * (16 * heads);
         auto k4 = reinterpret_cast<const device bfloat4*>(k) + offset;
         auto q4 = reinterpret_cast<const device bfloat4*>(q) + offset;
-        float gate = g[t * 32 + h];
+        float gate = g[t * 32 + first + h];
         float part[2][4];
         for (uint r = 0; r < 2; ++r) {
             for (uint p = 0; p < 4; ++p) {
@@ -269,13 +282,13 @@ _paired_body = """    uint j = lane % 8;
             }
         }
         float delta[2];
-        bfloat2 value = reinterpret_cast<const device bfloat2*>(v)[t * 2048 + row / 2];
+        bfloat2 value = reinterpret_cast<const device bfloat2*>(v)[t * (64 * heads) + row / 2];
         for (uint r = 0; r < 2; ++r) {
             float x = (part[r][0]+part[r][1]) + (part[r][2]+part[r][3]);
             x += simd_shuffle_xor(x, 1);
             x += simd_shuffle_xor(x, 2);
             x += simd_shuffle_xor(x, 4);
-            delta[r] = (float(value[r]) - x) * float(beta[t * 32 + h]);
+            delta[r] = (float(value[r]) - x) * float(beta[t * 32 + first + h]);
         }
         for (uint r = 0; r < 2; ++r) {
             for (uint p = 0; p < 4; ++p) {
@@ -296,7 +309,7 @@ _paired_body = """    uint j = lane % 8;
             out[r] = bfloat(x);
         }
         if (j == 0)
-            reinterpret_cast<device bfloat2*>(y)[t * 2048 + row / 2] = out;
+            reinterpret_cast<device bfloat2*>(y)[t * (64 * heads) + row / 2] = out;
     }
     for (uint r = 0; r < 2; ++r)
         for (uint i = 0; i < 16; ++i)
@@ -309,6 +322,7 @@ _paired = mx.fast.metal_kernel(
     output_names=["y", "final"],
     source="""
     uint lane = thread_index_in_simdgroup;
+    constexpr uint first = 0, heads = 32;
     uint h = thread_position_in_grid.z;
     uint group = thread_position_in_grid.y;
     """ + _paired_body,
@@ -397,20 +411,23 @@ def _paired_z_kernel():
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint T = x_shape[1];
-    // Start dense Z with 64 projection-only groups. Rotating the grid
-    // preserves both the 512 recurrent pieces and every projection tile.
+    // Stage 1 updates the first 16 heads while projecting the other 16.
+    // Stage 2 updates the other 16 while projecting all of Z.
+    constexpr uint first = STAGE == 2 ? 16 : 0;
+    constexpr uint heads = STAGE ? 16 : 32;
+    constexpr uint shift = STAGE ? 128 : 64;
     if constexpr (DENSE_Z) {
-        gid = gid < 64 ? gid + threadgroups_per_grid.x - 64 : gid - 64;
+        gid = gid < shift ? gid + threadgroups_per_grid.x - shift : gid - shift;
     }
-    // The first 256 logical groups split their SIMD groups evenly
-    // between recurrence and projection. The rest only project.
-    if (gid < 256 && sg < 2) {
-        uint h = gid / 8;
-        uint group = (gid % 8) * 2 + sg;
+    constexpr uint nrec = STAGE ? 4 : 2;
+    constexpr uint split = 16 * heads / nrec;
+    if (gid < split && sg < nrec) {
+        uint h = (gid * nrec + sg) / 16;
+        uint group = (gid * nrec + sg) % 16;
     """ + _paired_body + """
         return;
     }
-    uint tile = gid * 4 + sg - min(gid + 1, 256u) * 2;
+    uint tile = gid * 4 + sg - min(gid + 1, split) * nrec;
     if constexpr (Z_START > 0) {
         T -= Z_START;
         if (tile >= 64 * ((T + 31) / 32)) return;
@@ -427,6 +444,9 @@ def _paired_z_kernel():
         tr = 4 * full + tail / 64;
         tc = tail % 64;
     }
+    // Stage 1 reads Q1, K1 and V1 in their original channel locations.
+    uint wc = tc;
+    if constexpr (STAGE == 1) wc += tc < 16 ? 16 : (tc < 32 ? 32 : 64);
     auto bp = (const device BF*)w + tc * 256 * 4 * 32 + lane;
     Acc acc[2][4] = {};
     #pragma clang loop unroll(disable)
@@ -448,7 +468,7 @@ def _paired_z_kernel():
                 if constexpr (DENSE_Z) {
                     #pragma clang loop unroll(full)
                     for (uint h = 0; h < 2; ++h) {
-                        uint row = tc * 64 + n * 16 + h * 8 + r;
+                        uint row = wc * 64 + n * 16 + h * 8 + r;
                         auto b = *(const device bfloat4*)(w + row * 4096 + (p + j) * 16 + c);
                         #pragma clang loop unroll(full)
                         for (uint i = 0; i < 4; ++i) wt[j][n][4 * h + i] = b[i];
@@ -506,8 +526,40 @@ def paired_z(gdn, x, q, k, v, a, b, state, *, z_start=0):
     tiles = max(512, 64 * ((length - z_start + 31) // 32))
     return _paired_z_kernel()(
         inputs=[x, proj.weight if dense else _packed_z(proj), q, k, v, g, beta, state],
-        template=[("DENSE_Z", dense), ("Z_START", z_start)],
+        template=[("DENSE_Z", dense), ("Z_START", z_start), ("STAGE", 0)],
         grid=((512 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
         output_shapes=[v.shape, state.shape, (1, length - z_start, 32, 128)],
         output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
     )
+
+
+def split_update(gdn, x, panel, initial, prev, lut):
+    """Project QKV in two independent head groups and overlap both updates."""
+    from sash.apple_dense import dense_gdn_qkv
+
+    length = x.shape[1]
+    src, b, a = dense_gdn_qkv(gdn, x, panel, half=True)
+    g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
+    if initial is None:
+        initial = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+    if prev is None:
+        prev = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
+    weight = _conv_weight(gdn)
+    tiles = 64 * ((length + 31) // 32)
+
+    def stage(which, rows, projection):
+        q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
+        return _paired_z_kernel()(
+            inputs=[x, projection.weight, q, k, v, g, beta, initial],
+            template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", which)],
+            grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
+            output_shapes=[v.shape, (1, 16, 128, 128), x.shape],
+            output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
+        )
+
+    y0, f0, other = stage(1, src, gdn.in_proj_qkv)
+    y1, f1, z = stage(2, other, gdn.in_proj_z)
+    left = mx.split(src[:, -3:], [1024, 2048], axis=-1)
+    right = mx.split(other[:, -3:], [1024, 2048], axis=-1)
+    tail = mx.concatenate([t for pair in zip(left, right, strict=True) for t in pair], axis=-1)
+    return (y0, y1), mx.concatenate((f0, f1), axis=1), z.reshape(1, length, 32, 128), tail

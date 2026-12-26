@@ -69,3 +69,86 @@ class PairedZTests(unittest.TestCase):
             self.assertIsNot(current, previous)
             self.assertNotIn("_prefill_z_tiles", proj.parameters())
             previous = current
+
+    def test_split_update_bitwise(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        if (mx.default_device() != mx.gpu or not mx.metal.is_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"
+                or not mx.metal.is_nax_available()):
+            self.skipTest("requires the M5 matrix layout")
+        from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update
+        from mlx_vlm.models.qwen3_5.language import Qwen3_5DecoderLayer
+        from sash import apple_gdn, apple_replay
+        from sash.apple_dense import dense_input
+        from sash.apple_gdn import split_update
+
+        mx.random.seed(325)
+        config = SimpleNamespace(
+            hidden_size=4096, intermediate_size=32, full_attention_interval=4,
+            linear_num_value_heads=32, linear_num_key_heads=16, linear_key_head_dim=128,
+            linear_value_head_dim=128, linear_conv_kernel_dim=4, rms_norm_eps=1e-6)
+        layer = Qwen3_5DecoderLayer(config, 0)
+        layer.set_dtype(mx.bfloat16)
+        layer.eval()
+        gdn = layer.linear_attn
+        gdn.norm.weight = mx.random.normal((128,), dtype=mx.bfloat16)
+        mx.eval(layer.parameters())
+        lut = apple_gdn.silu_table()
+        history = mx.random.normal((1, 3, 8192), dtype=mx.bfloat16)
+        state = mx.random.normal((1, 32, 128, 128))
+
+        def check(name, got, ref):
+            self.assertEqual(got.shape, ref.shape, name)
+            self.assertEqual(got.dtype, ref.dtype, name)
+            bits = mx.uint32 if ref.dtype == mx.float32 else mx.uint16
+            self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
+
+        for rows in (895, 896, 1791, 1798):
+            x, panel = dense_input(layer, mx.random.normal((1, rows, 4096), dtype=mx.bfloat16))
+            self.assertIsNotNone(panel)
+
+            # Preserve the reference's 1024-row chunking, including the two thin gates.
+            def project(proj, inputs=x):
+                return mx.concatenate([proj(inputs[:, i:i + 1024]) for i in range(0, rows, 1024)], axis=1)
+
+            src = project(gdn.in_proj_qkv)
+            z = project(gdn.in_proj_z).reshape(1, rows, 32, 128)
+            b, a = project(gdn.in_proj_b), project(gdn.in_proj_a)
+            for prev, initial in ((None, None), (history, state)):
+                with self.subTest(rows=rows, cached=initial is not None):
+                    prefix = mx.zeros_like(history) if prev is None else prev
+                    conv = nn.silu(gdn.conv1d(mx.concatenate((prefix, src), axis=1)))
+                    q, k, v = (t.reshape(1, rows, -1, 128) for t in mx.split(conv, [2048, 4096], -1))
+                    q, k = gdn._normalize_qk(q, k)
+                    y, final = gated_delta_update(q, k, v, a, b, gdn.A_log, gdn.dt_bias,
+                                                  state=initial, use_kernel=True)
+
+                    def inspect(*args):
+                        result = split_update(*args)
+                        (y0, y1), _, gate, _ = result
+                        check("recurrence", mx.concatenate((y0, y1), axis=2), y)
+                        check("Z", gate, z)
+                        return result
+
+                    cache = [prev, initial]
+                    with (patch.object(apple_gdn, "_conv_heads", wraps=apple_gdn._conv_heads) as heads,
+                          patch.object(apple_gdn, "split_update", side_effect=inspect) as update):
+                        projected = apple_replay._linear_attention(
+                            layer, x, cache, None, 0, lut, rows > 1024, panel=panel)
+                    update.assert_called_once()
+                    # Inspect every projected row before convolution discards the raw channels.
+                    left, right = (call.args[1] for call in heads.call_args_list)
+                    q0, q1, k0, k1, v0, v1 = mx.split(src, [1024, 2048, 3072, 4096, 6144], -1)
+                    check("QKV left", left, mx.concatenate((q0, k0, v0), axis=-1))
+                    check("QKV right", right, mx.concatenate((q1, k1, v1), axis=-1))
+                    check("history", cache[0], src[:, -3:])
+                    check("state", cache[1], final)
+                    check("output", projected, project(gdn.out_proj, gdn.norm(y, z).reshape(x.shape)))
+
+        # A broadcastable parameter bypasses the split. Preserve the ordinary
+        # long-window projection schedule when that optimization is inactive.
+        gdn.A_log = gdn.A_log.reshape(1, 32)
+        x = mx.zeros((1, 1792, 4096), dtype=mx.bfloat16)
+        self.assertIsNone(dense_input(layer, x)[1])

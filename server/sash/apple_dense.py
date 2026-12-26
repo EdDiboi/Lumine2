@@ -44,8 +44,13 @@ _panel = """
     uint span = min(uint(x_shape[0])*subtiles-first, panel);
     uint tile = first + (idx-first*ncol) % span;
     uint col = (idx-first*ncol) / span;
-    auto left = left_base + col * channels * K;
-    auto right = right_base + col * channels * K;
+    uint wc = col;
+#ifdef GDN_QKV
+    // For a half projection read Q0, K0 and V0 directly from the unmodified matrix.
+    if constexpr (N == 4096) wc += min(col / 32, 2u) * 32;
+#endif
+    auto left = left_base + wc * channels * K;
+    auto right = right_base + wc * channels * K;
     uint offset = (tile/subtiles)*(K/16)*packed_tm + (tile%subtiles)*TM;
     auto a = (const device BF*)x + offset*32 + lane;
 """
@@ -227,10 +232,11 @@ _qkv_gates = mx.fast.metal_kernel(
     input_names=["x", "w", "src", "bw", "aw"], output_names=["y", "out_b", "out_a"],
     header=_header,
     source="""
+    #define GDN_QKV
     uint tid = thread_position_in_grid.x;
-    if (tid >= uint(x_shape[0]) * 8192) {
+    if (tid >= uint(x_shape[0]) * N) {
     """ + _layout + """
-        uint id = (tid - uint(x_shape[0]) * 8192) / 32;
+        uint id = (tid - uint(x_shape[0]) * N) / 32;
         uint slab = id / 2;
         auto gate = (id & 1) ? aw : bw;
         auto dst = (id & 1) ? out_a : out_b;
@@ -273,15 +279,16 @@ _qkv_gates = mx.fast.metal_kernel(
 )
 
 
-def dense_gdn_qkv(gdn, x, packed):
+def dense_gdn_qkv(gdn, x, packed, *, half=False):
     """Use only when dense_input has verified all three BF16 projections."""
     tiles, _, tm, _, _ = packed.shape
     rows = x.shape[1]
+    width = 4096 if half else 8192
     return _qkv_gates(
         inputs=[packed, gdn.in_proj_qkv.weight, x, gdn.in_proj_b.weight, gdn.in_proj_a.weight],
-        template=[("K", 4096), ("N", 8192), ("TM", tm)],
-        grid=(tiles * (8192 + tm * 64), 1, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(1, rows, 8192), (1, rows, 32), (1, rows, 32)], output_dtypes=[mx.bfloat16] * 3,
+        template=[("K", 4096), ("N", width), ("TM", tm)],
+        grid=(tiles * (width + tm * 64), 1, 1), threadgroup=(64, 1, 1),
+        output_shapes=[(1, rows, width), (1, rows, 32), (1, rows, 32)], output_dtypes=[mx.bfloat16] * 3,
     )
 
 
@@ -362,7 +369,13 @@ def dense_input(layer, x):
     rows = x.shape[1]
     if layer.is_linear:
         gdn = layer.linear_attn
-        if (not _projection_layout(gdn.in_proj_qkv, rows, 8192)
+        # The split GDN update can use packed 64-row tiles on the long window
+        # without changing the native Q or output projection at that length.
+        split_long = (1776 <= rows <= 1792 and not getattr(gdn, "training", True)
+                      and _dense(gdn.in_proj_qkv, 4096, 8192)
+                      and _dense(gdn.in_proj_z, 4096, 4096)
+                      and gdn.A_log.shape == gdn.dt_bias.shape == (32,))
+        if (not (split_long or _projection_layout(gdn.in_proj_qkv, rows, 8192))
                 or not _dense(gdn.in_proj_b, 4096, 32) or not _dense(gdn.in_proj_a, 4096, 32)):
             return norm(x), None
     elif not _projection_layout(layer.self_attn.q_proj, rows, 8192):
@@ -449,7 +462,7 @@ def dense_qkv(attn, x, split_kv, *, packed=None):
 # RMSNorm roundings, and FP32 gate. Repeat the last input for padded rows.
 _gated_pack = mx.fast.metal_kernel(
     name="prefill_dense_gdn_pack_paired",
-    input_names=["x", "z", "weight"], output_names=["out"],
+    input_names=["x", "right", "z", "weight"], output_names=["out"],
     source="""
     using Fragment = vec<bfloat, 8>;
     uint lane = thread_index_in_simdgroup;
@@ -461,12 +474,16 @@ _gated_pack = mx.fast.metal_kernel(
     for (uint h = 0; h < 2; ++h) {
         uint t = row + 8*h;
 
-    uint base = min(t, uint(x_shape[1]-1)) * 4096 + head * 128 + lane * 4;
+    // For split recurrence read the two compact 16-head arrays in place.
+    uint token = min(t, uint(x_shape[1]-1));
+    uint base = token * 4096 + head * 128 + lane * 4;
+    uint index = SPLIT ? token * 2048 + (head % 16) * 128 + lane * 4 : base;
+    auto source = SPLIT && head >= 16 ? right : x;
     bfloat4 result;
     float acc = 0.0f;
     float value[4];
     for (uint j = 0; j < 4; ++j) {
-        value[j] = float(x[base + j]);
+        value[j] = float(source[index + j]);
         acc += value[j] * value[j];
     }
     float rstd = metal::precise::rsqrt(simd_sum(acc) / 128.0f + 1.e-6f);
@@ -488,7 +505,7 @@ _gated_pack = mx.fast.metal_kernel(
 )
 
 
-def dense_gated_project(proj, x, z, weight):
+def dense_gated_project(proj, x, z, weight, *, right=None):
     """The caller checked the BF16 gated norm and combined prefill layout."""
     rows = x.shape[1]
     if not _projection_layout(proj, rows, 4096):
@@ -496,7 +513,8 @@ def dense_gated_project(proj, x, z, weight):
     tm = _row_blocks(rows)
     tiles = (rows + 16 * tm - 1) // (16 * tm)
     packed = _gated_pack(
-        inputs=[x, z, weight], template=[("TM", tm)],
+        inputs=[x, x if right is None else right, z, weight],
+        template=[("TM", tm), ("SPLIT", right is not None)],
         grid=(tiles * tm * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16],
     )[0]
