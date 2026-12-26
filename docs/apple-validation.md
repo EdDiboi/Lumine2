@@ -18,7 +18,7 @@ The two checkpoints have different weights. Compare each one to its own baseline
 
 ### Optional BF16 decode cache
 
-On an M5 Max, use the following command to trade 9.66 GiB of additional unified memory for faster short and 16–17 token verification passes.
+On an M5 Max, use the following command to trade 9.66 GiB of additional unified memory to speed up action verification. The cache is used for short passes and joint verification of the forced marker with 9–17 proposed tokens.
 
 ```bash
 LUMINE_COMPACT_DECODE=1 LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
@@ -26,7 +26,7 @@ LUMINE_COMPACT_DECODE=1 LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/mac
 
 The cache packs groups of eight BF16 weights and reads the original group whenever a value does not fit. It preserves the original precision and accumulation order. The service checks the device, projection layouts, MLX allocation limit and available memory at startup. If the cache cannot be built, the regular path remains available. Set `LUMINE_COMPACT_DECODE=0` or omit the variable to disable it. This option leaves the 8-bit checkpoint and language prefill unchanged.
 
-On a 140-frame replay, 55 frames used short passes of one to nine rows. The median paired decode saving was 14.8 ms on those frames and 0.6 ms across the full replay. The remaining frames typically used the existing joint projection with 12 verifier rows. All 1,824,950 action scores, sampled tokens, final cache tensors and sampling states matched with the option on and off.
+A 140-frame test decoded each observation with and without the cache from identical model and sampling states. The cache was faster on 88 frames. The median paired saving was 3.69 ms. Latency varied under GPU load, and mean decode time was nearly unchanged at 175.33 ms without the cache and 175.76 ms with it. All 1,824,950 scores, sampled tokens, final cache tensors and sampling states matched. A separate 12-row test also verified recovery from a forced prediction miss.
 
 ### When preparation helps
 

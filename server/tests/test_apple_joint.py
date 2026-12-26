@@ -132,11 +132,11 @@ class JointVerifierTests(unittest.TestCase):
             proj.weight = storage[4:].reshape(weight.shape)
             self.assertTrue(joint_weights_supported(model))
 
-    def test_packed_joint_nax_matches_plain_with_escapes(self):
+    def test_packed_joint_matches_plain_with_escapes(self):
         import mlx.core as mx
         import mlx.nn as nn
         from sash.apple_compact import _supported, prepare
-        from sash.apple_joint_nax import pair
+        from sash.apple_joint import _pair
 
         if mx.default_device() != mx.gpu or not _supported():
             self.skipTest("requires supported M5 attention")
@@ -156,11 +156,11 @@ class JointVerifierTests(unittest.TestCase):
             packed = prepare(proj)
             self.assertTrue(mx.all(packed[0][:2, 0] == 0xffffffff).item())
             marker = mx.random.normal((1, 1, k), dtype=mx.bfloat16)
-            for length in (16, 17):
+            for length in range(9, 18):
                 draft = mx.random.normal((1, length, k), dtype=mx.bfloat16)
                 with self.subTest(n=n, k=k, length=length):
-                    expected = pair(marker, draft, weight)
-                    actual = pair(marker, draft, weight, packed)
+                    expected = _pair(proj, marker, draft)
+                    actual = _pair(proj, marker, draft, compact=True)
                     for ref, got in zip(expected, actual, strict=True):
                         self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item())
 
@@ -236,15 +236,16 @@ class JointVerifierTests(unittest.TestCase):
                 for u, v in zip(x.state, y.state, strict=True):
                     equal(u, v)
 
-        for n in range(9, 18):
-            with self.subTest(n=n):
+        lengths = [(n, compact) for n in range(9, 18) for compact in (False, True)]
+        for n, compact in lengths:
+            with self.subTest(n=n, compact=compact):
                 original, actual = _branch_cache(mx, cache), _branch_cache(mx, cache)
                 block = list(range(1, n + 1))
                 point = mx.full((3, 1, 1), 619, dtype=mx.int32)
                 marker = model.embed_tokens(mx.array([[0]]))
                 for layer, entry in zip(layers, original, strict=True):
                     marker = layer(marker, mask=None, cache=entry, position_ids=point)
-                hidden, prediction = verify_after_marker(model, 0, block, 619, actual)
+                hidden, prediction = verify_after_marker(model, 0, block, 619, actual, compact=compact)
                 equal(model.norm(marker), hidden)
                 same(original, actual)
                 positions = mx.contiguous(mx.broadcast_to(mx.arange(620, 620 + n), (3, 1, n)))

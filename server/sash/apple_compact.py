@@ -50,13 +50,17 @@ _pack = mx.fast.metal_kernel(
 
 
 _unpack = r"""
+inline uint4 expand_octet(uint2 a, uint b, uint base) {
+    uint c = ((a.x >> 11) & 0x000f000fu) | ((a.y >> 7) & 0x00f000f0u)
+           | ((b >> 3) & 0x07000700u) | ((b << 1) & 0x80008000u);
+    return uint4(a & 0x87ff87ffu, b & 0x87ff87ffu, c) + uint4(base * 0x800080u);
+}
+
 inline uint4 unpack_octet(const device bfloat* weight, const device uint* mainw,
                           const device uint* subw, uint i, uint base) {
     uint2 a = ((const device uint2*)mainw)[i];
     uint b = subw[i];
-    uint c = ((a.x >> 11) & 0x000f000fu) | ((a.y >> 7) & 0x00f000f0u)
-           | ((b >> 3) & 0x07000700u) | ((b << 1) & 0x80008000u);
-    uint4 q = uint4(a & 0x87ff87ffu, b & 0x87ff87ffu, c) + uint4(base * 0x800080u);
+    uint4 q = expand_octet(a, b, base);
     if (a.x == 0xffffffffu) {
         uint idx = (i / 32) * 64 + i % 32;
         auto src = (const device uint2*)weight;
@@ -65,6 +69,107 @@ inline uint4 unpack_octet(const device bfloat* weight, const device uint* mainw,
     return q;
 }
 """
+
+
+_joint_wide = mx.fast.metal_kernel(
+    name="lumine_joint_wide_bf16_octets", input_names=["marker", "draft", "weight", "mainw", "subw"],
+    output_names=["single", "rows"], header=_unpack, compile_options={"math_mode": "safe"},
+    source=r"""
+    // Two passes over verifier rows, with two output channels per half SIMD group.
+    uint lane = thread_index_in_simdgroup % 16;
+    uint tile = thread_position_in_grid.x / 16;
+    uint col = (tile / 256 * 128 + tile % 128) * 2;
+    uint row = tile / 128 % 2 * R;
+    auto d = (const device bfloat4*)draft + lane;
+    auto m = (const device bfloat4*)marker + lane;
+    float sums[R][2] = {};
+    float even[2] = {}, odd[2] = {};
+    #pragma clang loop unroll(disable)
+    for (uint p = 0; p < K/4; p += 128) {
+        float partial[R][2] = {};
+        // Limit live operands to four quads while retaining the eight-dot subtotal.
+        #pragma clang loop unroll(disable)
+        for (uint block = 0; block < 2; ++block) {
+            uint off = p + block*64;
+            float4 tape[2][4];
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; ++h) {
+                uint bad = 0;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 2; ++j) {
+                    uint i = (col+h)*(K/8) + off/2 + lane + j*16;
+                    uint2 a = ((const device uint2*)mainw)[i];
+                    uint4 q = expand_octet(a, subw[i], B);
+                    bad |= uint(a.x == 0xffffffffu);
+                    tape[h][j] = float4(as_type<bfloat4>(q.xy));
+                    tape[h][j+2] = float4(as_type<bfloat4>(q.zw));
+                }
+                if (bad) {
+                    auto w = (const device bfloat4*)weight + (col+h)*(K/4) + off + lane;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; ++j) tape[h][j] = float4(w[j*16]);
+                }
+            }
+            if (!row) {
+                // The marker keeps the two original 32-lane GEMV streams.
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; j += 2) {
+                    float4 a = float4(m[off+j*16]), b = float4(m[off+(j+1)*16]);
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 2; ++h) {
+                        #pragma clang loop unroll(full)
+                        for (uint c = 0; c < 4; ++c) {
+                            even[h] += a[c] * tape[h][j][c];
+                            odd[h] += b[c] * tape[h][j+1][c];
+                        }
+                    }
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < R; ++r) {
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; ++j) {
+                    float4 a = float4(d[off+min(row+r, uint(draft_shape[1]-1))*(K/4)+j*16]);
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 2; ++h) partial[r][h] += dot(tape[h][j], a);
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < R; ++r) {
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; ++h) sums[r][h] += partial[r][h];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint h = 0; h < 2; ++h) {
+        if (!row) {
+            float s = even[h] + odd[h];
+            #pragma clang loop unroll(full)
+            for (ushort k = 8; k > 0; k /= 2) s += simd_shuffle_down(s, k);
+            if (!lane) single[col+h] = bfloat(s);
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < R; ++r) {
+            float s = sums[r][h];
+            #pragma clang loop unroll(full)
+            for (ushort k = 8; k > 0; k /= 2) s += simd_shuffle_down(s, k);
+            if (!lane && row+r < draft_shape[1]) rows[(row+r)*N+col+h] = bfloat(s);
+        }
+    }
+""")
+
+
+def pair_wide(marker, draft, weight, packed):
+    """Project a marker and a short verifier after joint input validation."""
+    n, k = weight.shape
+    length = draft.shape[1]
+    assert 9 <= length <= 15 and n % 256 == 0 and k % 512 == 0
+    return _joint_wide(
+        inputs=[marker, draft, weight, *packed],
+        template=[("N", n), ("K", k), ("B", _base(weight)), ("R", (length + 1) // 2)],
+        grid=(n * 16, 1, 1), threadgroup=(64, 1, 1),
+        output_shapes=[(1, 1, n), (1, length, n)], output_dtypes=[mx.bfloat16] * 2)
 
 
 _gemv = mx.fast.metal_kernel(
@@ -338,6 +443,7 @@ def initialize(model):
         for (_, width), proj in examples.items():
             x = mx.zeros((1, 17, width), dtype=mx.bfloat16)
             mx.eval([project(proj, x[:, :n]) for n in (1, 2, 3, 4, 5, 6, 7, 9, 16, 17)])
+            mx.eval([pair_wide(x[:, :1], x[:, :n], proj.weight, prepare(proj)) for n in (10, 12, 14, 15)])
             mx.eval([pair(x[:, :1], x[:, :n], proj.weight, prepare(proj)) for n in (16, 17)])
     except (RuntimeError, MemoryError, ValueError):
         for proj in projections:

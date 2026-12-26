@@ -97,8 +97,7 @@ def _pair(proj, m, d, *, compact=False):
         return proj(m), proj(d)
     packed = None
     if compact:
-        # A replaced weight must pass alignment checks even when a short
-        # joint projection uses the original array directly.
+        # Recheck the layout before caching a replacement weight.
         cached = vars(proj).get("_compact_bf16")
         if cached is None or cached[0] is not proj.weight:
             from sash.apple_compact import prepare
@@ -108,6 +107,10 @@ def _pair(proj, m, d, *, compact=False):
                 return proj(m), proj(d)
         else:
             packed = cached[1]
+    if length <= 15 and packed is not None:
+        from sash.apple_compact import pair_wide
+
+        return pair_wide(m, d, proj.weight, packed)
     if length in (16, 17):
         from sash.apple_joint_nax import pair
 
