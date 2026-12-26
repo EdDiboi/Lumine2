@@ -121,6 +121,9 @@ class PairedZTests(unittest.TestCase):
             h = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
             x, panel = dense_input(layer, h)
             self.assertEqual(panel is None, affine)
+            # Supply the original hidden rows on the panel-only path. Any accidental
+            # read of these values would change both the recurrence and the Z output.
+            inputs = h if not affine and rows in (895, 896) else x
             residual = h if affine else None
 
             # Preserve the reference's 1024-row chunking, including the two thin gates.
@@ -150,7 +153,7 @@ class PairedZTests(unittest.TestCase):
                     with (patch.object(apple_gdn, "_conv_heads", wraps=apple_gdn._conv_heads) as heads,
                           patch.object(apple_gdn, "split_update", side_effect=inspect) as update):
                         projected = apple_replay._linear_attention(
-                            layer, x, cache, None, 0, lut, rows > 1024, panel=panel, residual=residual)
+                            layer, inputs, cache, None, 0, lut, rows > 1024, panel=panel, residual=residual)
                     update.assert_called_once()
                     # Inspect every projected row before convolution discards the raw channels.
                     left, right = (call.args[1] for call in heads.call_args_list)

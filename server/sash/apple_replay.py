@@ -130,15 +130,16 @@ class ImageRows:
     previous: tuple | None = None
     suffix: tuple | None = None
     affine: bool = field(init=False, default=False)
+    panel: mx.array | None = field(init=False, default=None)
 
     def begin(self, layer, h):
         from sash.apple_affine import _affine, _dense, _prefill, _weights
-        from sash.apple_dense import _linear_output, _pack_input
+        from sash.apple_dense import _linear_output, _pack_input, dense_input
 
         gdn = layer.linear_attn
         norm = layer.input_layernorm
         rows = h.shape[1]
-        self.previous = self.suffix = None
+        self.previous = self.suffix = self.panel = None
         qkv, z = gdn.in_proj_qkv, gdn.in_proj_z
         self.affine = (895 <= rows <= 910 or 1791 <= rows <= 1810) and (
             _affine(qkv, 4096, 8192) and _affine(z, 4096, 4096))
@@ -156,12 +157,18 @@ class ImageRows:
                 or not isinstance(saved[1], tuple) or len(self.weights) != len(saved[1])
                 or any(w is not s for w, s in zip(self.weights, saved[1], strict=True))
                 or (self.current is not None and self.offset < 880)):
+            if not self.affine and self.current is not None and (881 <= rows <= 912 or 1776 <= rows <= 1808):
+                inputs, self.panel = dense_input(layer, h, keep_rows=True)
+                return inputs
             return norm(h)
         # Both recurrence stages must see a full image. A short saved
         # projection would leave fewer rows than the kernel's input length.
         shapes = ((1, 880, 4096),) * 3 if self.affine else (
             (1, 880, 4096), (1, 880, 8192), (1, 880, 32, 128))
-        if (not isinstance(saved[2], tuple) or len(saved[2]) != 3
+        if not self.affine and isinstance(saved[2], tuple) and len(saved[2]) == 4:
+            # Split QKV stores X, Q0/K0/V0, Q1/K1/V1 and Z as four independent views.
+            shapes = ((1, 880, 4096),) * 3 + ((1, 880, 32, 128),)
+        if (not isinstance(saved[2], tuple) or len(saved[2]) != len(shapes)
                 or any(not isinstance(t, mx.array) or t.dtype != mx.bfloat16 or t.shape != shape
                        for t, shape in zip(saved[2], shapes, strict=True))):
             return norm(h)
@@ -189,7 +196,7 @@ class ImageRows:
             values = tuple(t[:, start:start + 880] for t in (inputs, mixed, z))
             self.current.projected = self.current.features, self.weights, values
         if self.previous is not None:
-            return mx.concatenate((self.previous[2], z), axis=1)
+            return mx.concatenate((self.previous[-1], z), axis=1)
         return z
 
 
@@ -199,6 +206,8 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
     B, S, _ = inputs.shape
     if index != 0:
         image = None
+    elif image is not None and image.panel is not None:
+        panel, image.panel = image.panel, None
     dense = lut is not None and record is None and S >= 768 and type(gdn.in_proj_qkv) is nn.Linear
     if (panel is not None and dense and not gdn.training
             and (880 <= S <= 912 or 1280 <= S < 1536 or 1776 <= S <= 1808)
@@ -207,7 +216,8 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
         from sash.apple_gdn import split_update
 
         if _dense(gdn.in_proj_z, 4096, 4096):
-            (out, right), final, z, cache[0] = split_update(gdn, inputs, panel, cache[1], cache[0], lut)
+            (out, right), final, z, cache[0] = split_update(
+                gdn, inputs, panel, cache[1], cache[0], lut, None, image)
             return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, True, True, right=right)
     if (residual is not None and panel is None and record is None and lut is not None
             and input_projections is None and not gdn.training
@@ -228,10 +238,14 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
             return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, False, True, right=right)
     if image is not None and image.affine:
         image = None
+    prefix = ()
     if input_projections is not None:
         mixed_qkv, z = input_projections
     elif image is not None and image.previous is not None:
-        mixed_qkv = mx.concatenate((image.previous[1], image.suffix[1]), axis=1)
+        if len(image.previous) == 4:
+            prefix, mixed_qkv = image.previous[1:3], image.suffix[1]
+        else:
+            mixed_qkv = mx.concatenate((image.previous[1], image.suffix[1]), axis=1)
     elif panel is not None:
         from sash.apple_dense import dense_gdn_qkv
 
@@ -244,7 +258,8 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
         mixed_qkv = draft.project(gdn.in_proj_qkv, inputs)
     else:
         mixed_qkv = gdn.in_proj_qkv(inputs)
-    packed = lut is not None and mixed_qkv.dtype == mx.bfloat16 and mixed_qkv.shape == (1, S, 8192)
+    length = S - 880 if prefix else S
+    packed = lut is not None and mixed_qkv.dtype == mx.bfloat16 and mixed_qkv.shape == (1, length, 8192)
     combined = packed and record is None and S >= 768 and not gdn.training
     if not combined:
         if input_projections is None:
@@ -261,10 +276,11 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
         packed = (packed and not gdn.training and state is not None
                   and state.shape == (1, 32, 128, 128) and state.dtype == mx.float32)
     if packed:
-        from sash.apple_gdn import cached_qkv
+        from sash.apple_gdn import cached_qkv, split_tail
 
-        cache[0] = _window(conv_state, mixed_qkv, S)
-        q, k, v = cached_qkv(conv_state, mixed_qkv, gdn, lut)
+        history = split_tail(*prefix) if prefix and length < 3 else conv_state
+        cache[0] = _window(history, mixed_qkv, length)
+        q, k, v = cached_qkv(conv_state, mixed_qkv, gdn, lut, prefix=prefix)
     else:
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
         cache.update_window(0, conv_input, width)

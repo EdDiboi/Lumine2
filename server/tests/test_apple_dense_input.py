@@ -1,6 +1,7 @@
 """Check joint weighted input, dense QKV and the two 32-wide gate projections."""
 import importlib.util
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 
@@ -48,3 +49,52 @@ class DenseInputTests(unittest.TestCase):
         norm.eps = 1.e-6
         gdn.in_proj_a.bias = mx.zeros((32,), dtype=mx.bfloat16)
         self.assertIsNone(dense_input(layer, x)[1])
+
+    def test_shared_input_panel(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash import apple_dense as dense
+
+        mx.random.seed(2261)
+
+        def linear(width):
+            proj = nn.Linear(1, 1, bias=False)
+            proj.weight = mx.random.uniform(-0.03, 0.03, (width, 4096), dtype=mx.bfloat16)
+            mx.eval(proj.weight)
+            return proj
+
+        norm = nn.RMSNorm(4096, eps=1.e-6)
+        norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
+        attn = SimpleNamespace(q_proj=linear(8192), k_proj=linear(1024), v_proj=linear(1024))
+        layer = SimpleNamespace(input_layernorm=norm, is_linear=False, self_attn=attn)
+
+        def equal(a, b):
+            self.assertEqual(a.shape, b.shape)
+            self.assertEqual(a.dtype, b.dtype)
+            self.assertTrue(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item())
+
+        for n in (895, 896, 897):
+            with self.subTest(rows=n):
+                x = mx.random.normal((1, n * 2, 4096), dtype=mx.bfloat16)[:, ::2]
+                with patch.object(dense, "_input_panel", wraps=dense._input_panel) as panel_norm:
+                    src, panel = dense.dense_input(layer, x)
+                self.assertEqual(panel_norm.call_count, int(n in (895, 896)))
+                ref = norm(x)
+                tm = dense._row_blocks(n)
+                equal(panel, dense._pack_input(ref, (n + 16 * tm - 1) // (16 * tm), tm))
+                # Supply unnormalized rows to prove that only shape metadata is read.
+                layout = x if n in (895, 896) else src
+                q, k, v = dense.dense_qkv(attn, layout, False, packed=panel)
+                equal(q, attn.q_proj(ref))
+                equal(k, attn.k_proj(ref))
+                equal(v, attn.v_proj(ref).reshape(1, n, 4, 256).transpose(0, 2, 1, 3))
+
+        # A biased K projection must receive the actual row-major RMSNorm.
+        x = mx.random.normal((1, 895, 4096), dtype=mx.bfloat16)
+        attn.k_proj.bias = mx.zeros((1024,), dtype=mx.bfloat16)
+        src, panel = dense.dense_input(layer, x)
+        self.assertIsNone(dense.dense_qkv(attn, src, False, packed=panel))
+        equal(src, norm(x))

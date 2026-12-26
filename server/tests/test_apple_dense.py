@@ -28,23 +28,26 @@ class DensePrefillTests(unittest.TestCase):
         lut = silu_table()
         norm = nn.RMSNorm(4096, eps=1.e-6)
         norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
-        for rows in (17, 767, 768, 769, 774, 784, 785, 879, 880, 881, 895, 896, 897, 901, 912,
+        for rows in (17, 767, 768, 769, 774, 784, 785, 879, 880, 881, 895, 896, *range(897, 913),
                      913, 1024, 1025, 1279, 1280, 1297, 1328, 1431, 1479, 1535, 1536,
-                     1775, 1776, 1791, 1792, 1793, 1798, 1808, 1809, 1900, 1901):
+                     1775, 1776, 1791, 1792, *range(1793, 1809), 1809, 1900, 1901):
             with self.subTest(rows=rows):
                 step = 2 if rows in (880, 895, 1791) else 1
                 x = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
                 h = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
-                if rows in (895, 896):
+                if 895 <= rows <= 912 or 1793 <= rows <= 1808:
                     with patch.object(apple_dense, "_linear_output", wraps=apple_dense._linear_output) as down:
                         result = dense_mlp(mlp, x, lut, h)
                     actual = down.call_args.args[0]
                     native = nn.silu(mlp.gate_proj(x)) * mlp.up_proj(x)
-                    if rows == 895:
-                        native = mx.concatenate([native, native[:, -1:]], axis=1)
+                    tm = 4 if rows <= 896 else 3
+                    tiles = (rows + 16 * tm - 1) // (16 * tm)
+                    padding = tiles * tm * 16 - rows
+                    if padding:
+                        native = mx.concatenate([native, mx.repeat(native[:, -1:], padding, axis=1)], axis=1)
                     # Each packed lane holds two groups of four values eight rows apart.
-                    packed = native.reshape(14, 4, 2, 2, 4, 768, 2, 2, 4)
-                    packed = packed.transpose(0, 5, 1, 3, 6, 4, 7, 2, 8).reshape(14, 768, 4, 32, 8)
+                    packed = native.reshape(tiles, tm, 2, 2, 4, 768, 2, 2, 4)
+                    packed = packed.transpose(0, 5, 1, 3, 6, 4, 7, 2, 8).reshape(tiles, 768, tm, 32, 8)
                     self.assertTrue(mx.array_equal(actual.view(mx.uint16), packed.view(mx.uint16)).item())
                 else:
                     result = dense_mlp(mlp, x, lut, h)

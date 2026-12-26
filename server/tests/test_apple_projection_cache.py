@@ -87,9 +87,33 @@ class FirstProjectionTests(unittest.TestCase):
                 self.assertEqual(first.call_args.args[1].shape[1], x.shape[1] - (880 if hit else 0))
                 self.assertEqual(split.call_count, int(x.shape[1] > 1024))
             else:
-                with patch.object(apple_gdn, "paired_z", wraps=apple_gdn.paired_z) as paired:
+                with (patch.object(apple_gdn, "paired_z", wraps=apple_gdn.paired_z) as paired,
+                      patch.object(apple_gdn, "split_update", wraps=apple_gdn.split_update) as split):
                     actual = run(x, state, request)
-                self.assertEqual(paired.call_args.kwargs.get("z_start", 0), 880 if hit else 0)
+                fresh = not hit and request.current is not None and (
+                    881 <= x.shape[1] <= 912 or 1776 <= x.shape[1] <= 1808)
+                self.assertEqual(split.call_count, int(fresh))
+                if fresh:
+                    paired.assert_not_called()
+                else:
+                    self.assertEqual(paired.call_args.kwargs.get("z_start", 0), 880 if hit else 0)
+                if request.current is not None:
+                    # Check the retained rows themselves, including a fresh suffix on a direct hit.
+                    features, weights, values = request.current.projected
+                    self.assertIs(features, request.current.features)
+                    self.assertIs(weights, request.weights)
+                    target = expected[0][:, request.offset:request.offset + 880]
+                    qkv = layer.linear_attn.in_proj_qkv(target)
+                    z = layer.linear_attn.in_proj_z(target).reshape(1, 880, 32, 128)
+                    if fresh:
+                        q0, q1, k0, k1, v0, v1 = mx.split(qkv, [1024, 2048, 3072, 4096, 6144], -1)
+                        reference = target, mx.concatenate((q0, k0, v0), -1), mx.concatenate((q1, k1, v1), -1), z
+                    else:
+                        reference = target, qkv, z
+                    for got, ref in zip(values, reference, strict=True):
+                        self.assertEqual(got.shape, ref.shape)
+                        self.assertEqual(got.dtype, ref.dtype)
+                        self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item())
             self.assertEqual(request.previous is not None, hit)
             for name, got, ref in zip(("inputs", "output", "conv", "state"), actual, expected, strict=True):
                 self.assertEqual(got.dtype, ref.dtype)
@@ -98,11 +122,30 @@ class FirstProjectionTests(unittest.TestCase):
                 self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
 
         left = frame()
-        offset = 9 if affine else 7
-        initial = mx.concatenate((rows(offset), left.features[None], rows(6)), axis=1)
-        check(initial, apple_replay.ImageRows(None, left, offset), False)
+        for offset in ((9,) if affine else (9, 10)):
+            initial = mx.concatenate((rows(offset), left.features[None], rows(6)), axis=1)
+            check(initial, apple_replay.ImageRows(None, left, offset), False)
         self.assertIsNotNone(left.projected)
-        sizes = (*range(895, 911), *range(1791, 1811)) if affine else (881, 886, 896, 902, 1024, 1776, 1791, 1798, 1900)
+        if not affine:
+            with self.assertRaisesRegex(ValueError, "retained image prefix"):
+                apple_gdn.split_update(layer.linear_attn, initial, mx.zeros((14, 256, 4, 32, 8), dtype=mx.bfloat16),
+                                       None, None, lut, image=SimpleNamespace(previous=left.projected[2]))
+            for total in (1793, 1808):
+                with self.subTest(cold=total):
+                    right = frame()
+                    offset = total - 886
+                    x = mx.concatenate((rows(offset), right.features[None], rows(6)), axis=1)
+                    check(x, apple_replay.ImageRows(None, right, offset), False)
+                    check(mx.concatenate((right.features[None], rows(16)), axis=1),
+                          apple_replay.ImageRows(right), True)
+            features, weights, values = left.projected
+            x = mx.concatenate((left.features[None], rows(16)), axis=1)
+            for i in range(len(values)):
+                bad = features, weights, (*values[:i], values[i][:, :-1], *values[i + 1:])
+                with self.subTest(split_slot=i), patch.object(left, "projected", bad):
+                    check(x, apple_replay.ImageRows(left), False)
+        sizes = (*range(895, 911), *range(1791, 1811)) if affine else (
+            881, 882, 883, 886, 896, 902, 1024, 1791, 1798, 1776, 1900, 896)
         for total in sizes:
             with self.subTest(total=total):
                 if total <= 1024:

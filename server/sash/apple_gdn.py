@@ -58,14 +58,13 @@ _kernel = mx.fast.metal_kernel(
 # Each SIMD group handles one Q/K pair or two V heads. Source and outputs
 # are local to the selected heads. The history and the transposed convolution
 # weights retain the full channel layout across turns.
-_head_conv = mx.fast.metal_kernel(
-    name="lumine_gdn_head_conv",
-    input_names=["prev", "src", "weight", "lut"],
-    output_names=["q", "k", "v"],
-    source="""
+_head_conv_source = """
     uint lane = thread_index_in_simdgroup;
     uint row = thread_position_in_grid.x / 32;
     uint T = src_shape[1];
+#ifdef IMAGE_PREFIX
+    T += 880;
+#endif
     uint t0 = (row / H) * D;
     uint head = row % H;
     bool qk = head < H / 2;
@@ -80,17 +79,27 @@ _head_conv = mx.fast.metal_kernel(
     for (uint j = 0; j < 2; ++j) {
         uint d = local0 + j * (qk ? H * 16 : 32);
         uint full = full0 + j * (qk ? 512 : 32);
+#ifdef IMAGE_PREFIX
+        // Each half stores 256 Q, 256 K and 512 V vectors of four channels.
+        bool right = full & (qk ? 256u : 512u);
+        uint col = qk ? (full / 512) * 256 + full % 256 : 512 + full % 512;
+        auto image = reinterpret_cast<const device bfloat4*>(right ? image1 : image0);
+        #define ROW(t) ((t) < 880 ? image[(t) * 1024 + col] : x[((t) - 880) * 2048 + full])
+#else
+        #define ROW(t) x[(t) * (64 * H) + d]
+#endif
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 4; ++i)
             wt[j][i] = float4(w[i * 2048 + full]);
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 3; ++i) {
             uint tx = t0 + i;
-            input[j][i] = (tx < 3) ? history[tx * 2048 + full] : x[(tx - 3) * (64 * H) + d];
+            input[j][i] = (tx < 3) ? history[tx * 2048 + full] : ROW(tx - 3);
         }
         #pragma clang loop unroll(full)
         for (uint i = 0; i < D; ++i)
-            input[j][3 + i] = x[min(t0 + i, T - 1) * (64 * H) + d];
+            input[j][3 + i] = ROW(min(t0 + i, T - 1));
+        #undef ROW
     }
     #pragma clang loop unroll(full)
     for (uint dt = 0; dt < D; ++dt) {
@@ -126,14 +135,28 @@ _head_conv = mx.fast.metal_kernel(
             reinterpret_cast<device bfloat4*>(v)[offset + 32] = y[1];
         }
     }
-    """,
+    """
+
+_head_conv = mx.fast.metal_kernel(
+    name="lumine_gdn_head_conv",
+    input_names=["prev", "src", "weight", "lut"],
+    output_names=["q", "k", "v"],
+    source=_head_conv_source,
+)
+
+_image_conv = mx.fast.metal_kernel(
+    name="lumine_gdn_image_conv",
+    input_names=["prev", "src", "weight", "lut", "image0", "image1"],
+    output_names=["q", "k", "v"],
+    source="#define IMAGE_PREFIX\n" + _head_conv_source,
 )
 
 
-def _conv_heads(prev, src, packed, lut, first, heads, rows=4):
-    length = src.shape[1]
-    return _head_conv(
-        inputs=[prev, src, packed, lut],
+def _conv_heads(prev, src, packed, lut, first, heads, rows=4, prefix=()):
+    length = src.shape[1] + (880 if prefix else 0)
+    kernel = _image_conv if prefix else _head_conv
+    return kernel(
+        inputs=[prev, src, packed, lut, *prefix],
         template=[("FIRST", first), ("H", heads), ("D", rows)],
         grid=(((length + rows - 1) // rows) * heads * 32, 1, 1),
         threadgroup=(128, 1, 1),
@@ -157,9 +180,11 @@ def _conv_weight(gdn):
     return pair[1]
 
 
-def cached_qkv(prev, src, gdn, lut):
+def cached_qkv(prev, src, gdn, lut, *, prefix=()):
     packed = _conv_weight(gdn)
-    length = src.shape[1]
+    length = src.shape[1] + (880 if prefix else 0)
+    if prefix:
+        return _conv_heads(prev, src, packed, lut, 0, 32, 4 if length <= 1024 else 2, prefix)
     if ((768 <= length <= 1024 or 1776 <= length <= 1900)
             and type(getattr(gdn, "in_proj_qkv", None)) is nn.Linear
             and prev.dtype == src.dtype == packed.dtype == lut.dtype == mx.bfloat16):
@@ -405,6 +430,79 @@ def _packed_z(proj):
     return cached[1]
 
 
+# Each half of the state block has four rows spread over 16 lanes.
+# Lane bits 3, 4, 0, 1 index groups of eight channels. Bit 2 selects
+# the row bank. The row order flips with the two low channel bits,
+# so the first two shuffles halve the number of row sums each time.
+# Both dots preserve the four-term chains and ascending binary tree.
+_split_body = """
+    uint ch = ((lane >> 3) & 3) | ((lane << 2) & 12);
+    uint row = h * 128 + group * 8 + (lane & 4) + (ch & 3);
+    uint key = h / 2 * 16 + ch;
+    float4 s[2][4];
+    for (uint r = 0; r < 4; ++r) {
+        for (uint p = 0; p < 2; ++p) {
+            uint start = (row ^ r) * 32 + ch * 2 + p;
+            float4 state = ((const device float4*)initial)[first * 4096 + start];
+            for (uint i = 0; i < 4; ++i) s[p][i][r] = state[i];
+        }
+    }
+    #pragma clang loop unroll(disable)
+    for (uint t = 0; t < T; ++t) {
+        uint off = t * (8 * heads) + key;
+        uint addr = t * (128 * heads) + row;
+        float gate = g[t * 32 + first + h];
+        auto kk = (const device bfloat4*)k + 2 * off;
+        auto qq = (const device bfloat4*)q + 2 * off;
+        float4 delta;
+        {
+            float4 part[2];
+            for (uint p = 0; p < 2; ++p) {
+                float4 acc = 0.0f;
+                for (uint i = 0; i < 4; ++i) {
+                    s[p][i] *= gate;
+                    acc += s[p][i] * float(kk[p][i]);
+                }
+                part[p] = acc;
+            }
+            float4 x = part[0] + part[1];
+            float2 pair = x.xz + simd_shuffle_xor(x.yw, 8);
+            float sum = pair.x + simd_shuffle_xor(pair.y, 16);
+            sum += simd_shuffle_xor(sum, 1);
+            sum += simd_shuffle_xor(sum, 2);
+            // Recover the four deltas in the same row order as the state.
+            float u = (float(v[addr]) - sum) * float(beta[t * 32 + first + h]);
+            float2 uv = float2(u, simd_shuffle_xor(u, 8));
+            delta = float4(uv, simd_shuffle_xor(uv, 16));
+        }
+        {
+            float4 part[2];
+            for (uint p = 0; p < 2; ++p) {
+                float4 acc = 0.0f;
+                for (uint i = 0; i < 4; ++i) {
+                    s[p][i] += delta * float(kk[p][i]);
+                    acc += s[p][i] * float(qq[p][i]);
+                }
+                part[p] = acc;
+            }
+            float4 x = part[0] + part[1];
+            float2 pair = x.xz + simd_shuffle_xor(x.yw, 8);
+            float sum = pair.x + simd_shuffle_xor(pair.y, 16);
+            sum += simd_shuffle_xor(sum, 1);
+            sum += simd_shuffle_xor(sum, 2);
+            if (ch < 4) y[addr] = bfloat(sum);
+        }
+    }
+    for (uint r = 0; r < 4; ++r) {
+        for (uint p = 0; p < 2; ++p) {
+            float4 state;
+            for (uint i = 0; i < 4; ++i) state[i] = s[p][i][r];
+            ((device float4*)final)[(row ^ r) * 32 + ch * 2 + p] = state;
+        }
+    }
+"""
+
+
 @lru_cache(maxsize=1)
 def _paired_z_kernel():
     from sash.apple_affine import _header
@@ -416,7 +514,7 @@ def _paired_z_kernel():
         source=_z_coordinates + """
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
-    uint T = x_shape[1];
+    uint T = q_shape[1];
     // Stage 1 updates the first 16 heads while projecting the other 16.
     // Stage 2 updates the other 16 while projecting all of Z.
     constexpr uint first = STAGE == 2 ? 16 : 0;
@@ -430,7 +528,11 @@ def _paired_z_kernel():
     if (gid < split && sg < nrec) {
         uint h = (gid * nrec + sg) / 16;
         uint group = (gid * nrec + sg) % 16;
+        if constexpr (STAGE && DENSE_Z) {
+    """ + _split_body + """
+        } else {
     """ + _paired_body + """
+        }
         return;
     }
     uint tile = gid * 4 + sg - min(gid + 1, split) * nrec;
@@ -461,14 +563,21 @@ def _paired_z_kernel():
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 2; ++j) {
             #pragma clang loop unroll(full)
-            for (uint m = 0; m < 2; ++m)
-                #pragma clang loop unroll(full)
-                for (uint h = 0; h < 2; ++h) {
-                    uint row = min(tr * 32 + m * 16 + h * 8 + r, T - 1);
-                    auto a = *(const device bfloat4*)(x + (row + Z_START) * 4096 + (p + j) * 16 + c);
+            for (uint m = 0; m < 2; ++m) {
+                if constexpr (PANEL) {
+                    // Each 64-row panel supplies two 32-row projection tiles.
+                    uint slot = (tr / 2) * 1024 + (p + j) * 4 + (tr % 2) * 2 + m;
+                    act[j][m] = ((const device BF*)x)[slot * 32 + lane];
+                } else {
                     #pragma clang loop unroll(full)
-                    for (uint i = 0; i < 4; ++i) act[j][m][4 * h + i] = a[i];
+                    for (uint h = 0; h < 2; ++h) {
+                        uint row = min(tr * 32 + m * 16 + h * 8 + r, T - 1);
+                        auto a = *(const device bfloat4*)(x + (row + Z_START) * 4096 + (p + j) * 16 + c);
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0; i < 4; ++i) act[j][m][4 * h + i] = a[i];
+                    }
                 }
+            }
             #pragma clang loop unroll(full)
             for (uint n = 0; n < 4; ++n) {
                 if constexpr (DENSE_Z) {
@@ -532,18 +641,28 @@ def paired_z(gdn, x, q, k, v, a, b, state, *, z_start=0):
     tiles = max(512, 64 * ((length - z_start + 31) // 32))
     return _paired_z_kernel()(
         inputs=[x, proj.weight if dense else _packed_z(proj), q, k, v, g, beta, state],
-        template=[("DENSE_Z", dense), ("Z_START", z_start), ("STAGE", 0)],
+        template=[("DENSE_Z", dense), ("Z_START", z_start), ("STAGE", 0), ("PANEL", False)],
         grid=((512 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
         output_shapes=[v.shape, state.shape, (1, length - z_start, 32, 128)],
         output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
     )
 
 
+def split_tail(src, other):
+    """Restore full Q, K, V order only for the three convolution history rows."""
+    left = mx.split(src[:, -3:], [1024, 2048], axis=-1)
+    right = mx.split(other[:, -3:], [1024, 2048], axis=-1)
+    return mx.concatenate([t for pair in zip(left, right, strict=True) for t in pair], axis=-1)
+
+
 def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     """Project QKV in two independent head groups and overlap both updates."""
     length = x.shape[1]
     dense = panel is not None
+    packed = dense and length in (895, 896) and panel.shape[2] == 4
     saved = image.previous if image is not None else None
+    if dense and saved is not None:
+        raise ValueError("A full input panel cannot be combined with a retained image prefix")
     start = 880 if saved is not None else 0
     if dense:
         from sash.apple_dense import dense_gdn_qkv
@@ -569,8 +688,9 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
         q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
         return _paired_z_kernel()(
-            inputs=[x, projection.weight if dense else _packed_z(projection), q, k, v, g, beta, initial],
-            template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which)],
+            inputs=[panel if packed else x, projection.weight if dense else _packed_z(projection),
+                    q, k, v, g, beta, initial],
+            template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which), ("PANEL", packed)],
             grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[v.shape, (1, 16, 128, 128), src.shape],
             output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
@@ -580,11 +700,15 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     y1, f1, z = stage(2, other, gdn.in_proj_z)
     if image is not None and image.current is not None:
         offset = image.offset - start
-        values = tuple(t[:, offset:offset + 880] for t in (src, other, z))
+        projections = (x, src, other, z.reshape(1, length, 32, 128)) if dense else (src, other, z)
+        values = tuple(t[:, offset:offset + 880] for t in projections)
         image.current.projected = image.current.features, image.weights, values
     if start:
         z = mx.concatenate((saved[2], z), axis=1)
-    left = mx.split(src[:, -3:], [1024, 2048], axis=-1)
-    right = mx.split(other[:, -3:], [1024, 2048], axis=-1)
-    tail = mx.concatenate([t for pair in zip(left, right, strict=True) for t in pair], axis=-1)
-    return (y0, y1), mx.concatenate((f0, f1), axis=1), z.reshape(1, length, 32, 128), tail
+    tail = split_tail(src, other)
+    final = mx.concatenate((f0, f1), axis=1)
+    # Submit the three-row history with its layer. Otherwise its slices
+    # retain both full QKV halves until the final cache evaluation.
+    if dense and image is None and length in (895, 896):
+        z = mx.depends([z], [tail, final])[0]
+    return (y0, y1), final, z.reshape(1, length, 32, 128), tail
