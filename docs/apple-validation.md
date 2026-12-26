@@ -145,6 +145,14 @@ A second 140-frame loopback run of the installed BF16 build used the same settin
 
 To isolate changes since the earlier optimized build, `e76e2c7` and `a62b13d` alternated on the full 140-frame sequence. Both finished preparation before each timed call. Both active and total prefill were faster on all 138 rolling frames. The median paired saving was 3.96 ms for active prefill and 8.82 ms including earlier preparation. The median savings were 4.27 ms for vision and 24.65 ms for decoding. JPEG encoding through action parsing, excluding preparation and HTTP, was faster on 127 frames with a median paired saving of 33.46 ms. All 1,824,950 verifier scores, sampled tokens, replies, actions and sampling states matched.
 
+#### Back-to-back requests and the 200 ms target
+
+With `--gap-ms 0 --prepare-next-frame` at `a62b13d`, the client sent each request as soon as the previous reply arrived. None of the 138 rolling requests had a prepared branch. Median BF16 prefill rose to 412.7 ms (p95 422.9 ms) and response time to 535.0 ms (p95 726.3 ms). All 140 replies and 1,824,950 verifier scores matched the original backend. Use this run to estimate performance when the client has no work between requests. The 207.4 ms result above depends on the interval between requests.
+
+For an isolated check on the M5 Max, each candidate and the release ran on the same 895 or 896 active rows, materialized embeddings and independent copies of the same cache. Timing began after copying and synchronization and ended when the cache was evaluated. The order reversed on alternate frames. Each run excluded two warmups and checked all 64 active cache tensors and KV offsets for exact equality.
+
+Across 238 paired comparisons of 11 Metal variants, the fastest candidate call took 205.2 ms. Changing the dense multiply tile from 16 × 32 × 16 to 32 × 32 × 16 saved a median 0.13 ms in 28 pairs, with 17 wins. Rearranging recurrent writes into groups of four lanes saved 0.25 ms in 12 pairs, then cost 0.21 ms in a further 28 pairs. Combining both changes also cost 0.21 ms in that second run. The release retains the original tile and lane order.
+
 ### Affine replay on the same build
 
 A 140-frame 8-bit replay at `a62b13d` with a 200 ms gap measured medians of 211.6 ms active prefill, 218.2 ms with worker wait, 422.1 ms total prefill and 329.3 ms response. Other GPU clients used approximately 12.2% of GPU time. All 140 replies and 1,626,875 scores matched the original 8-bit run. This checkpoint does not use the optional BF16 cache.
