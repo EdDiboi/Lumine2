@@ -40,14 +40,14 @@ class CompactProjectionTests(unittest.TestCase):
                 pair = compact.prepare(proj)
                 mx.async_eval(pair)
                 self.assertEqual(sum(a.nbytes for a in pair), proj.weight.nbytes * 3 // 4)
-                for rows in (*range(1, 10), 16, 17):
+                for rows in (*range(1, 15), 16, 17):
                     with self.subTest(n=n, k=k, rows=rows):
                         x = mx.random.normal((1, rows, k), dtype=mx.bfloat16)
                         self.assert_projection(proj, x)
                         self.assertIs(compact.prepare(proj), pair)
                 pack.assert_called_once()
                 single.assert_called_once()
-                self.assertEqual(wide.call_count, 8)
+                self.assertEqual(wide.call_count, 13)
                 self.assertEqual(nax.call_count, 2)
                 self.assertEqual(set(proj.parameters()), {"weight"})
                 self.assertEqual(set(proj.state), {"weight"})
@@ -68,7 +68,7 @@ class CompactProjectionTests(unittest.TestCase):
         proj.eval()
         proj.weight = mx.array(bits).view(mx.bfloat16)
         x = mx.random.normal((1, 17, 4096), dtype=mx.bfloat16)
-        for rows in (1, 3, 6, 9, 16, 17):
+        for rows in (1, 3, 6, 9, 10, 11, 12, 13, 14, 16, 17):
             self.assert_projection(proj, x[:, :rows])
         old = compact.prepare(proj)
         self.assertEqual(old[0][0, 0].item(), 0xffffffff)
@@ -104,7 +104,7 @@ class CompactProjectionTests(unittest.TestCase):
         special.weight = proj.weight
         special.eval()
         native(special, x)
-        for shape in ((1, 0, 4096), (1, 10, 4096), (2, 3, 4096), (3, 4096), (1, 3, 4095)):
+        for shape in ((1, 0, 4096), (1, 15, 4096), (1, 18, 4096), (2, 3, 4096), (3, 4096), (1, 3, 4095)):
             native(proj, mx.zeros(shape, dtype=mx.bfloat16))
         native(proj, x.astype(mx.float32))
         with patch.object(compact, "_supported", return_value=False):

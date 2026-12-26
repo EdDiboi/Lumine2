@@ -801,7 +801,7 @@ class AppleBackend:
                                     (3, 1, len(block)))
         positions = mx.contiguous(positions)
         ids = mx.array([block], dtype=mx.int32)
-        if (getattr(self, "_compact_decode", False) and (len(block) <= 9 or len(block) in (16, 17))
+        if (getattr(self, "_compact_decode", False) and (len(block) <= 14 or len(block) in (16, 17))
                 and (replay or len(block) == 1) and self._replay._supported(self.lm.model, cache)):
             hidden, transaction = self._replay.compact_forward(self.lm.model, ids, positions, cache)
         elif replay:

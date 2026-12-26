@@ -299,6 +299,30 @@ class JointVerifierTests(unittest.TestCase):
             equal(x, y)
         same(ref, result)
 
+    def test_compact_followup_and_all_rollbacks(self):
+        import mlx.core as mx
+        from sash import apple_replay
+        from sash.apple_backend import _branch_cache
+        from sash.apple_gdn import silu_table
+
+        model, cache, equal, same = self._joint_fixture()
+        for n in range(10, 15):
+            with self.subTest(rows=n):
+                original, actual = _branch_cache(mx, cache), _branch_cache(mx, cache)
+                ids = mx.arange(1, n + 1, dtype=mx.int32)[None]
+                positions = mx.contiguous(mx.broadcast_to(mx.arange(620, 620 + n), (3, 1, n)))
+                record = apple_replay.Speculation(n)
+                expected = apple_replay._forward(model, model.embed_tokens(ids), positions, original,
+                                                 record=record, lut=silu_table())
+                got, transaction = apple_replay.compact_forward(model, ids, positions, actual)
+                equal(expected, got)
+                same(original, actual)
+                for keep in range(n):
+                    left, right = _branch_cache(mx, original), _branch_cache(mx, actual)
+                    apple_replay.rollback(left, record, keep)
+                    apple_replay.rollback(right, transaction, keep)
+                    same(left, right)
+
     def test_marker_block_and_all_rollbacks(self):
         import mlx.core as mx
         from sash import apple_replay

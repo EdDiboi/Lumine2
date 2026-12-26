@@ -364,7 +364,7 @@ def project(proj, x):
     """Project a fresh, bfloat4-aligned decode activation on the guarded path."""
     w = _weight(proj)
     if (w is None or x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1
-            or x.shape[2] != w.shape[1] or (not 1 <= x.shape[1] <= 9 and x.shape[1] not in (16, 17))):
+            or x.shape[2] != w.shape[1] or (not 1 <= x.shape[1] <= 14 and x.shape[1] not in (16, 17))):
         return proj(x)
     n, k = w.shape
     length = x.shape[1]
@@ -379,14 +379,14 @@ def project(proj, x):
             inputs=inputs, template=[("K", k), ("B", _base(w))],
             grid=(n * 32, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[(1, 1, n)], output_dtypes=[mx.bfloat16])[0]
-    # Follow MLX 0.32.5 gemv_wide_config. Balance the rows over passes
-    # of at most five vectors, using half SIMD groups for two passes.
+    # Keep MLX's reduction width and each ordered eight-dot subtotal.
+    # Two passes of up to seven vectors avoid a third read of the weights.
     lanes = 32 if length <= 5 else 16
-    passes = (length + 4) // 5
+    passes = 1 if length <= 5 else 2
     rows = (length + passes - 1) // passes
     return _wide(
         inputs=inputs, template=[("K", k), ("N", n), ("R", rows), ("LANES", lanes), ("B", _base(w))],
-        grid=(n * lanes, passes, 1), threadgroup=(64, 1, 1),
+        grid=(n * lanes, passes, 1), threadgroup=(128 if length >= 10 else 64, 1, 1),
         output_shapes=[(1, length, n)], output_dtypes=[mx.bfloat16])[0]
 
 
@@ -442,7 +442,7 @@ def initialize(model):
         examples = {p.weight.shape: p for p in projections}
         for (_, width), proj in examples.items():
             x = mx.zeros((1, 17, width), dtype=mx.bfloat16)
-            mx.eval([project(proj, x[:, :n]) for n in (1, 2, 3, 4, 5, 6, 7, 9, 16, 17)])
+            mx.eval([project(proj, x[:, :n]) for n in (1, 2, 3, 4, 5, 6, 7, 9, 12, 14, 16, 17)])
             mx.eval([pair_wide(x[:, :1], x[:, :n], proj.weight, prepare(proj)) for n in (10, 12, 14, 15)])
             mx.eval([pair(x[:, :1], x[:, :n], proj.weight, prepare(proj)) for n in (16, 17)])
     except (RuntimeError, MemoryError, ValueError):
