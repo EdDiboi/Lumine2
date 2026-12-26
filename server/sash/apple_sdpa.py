@@ -36,10 +36,10 @@ inline HalfTile tile(const device bfloat* p, int stride) {
 }
 
 template<bool transpose, typename T>
-inline void multiply(thread FloatTile& out0, thread FloatTile& out1, thread const T& a,
-                     thread const HalfTile& b0, thread const HalfTile& b1) {
+inline void multiply(thread FloatTile& out0, thread FloatTile& out1, thread const T& a0, thread const T& a1,
+                     const device bfloat* w) {
     constexpr auto desc = matmul2d_descriptor(
-        16, 32, 16, false, transpose, true, matmul2d_descriptor::mode::multiply_accumulate);
+        16, 32, 32, false, transpose, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, metal::execution_simdgroup> op;
     using Left = metal::conditional_t<transpose,bfloat,float>;
     auto l = op.template get_left_input_cooperative_tensor<Left,bfloat,float>();
@@ -47,11 +47,16 @@ inline void multiply(thread FloatTile& out0, thread FloatTile& out1, thread cons
     auto acc = op.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(l)>,metal::remove_addrspace_t<decltype(r)>,float>();
     LOOP for (short j=0; j<8; ++j) {
-        l[j]=a[j];
-        r[j]=b0[j];
-        r[j+8]=b1[j];
-        acc[j]=out0[j];
-        acc[j+8]=out1[j];
+        l[j]=a0[j]; l[j+8]=a1[j];
+        acc[j]=out0[j]; acc[j+8]=out1[j];
+    }
+    // Each step consumes two adjacent 16-wide fragments. Keys are
+    // transposed, so their outer and inner tile coordinates swap.
+    LOOP for (short i=0; i<4; ++i) {
+        short row = transpose ? i%2 : i/2;
+        short col = transpose ? i/2 : i%2;
+        HalfTile x = tile(w + 16*(row*256 + col), 256);
+        LOOP for (short j=0; j<8; ++j) r[8*i+j]=x[j];
     }
     op.run(l,r,acc);
     LOOP for (short j=0; j<8; ++j) {
@@ -59,7 +64,6 @@ inline void multiply(thread FloatTile& out0, thread FloatTile& out1, thread cons
         out1[j]=acc[j+8];
     }
 }
-
 template<bool peak>
 inline float merge_pair(float x,float y) {return peak ? metal::max(x,y) : x+y;}
 
@@ -108,13 +112,10 @@ _BODY = r"""
     // Alternate slots on each 32-key tile. The next store overwrites
     // the slot just read by the same lane, so one publication barrier suffices.
     threadgroup float exchange[2*WM][512];
-    // Keep the first four QK partial products ready for each 32-key block.
+    // Keep the first 64 QK channels ready for each 32-key block.
     FloatTile next[2] = {FloatTile(0.f),FloatTile(0.f)};
-    LOOP for(short d=0; d<4; ++d) {
-        HalfTile k0=tile(k+16*d,256);
-        HalfTile k1=tile(k+16*d+16*256,256);
-        multiply<true>(next[0],next[1],qt[d],k0,k1);
-    }
+    LOOP for(short d=0; d<4; d+=2)
+        multiply<true>(next[0],next[1],qt[d],qt[d+1],k+16*d);
     // Peel the final block so the hot loop has no lookahead branch.
     LOOP for(short last=0; last<2; ++last) {
         const int begin=last ? stop-1 : 0;
@@ -122,11 +123,8 @@ _BODY = r"""
         for(int j=begin; j<end; ++j) {
             const int slot=group^(j&1);
             FloatTile s[2] = {next[0],next[1]};
-            LOOP for(short d=4; d<8; ++d) {
-                HalfTile k0=tile(k+16*d,256);
-                HalfTile k1=tile(k+16*d+16*256,256);
-                multiply<true>(s[0],s[1],qt[d],k0,k1);
-            }
+            LOOP for(short d=4; d<8; d+=2)
+                multiply<true>(s[0],s[1],qt[d],qt[d+1],k+16*d);
             LOOP for(short b=0; b<2; ++b)
                 LOOP for(short i=0; i<8; ++i)
                     exchange[slot][(b*8+i)*32+lane]=s[b][i];
@@ -173,19 +171,9 @@ _BODY = r"""
             if(!last) k+=32*256;
             next[0]=next[1]=FloatTile(0.f);
             LOOP for(short d=0; d<8; d+=2) {
-                if(!last && d>=4) {
-                    LOOP for(short b=0; b<2; ++b) {
-                        const short p=d-4+b;
-                        HalfTile k0=tile(k+16*p,256);
-                        HalfTile k1=tile(k+16*p+16*256,256);
-                        multiply<true>(next[0],next[1],qt[p],k0,k1);
-                    }
-                }
-                LOOP for(short b=0; b<2; ++b) {
-                    HalfTile v0=tile(rows_v+b*16*256+d*16,256);
-                    HalfTile v1=tile(rows_v+b*16*256+d*16+16,256);
-                    multiply<false>(ot[d],ot[d+1],s[b],v0,v1);
-                }
+                if(!last && d>=4)
+                    multiply<true>(next[0],next[1],qt[d-4],qt[d-3],k+16*(d-4));
+                multiply<false>(ot[d],ot[d+1],s[0],s[1],rows_v+d*16);
             }
             v+=32*256;
         }

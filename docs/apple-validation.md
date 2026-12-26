@@ -153,6 +153,12 @@ For an isolated check on the M5 Max, each candidate and the release ran on the s
 
 Across 238 paired comparisons of 11 Metal variants, the fastest candidate call took 205.2 ms. Changing the dense multiply tile from 16 × 32 × 16 to 32 × 32 × 16 saved a median 0.13 ms in 28 pairs, with 17 wins. Rearranging recurrent writes into groups of four lanes saved 0.25 ms in 12 pairs, then cost 0.21 ms in a further 28 pairs. Combining both changes also cost 0.21 ms in that second run. The release retains the original tile and lane order.
 
+#### Wider attention products
+
+The M5 attention kernel now multiplies 32 channels per step for both query/key and probability/value products. The two 128-channel subtotals, FP32 accumulators, causal mask and 32-key softmax blocks stay the same. Widening only the query/key product cost 7.10 ms at the median in 24 paired active calls. Widening both saved 0.10 ms in 24 pairs and 0.19 ms in a further 28 pairs. The full-call differences were small relative to timing variation.
+
+An isolated comparison replayed eight attention calls per shape for 40 interleaved pairs. All 235,208,704 BF16 output values matched the earlier kernel bit for bit. The median savings per set of eight calls were 0.061 and 0.094 ms for the two active shapes, 0.034 and 0.053 ms for preparation and 0.080 and 0.118 ms for direct prefill. Cache-only prefill normally skips the last attention output. These measurements cover attention alone.
+
 ### Affine replay on the same build
 
 A 140-frame 8-bit replay at `a62b13d` with a 200 ms gap measured medians of 211.6 ms active prefill, 218.2 ms with worker wait, 422.1 ms total prefill and 329.3 ms response. Other GPU clients used approximately 12.2% of GPU time. All 140 replies and 1,626,875 scores matched the original 8-bit run. This checkpoint does not use the optional BF16 cache.
