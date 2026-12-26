@@ -759,7 +759,12 @@ class AppleBackend:
         # in this validated reply. The entire reply fits with a spare bonus token.
         # Keep exactly the draft limit, never clip to a shorter kernel width.
         length = min(len(last) - 1, self.draft_tokens + 1)
-        if 9 <= length <= (17 if self._slide_layout == "bf16" else 15):
+        # A miss is expensive on a long affine block. Only predict when
+        # the previous two sampled first tokens agreed.
+        if (self._slide_layout == "affine8" and length >= 16
+                and (len(self._recent_replies) < 2 or last[1:2] != self._recent_replies[-2][1:2])):
+            return None
+        if 9 <= length <= 17:
             return last[1:1 + length]
         return None
 

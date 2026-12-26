@@ -105,66 +105,90 @@ _BODY = r"""
     const int unmasked=(prefix+block)/32;
     constexpr float low=-metal::numeric_limits<float>::max();
     float2 peak(low),mass(0.f);
-    // Consecutive lanes exchange matching partial scores. Both barriers
-    // are needed because the storage is reused on the next 32 keys.
+    // Alternate slots on each 32-key tile. The next store overwrites
+    // the slot just read by the same lane, so one publication barrier suffices.
     threadgroup float exchange[2*WM][512];
-    for(int j=0; j<stop; ++j) {
-        FloatTile s[2] = {FloatTile(0.f),FloatTile(0.f)};
-        LOOP for(short d=0; d<8; ++d) {
-            HalfTile k0=tile(k+16*d,256);
-            HalfTile k1=tile(k+16*d+16*256,256);
-            multiply<true>(s[0],s[1],qt[d],k0,k1);
-        }
-        LOOP for(short b=0; b<2; ++b)
+    // Keep the first four QK partial products ready for each 32-key block.
+    FloatTile next[2] = {FloatTile(0.f),FloatTile(0.f)};
+    LOOP for(short d=0; d<4; ++d) {
+        HalfTile k0=tile(k+16*d,256);
+        HalfTile k1=tile(k+16*d+16*256,256);
+        multiply<true>(next[0],next[1],qt[d],k0,k1);
+    }
+    // Peel the final block so the hot loop has no lookahead branch.
+    LOOP for(short last=0; last<2; ++last) {
+        const int begin=last ? stop-1 : 0;
+        const int end=last ? stop : stop-1;
+        for(int j=begin; j<end; ++j) {
+            const int slot=group^(j&1);
+            FloatTile s[2] = {next[0],next[1]};
+            LOOP for(short d=4; d<8; ++d) {
+                HalfTile k0=tile(k+16*d,256);
+                HalfTile k1=tile(k+16*d+16*256,256);
+                multiply<true>(s[0],s[1],qt[d],k0,k1);
+            }
+            LOOP for(short b=0; b<2; ++b)
+                LOOP for(short i=0; i<8; ++i)
+                    exchange[slot][(b*8+i)*32+lane]=s[b][i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            LOOP for(short b=0; b<2; ++b)
+                LOOP for(short i=0; i<8; ++i)
+                    s[b][i] += exchange[slot^1][(b*8+i)*32+lane];
+            LOOP for(short b=0; b<2; ++b)
+                LOOP for(short i=0; i<8; ++i)
+                    s[b][i] *= 1.44269504089f/16.f;
+            if(j>=unmasked) {
+                LOOP for(short b=0; b<2; ++b)
+                    LOOP for(short r=0; r<2; ++r)
+                        LOOP for(short c=0; c<4; ++c)
+                            if(j*32 + b*16 + x+c > prefix + qr + r*8)
+                                s[b][r*4+c] = low;
+            }
+            float2 hi=peak;
+            // The two key fragments use the same lane layout. Find their
+            // maximum before shuffling. Keep the mass reductions separate.
+            FloatTile tops;
             LOOP for(short i=0; i<8; ++i)
-                exchange[group][(b*8+i)*32+lane]=s[b][i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        LOOP for(short b=0; b<2; ++b)
-            LOOP for(short i=0; i<8; ++i)
-                s[b][i] += exchange[group^1][(b*8+i)*32+lane];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        LOOP for(short b=0; b<2; ++b)
-            LOOP for(short i=0; i<8; ++i)
-                s[b][i] *= 1.44269504089f/16.f;
-        if(j>=unmasked) {
+                tops[i]=metal::max(s[0][i],s[1][i]);
+            LOOP for(short r=0; r<2; ++r)
+                hi[r]=reduce_row<true>(hi[r],tops,r*4);
             LOOP for(short b=0; b<2; ++b)
                 LOOP for(short r=0; r<2; ++r)
                     LOOP for(short c=0; c<4; ++c)
-                        if(j*32 + b*16 + x+c > prefix + qr + r*8)
-                            s[b][r*4+c] = low;
-        }
-        float2 hi=peak;
-        // The two key fragments use the same lane layout. Find their
-        // maximum before shuffling. Keep the mass reductions separate.
-        FloatTile tops;
-        LOOP for(short i=0; i<8; ++i)
-            tops[i]=metal::max(s[0][i],s[1][i]);
-        LOOP for(short r=0; r<2; ++r)
-            hi[r]=reduce_row<true>(hi[r],tops,r*4);
-        LOOP for(short b=0; b<2; ++b)
-            LOOP for(short r=0; r<2; ++r)
-                LOOP for(short c=0; c<4; ++c)
-                    s[b][4*r+c]=metal::fast::exp2(s[b][4*r+c]-hi[r]);
-        float2 scale=metal::fast::exp2(peak-hi);
-        peak=hi;
-        mass*=scale;
-        LOOP for(short b=0; b<2; ++b)
-            LOOP for(short r=0; r<2; ++r)
-                mass[r]=reduce_row<false>(mass[r],s[b],r*4);
-        LOOP for(short d=0; d<8; ++d)
-            LOOP for(short r=0; r<2; ++r)
-                LOOP for(short c=0; c<4; ++c)
-                    ot[d][4*r+c]*=scale[r];
-        simdgroup_barrier(mem_flags::mem_none);
-        const device bfloat* rows_v = (j == (nk-1)/32) ? vt : v;
-        LOOP for(short d=0; d<8; d+=2)
-            LOOP for(short b=0; b<2; ++b) {
-                HalfTile v0=tile(rows_v+b*16*256+d*16,256);
-                HalfTile v1=tile(rows_v+b*16*256+d*16+16,256);
-                multiply<false>(ot[d],ot[d+1],s[b],v0,v1);
+                        s[b][4*r+c]=metal::fast::exp2(s[b][4*r+c]-hi[r]);
+            float2 scale=metal::fast::exp2(peak-hi);
+            peak=hi;
+            mass*=scale;
+            LOOP for(short b=0; b<2; ++b)
+                LOOP for(short r=0; r<2; ++r)
+                    mass[r]=reduce_row<false>(mass[r],s[b],r*4);
+            LOOP for(short d=0; d<8; ++d)
+                LOOP for(short r=0; r<2; ++r)
+                    LOOP for(short c=0; c<4; ++c)
+                        ot[d][4*r+c]*=scale[r];
+            simdgroup_barrier(mem_flags::mem_none);
+            const device bfloat* rows_v = (j == (nk-1)/32) ? vt : v;
+            // Start the next QK tile while finishing the last four value tiles.
+            // The last iteration must never read past the valid key allocation.
+            if(!last) k+=32*256;
+            next[0]=next[1]=FloatTile(0.f);
+            LOOP for(short d=0; d<8; d+=2) {
+                if(!last && d>=4) {
+                    LOOP for(short b=0; b<2; ++b) {
+                        const short p=d-4+b;
+                        HalfTile k0=tile(k+16*p,256);
+                        HalfTile k1=tile(k+16*p+16*256,256);
+                        multiply<true>(next[0],next[1],qt[p],k0,k1);
+                    }
+                }
+                LOOP for(short b=0; b<2; ++b) {
+                    HalfTile v0=tile(rows_v+b*16*256+d*16,256);
+                    HalfTile v1=tile(rows_v+b*16*256+d*16+16,256);
+                    multiply<false>(ot[d],ot[d+1],s[b],v0,v1);
+                }
             }
-        k+=32*256;
-        v+=32*256;
+            v+=32*256;
+        }
     }
     float2 reciprocal=1.f/mass;
     LOOP for(short r=0; r<2; ++r) {

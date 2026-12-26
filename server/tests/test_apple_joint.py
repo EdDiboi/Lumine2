@@ -34,7 +34,9 @@ class PredictionPolicyTests(unittest.TestCase):
             self.assertEqual(b._predict_first_block(512), reply[1:18] if n >= 9 else None)
             self.assertIsNone(b._predict_first_block(len(reply)))
             with patch.object(b, "_slide_layout", "affine8"):
-                self.assertEqual(b._predict_first_block(512), reply[1:] if 9 <= n <= 15 else None)
+                self.assertEqual(b._predict_first_block(512), expected)
+                with patch.object(b, "_recent_replies", deque([reply])):
+                    self.assertEqual(b._predict_first_block(512), expected if n <= 15 else None)
             for attr, value in (("_slide_layout", None), ("prefill_chunk", 512),
                                 ("_replay", None), ("draft_tokens", 0), ("_joint_weights_supported", False)):
                 with patch.object(b, attr, value):
@@ -44,6 +46,9 @@ class PredictionPolicyTests(unittest.TestCase):
             with patch.dict(b.sampling, action_top_p=1.0):
                 self.assertIsNone(b._predict_first_block(512))
             b._recent_replies[-1][1] += 1
+            with patch.object(b, "_slide_layout", "affine8"):
+                value = b._recent_replies[-1][1:] if 9 <= n <= 15 else None
+                self.assertEqual(b._predict_first_block(512), value)
             expected = b._recent_replies[-1][1:18] if n >= 9 else None
             self.assertEqual(b._predict_first_block(512), expected)
 
@@ -130,7 +135,7 @@ class JointVerifierTests(unittest.TestCase):
     def test_affine_projection_and_fallback(self):
         import mlx.core as mx
         import mlx.nn as nn
-        from sash import apple_joint_affine, apple_sdpa
+        from sash import apple_draft, apple_joint_affine, apple_sdpa
         from sash.apple_joint import _pair
 
         if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
@@ -142,12 +147,15 @@ class JointVerifierTests(unittest.TestCase):
             proj = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8, mode="affine")
             proj.eval()
             marker = mx.random.normal((1, 1, k), dtype=mx.bfloat16)
-            for length in (8, 9, 12, 15, 16):
+            for length in (8, 9, 12, 15, 16, 17, 18):
+                if length == 17 and not apple_draft.supported():
+                    continue
                 with self.subTest(k=k, n=n, length=length):
                     draft = mx.random.normal((1, length, k), dtype=mx.bfloat16)
-                    with patch.object(apple_joint_affine, "_project", wraps=apple_joint_affine._project) as kernel:
+                    name = "_long" if length == 17 else "_project"
+                    with patch.object(apple_joint_affine, name, wraps=getattr(apple_joint_affine, name)) as kernel:
                         actual = _pair(proj, marker, draft)
-                    self.assertEqual(kernel.call_count, int(9 <= length <= 15))
+                    self.assertEqual(kernel.call_count, int(9 <= length <= 17))
                     for ref, got in zip((proj(marker), proj(draft)), actual, strict=True):
                         self.assertEqual(got.shape, ref.shape)
                         self.assertEqual(got.dtype, ref.dtype)
