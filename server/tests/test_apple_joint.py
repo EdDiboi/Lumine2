@@ -301,6 +301,7 @@ class JointVerifierTests(unittest.TestCase):
 
     def test_followup_requires_both_the_position_and_the_full_block(self):
         import mlx.core as mx
+        from sash import apple_backend
         from sash.apple_followup import Child
 
         sep, repeated, changed, other, end = 1, 2, 3, 4, st.ACTION_END_ID
@@ -350,10 +351,19 @@ class JointVerifierTests(unittest.TestCase):
                 b._rng = np.random.default_rng(56)
                 b._replay.rollback.reset_mock()
                 b._score_block = Mock(side_effect=score)
-                with patch("sash.apple_followup.pair", side_effect=pair) as run:
+                with (patch("sash.apple_followup.pair", side_effect=pair) as run,
+                      patch.object(apple_backend, "_verify_draft", wraps=apple_backend._verify_draft) as verify):
                     ids = b._decode_action(None, [], 620, 64, [st.ACTION_START_ID], 0)
                 self.assertEqual(run.call_count, int(enabled))
-                actual = ids, b._rng.bit_generator.state, b.last_draft_stats
+                # Lookahead can ask for an extra draft. Compare the blocks that
+                # reach the sampler, including the initial marker and bonus flag.
+                self.assertEqual(verify.call_count, 1 + b.last_draft_stats["verify_passes"])
+                blocks = []
+                for call in verify.call_args_list:
+                    scores, columns = call.args[:2]
+                    blocks.append((tuple(columns), call.kwargs.get("bonus", True),
+                                   scores.shape, scores.dtype, scores.tobytes()))
+                actual = ids, b._rng.bit_generator.state, b.last_draft_stats, blocks
                 if not enabled:
                     reference = actual
                 self.assertEqual(actual, reference)
