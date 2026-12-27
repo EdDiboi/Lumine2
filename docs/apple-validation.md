@@ -80,6 +80,23 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### Adaptive BF16 prefill at `2961707`
+
+On the M5 Max, smaller threadgroups helped when the GPU was lightly loaded. Wider groups had helped during an earlier run with a second GPU workload. The BF16 two-frame path now starts with 64 or 128 threads per group. It switches to 256 after a language call exceeds 240 ms per image and returns to smaller groups below 225 ms. A direct two-image call counts as two images. Session reset clears the choice. The scheduler measures its own calls and keeps each SIMD group's products and reduction order unchanged.
+
+The original BF16 checkpoint ran on the same 140 distinct 720p frames with the compact decode cache enabled. The HTTP client waited 200 ms between replies and requests. The first two frames filled the history, then all 138 rolling requests used their prepared branch. The numbers are milliseconds. Each combined timing is computed per request before taking percentiles.
+
+| HTTP replay | Fixed groups at `4fe66ad` p50 | Adaptive groups p50 | Adaptive groups p95 |
+|---|---:|---:|---:|
+| Prefill on arrival | 206.76 | 202.38 | 203.64 |
+| Queue plus prefill | 209.87 | 203.56 | 205.99 |
+| Preparation plus prefill | 413.65 | 406.46 | 408.70 |
+| Response through parsing | 335.94 | 331.91 | 503.67 |
+
+Neither replay had a rolling request with prefill below 200 ms. Both matched the original reference on all JPEGs, replies, token sequences, action batches and 1,824,950 verifier scores. These measurements cover recorded inputs under light background load. They do not predict latency with a game sharing the GPU.
+
+A separate in-process comparison alternated which session ran first on each frame. Adaptive prefill finished sooner on all 138 rolling frames, saving a median 4.11 ms on arrival and 7.01 ms including preparation. The savings are paired by frame. An untimed comparison checked all 64 live cache tensors and eight KV offsets at each prepared prefix and before and after decoding. Rotary positions, retained image projections and the states of both samplers also matched.
+
 ### M5 Max latency at `3c2fdce`
 
 The same 128 GB M5 Max ran `c72750d` and `3c2fdce` with MLX 0.32.5 and mlx-vlm 0.8.2. The optimized BF16 runs enabled `LUMINE_COMPACT_DECODE=1`. The affine runs used the existing 8-bit checkpoint. Both models used Instant mode, two frames of history, 1280 × 720 images at JPEG quality 95, seed 42, 16 draft tokens, a 1,024-token prefill chunk, temperature 1 and top-p 0.99.
