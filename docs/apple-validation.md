@@ -80,6 +80,25 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### Preparing the first projection at `bc75e7c`
+
+For a matching two-frame prefix, the host can build the first BF16 projection graph while the vision encoder runs. Its GPU work starts after the vision fence and the start of the prefill timer. A separate change uses 48-row panels for preparation lengths of 897 through 912 tokens. The original checkpoint, inputs, reductions and sampling settings are unchanged.
+
+The M5 Max replay used the compact decode cache, 140 different 720p frames over local HTTP and a 200 ms wait after each reply. The first two requests established history. Each row shows milliseconds for the 138 remaining requests. Sums are calculated per request before taking percentiles.
+
+| HTTP replay | Previous `1fe6584` p50 | New p50 | New p95 |
+|---|---:|---:|---:|
+| Prefill on arrival | 201.04 | 200.76 | 201.75 |
+| Queue plus prefill | 201.62 | 201.62 | 204.33 |
+| Preparation plus prefill | 402.69 | 403.32 | 407.17 |
+| Response through parsing | 327.82 | 330.99 | 500.54 |
+
+The shortest prefill took 200.045 ms. None of the 138 rolling requests finished prefill in less than 200 ms. Background GPU use was light. Preparation can run past the client’s wait and delay the next response.
+
+Two separate in-process replays tested both revisions on each frame, alternating which revision ran first and reversing the order in the second replay. Averaging the two orders for each frame gave faster prefill on 112 of 138 frames, with a median saving of 0.25 ms on arrival and 0.57 ms including preparation.
+
+All 140 HTTP replies, token sequences, action batches and 1,824,950 verifier scores matched the original reference. The cache comparison against `1fe6584` also matched all 64 active tensors and eight KV offsets after preparation and before and after decoding, along with retained image projections, rotary positions and both sampler states.
+
 ### Joint projections and prepared text at `1fe6584`
 
 The BF16 path now projects queries, gates, keys and values in one dispatch for the first seven full-attention layers. The last layer can still skip its query projection when only the cache is needed. The recurrent layers compute the two thin gates with the first half of QKV. The MLP keeps the three original 4,096-term FP32 sums. A prepared arrival reuses text embeddings and rotary positions only after checking the prompt, image layout and history.
