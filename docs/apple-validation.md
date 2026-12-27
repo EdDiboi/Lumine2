@@ -80,6 +80,22 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### Repeating the BF16 prefill measurement
+
+The M5 Max ran the same 140 different 720p frames through local HTTP with two-frame history, the original BF16 checkpoint and the compact decode cache. The client waited 200 ms after each parsed reply. All 138 requests after startup used a prepared prefix. Timings are in milliseconds.
+
+| Replay | Active p50 | Active p95 | Active under 200 ms | With queue p50 | Preparation plus active p50 | Response p50 |
+|---|---:|---:|---:|---:|---:|---:|
+| Earlier run | 200.725 | 201.328 | 0/138 | 201.266 | 402.887 | 327.386 |
+| Repeat 1 | 199.817 | 232.837 | 81/138 | 201.477 | 404.624 | 376.610 |
+| Repeat 2 | 199.634 | 232.403 | 99/138 | 199.713 | 399.053 | 321.209 |
+
+All three runs used the same inference code from `bc75e7c`. Median GPU activity from other processes fell from about 4.1% to 0.2% on both repeats, with occasional spikes. The medians crossed the target while the slowest requests got slower. These runs show how much conditions matter near the threshold. No time was subtracted for other GPU work.
+
+Active prefill starts after vision and ends before decoding. Preparation processes the known part of the next prompt between requests. It can delay the worker if the next frame arrives before it finishes. Including worker wait, 41 and 79 requests respectively came in under 200 ms on the two repeats. Each replay matched all 140 reference replies, sampled token sequences, action batches and 1,824,950 verifier scores.
+
+Use `summary.prefill_by_rows` to check the effect of prompt length. It groups requests by input tokens minus cached prefix tokens. A fully cached request has zero new rows. The breakdown is unavailable if any rolling request lacks the token counts. Repeat 2 had 78 of 79 requests under 200 ms at 895 rows and 21 of 59 at 896 rows. The two lengths occurred at different times during the replay, so that comparison also includes changes in load.
+
 ### Preparing the first projection at `bc75e7c`
 
 For a matching two-frame prefix, the host can build the first BF16 projection graph while the vision encoder runs. Its GPU work starts after the vision fence and the start of the prefill timer. A separate change uses 48-row panels for preparation lengths of 897 through 912 tokens. The original checkpoint, inputs, reductions and sampling settings are unchanged.

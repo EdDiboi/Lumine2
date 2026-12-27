@@ -32,6 +32,7 @@ class LoopbackReportTests(unittest.TestCase):
         result = summarize([self.sample(0, 450)] * 3)
         self.assertIsNone(result["queue"])
         self.assertIsNone(result["prefill_with_queue"])
+        self.assertIsNone(result["prefill_by_rows"])
         self.assertEqual(result["prepared_slides"], 0)
         self.assertEqual(result["prefill_with_preparation"], result["prefill"])
 
@@ -45,6 +46,25 @@ class LoopbackReportTests(unittest.TestCase):
         self.assertEqual(result["prefill_with_queue"]["under_200_ms"], 2)
         self.assertEqual(result["prefill_with_preparation"]["under_200_ms"], 1)
         self.assertEqual(result["over_200_ms"], 4)
+
+    def test_uncached_rows_separate_cache_hits_and_keep_queue_boundaries(self):
+        turns = [self.sample(0, 700), self.sample(0, 350)]
+        for cached, active, wait in [(2192, 200, None), (2193, 199.999, 0.001),
+                                     (3088, 1, 0), (2193, 197, 2)]:
+            turn = self.sample(0, active, wait)
+            turn["server"].update(input_tokens=3088, cached_prefix_tokens=cached)
+            turns.append(turn)
+        result = summarize(turns)
+        self.assertEqual(result["slides"], 4)
+        self.assertIsNone(result["prefill_with_queue"])
+        groups = result["prefill_by_rows"]
+        self.assertEqual([(g["rows"], g["slides"]) for g in groups], [(0, 1), (895, 2), (896, 1)])
+        self.assertEqual(groups[1]["prefill"]["under_200_ms"], 2)
+        self.assertEqual(groups[1]["prefill_with_queue"]["under_200_ms"], 1)
+        self.assertEqual(groups[2]["prefill"]["under_200_ms"], 0)
+        self.assertIsNone(groups[2]["prefill_with_queue"])
+        del turns[-1]["server"]["cached_prefix_tokens"]
+        self.assertIsNone(summarize(turns)["prefill_by_rows"])
 
     def test_reject_different_gap_reply_and_score_count(self):
         turn = dict(index=10, reply="a", scores=123)

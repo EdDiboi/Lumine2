@@ -102,14 +102,31 @@ def summarize(turns):
         # Round the sum before testing the strict threshold on each slide.
         return dict(**stats(values), under_200_ms=sum(round(ms, 3) < 200 for ms in values))
 
+    def language(samples):
+        active = [t["server"]["prefill_ms"] for t in samples]
+        # Some older backends do not report worker wait.
+        waits = [t["server"].get("queue_ms") for t in samples]
+        queue = queued = None
+        if all(ms is not None for ms in waits):
+            queue = stats(waits)
+            queued = prefill_stats([ms + q for ms, q in zip(active, waits, strict=True)])
+        return dict(slides=len(samples), prefill=prefill_stats(active), queue=queue, prefill_with_queue=queued)
+
+    # Compare like-sized suffixes. A full prompt cache hit has zero new rows.
+    # Keep all slides in the aggregate, including legacy reports with no sizes.
+    groups = {}
+    for turn in warm:
+        timing = turn["server"]
+        total, cached = timing.get("input_tokens"), timing.get("cached_prefix_tokens")
+        if total is None or cached is None:
+            groups = None
+            break
+        groups.setdefault(int(total - cached), []).append(turn)
+    by_rows = None if groups is None else [
+        dict(rows=rows, **language(group)) for rows, group in sorted(groups.items())]
     wall = [t["wall_ms"] for t in warm]
     period = [t["interreply_ms"] for t in warm]
-    prefill = [t["server"]["prefill_ms"] for t in warm]
-    # Older backends report only the duration inside the model worker.
-    # A missing queue measurement cannot be interpreted as a zero wait.
-    queue = [t["server"].get("queue_ms") for t in warm]
-    has_queue = all(ms is not None for ms in queue)
-    return dict(slides=len(warm), **stats(wall),
+    return dict(**language(warm), **stats(wall),
                 over_200_ms=sum(ms > 200 for ms in wall),
                 including_startup=dict(turns=len(turns), over_200_ms=sum(t["wall_ms"] > 200 for t in turns)),
                 interreply={**stats(period), "over_200_ms": sum(ms > 200 for ms in period)},
@@ -117,12 +134,9 @@ def summarize(turns):
                 actual_gap=stats([t["gap_ms"] for t in warm]),
                 prepared_slides=sum(t["prepared_tokens"] > 0 for t in warm),
                 prepare=stats([t["prepare_ms"] for t in warm]),
-                prefill=prefill_stats(prefill),
-                queue=stats(queue) if has_queue else None,
-                prefill_with_queue=prefill_stats([ms + q for ms, q in zip(prefill, queue, strict=True)])
-                if has_queue else None,
+                prefill_by_rows=by_rows,
                 prefill_with_preparation=prefill_stats([
-                    ms + t["prepare_ms"] for ms, t in zip(prefill, warm, strict=True)]),
+                    t["server"]["prefill_ms"] + t["prepare_ms"] for t in warm]),
                 decode=stats([t["server"]["decode_ms"] for t in warm]),
                 vision=stats([t["server"]["vision_ms"] for t in warm]),
                 transport_and_queue=stats([
