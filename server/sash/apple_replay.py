@@ -131,8 +131,14 @@ class ImageRows:
     suffix: tuple | None = None
     affine: bool = field(init=False, default=False)
     panel: mx.array | None = field(init=False, default=None)
+    normalized: mx.array | None = field(init=False, default=None)
+    front: list[mx.array] | None = field(init=False, default=None)
 
     def begin(self, layer, h):
+        if self.normalized is not None:
+            # Consume the planned rows once, leaving their panel for split_update.
+            normalized, self.normalized = self.normalized, None
+            return normalized
         from sash.apple_affine import _affine, _dense, _prefill, _weights
         from sash.apple_dense import _linear_output, _pack_input, dense_input
 
@@ -198,6 +204,28 @@ class ImageRows:
         if self.previous is not None:
             return mx.concatenate((self.previous[-1], z), axis=1)
         return z
+
+
+def plan_image(model, embeddings, observation, offset):
+    """Construct the input panel without evaluating it or changing a cache."""
+    from sash.apple_dense import _wide_panels, dense_gdn_qkv
+
+    layer = model.execution_layers[0]
+    gdn = layer.linear_attn
+    if (embeddings.dtype != mx.bfloat16 or embeddings.shape not in ((1, 895, 4096), (1, 896, 4096))
+            or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
+            or gdn.A_log.dtype != mx.bfloat16 or gdn.dt_bias.dtype != mx.bfloat16):
+        return None
+    image = ImageRows(None, observation, offset)
+    image.normalized = image.begin(layer, embeddings)
+    if image.panel is None:
+        return None
+    token = _wide_panels.set(False)
+    try:
+        image.front = dense_gdn_qkv(gdn, image.normalized, image.panel, half=True, activate=True)
+    finally:
+        _wide_panels.reset(token)
+    return image
 
 
 def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,

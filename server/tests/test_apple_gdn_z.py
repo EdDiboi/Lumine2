@@ -116,14 +116,14 @@ class PairedZTests(unittest.TestCase):
             bits = mx.uint32 if ref.dtype == mx.float32 else mx.uint16
             self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
 
-        lengths = (895, 896, 897, 902, 1791, 1798) if affine else (895, 896, 1791, 1798)
+        lengths = (895, 896, 897, 902, 1791, 1798) if affine else (895, 896, 897, 902, 912, 1791, 1798)
         for rows in (*lengths, 1297, 1328, 1431, 1479):
             h = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
             x, panel = dense_input(layer, h)
             self.assertEqual(panel is None, affine)
             # Supply the original hidden rows on the panel-only path. Any accidental
             # read of these values would change both the recurrence and the Z output.
-            inputs = h if not affine and rows in (895, 896) else x
+            inputs = h if not affine and 895 <= rows <= 912 else x
             residual = h if affine else None
 
             # Preserve the reference's 1024-row chunking, including the two thin gates.
@@ -133,7 +133,7 @@ class PairedZTests(unittest.TestCase):
             src = project(gdn.in_proj_qkv)
             z = project(gdn.in_proj_z).reshape(1, rows, 32, 128)
             b, a = project(gdn.in_proj_b), project(gdn.in_proj_a)
-            if not affine and rows in (895, 896):
+            if not affine and 895 <= rows <= 912:
                 from sash.apple_dense import PanelSchedule, dense_gdn_qkv
 
                 # Check the thin projections before they feed the FP32 state.

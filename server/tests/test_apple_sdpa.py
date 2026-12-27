@@ -81,7 +81,7 @@ class CachedSDPATests(unittest.TestCase):
 
         mx = self.mx
         bits = mx.arange(65536, dtype=mx.uint16).view(mx.bfloat16)
-        for n, prefix in ((895, 2193), (896, 2199), (897, 2199)):
+        for n, prefix in ((895, 2193), (896, 2199), (897, 2199), (902, 1297), (912, 1297), (913, 1297)):
             m = n + prefix
             self.cache = type(self.cache)()
             self.append(3839)
@@ -102,8 +102,10 @@ class CachedSDPATests(unittest.TestCase):
                     qg = finite if case == "finite_values" else all_bits
                     kwargs = dict(mask="causal", cache=self.cache, scale=0.0625, qg=qg)
                     reference = self.sdpa.attention(q, k, v, **kwargs)
-                    expected = (apple_dense._pack_input(reference, 14, 4)
-                                if n in (895, 896) and case != "short_backing" else reference)
+                    expected = reference
+                    if n <= 912 and case != "short_backing":
+                        tiles, tm = (19, 3) if n > 896 else (14, 4)
+                        expected = apple_dense._pack_input(reference, tiles, tm)
                     panel = self.sdpa.attention(q, k, v, panel=True, **kwargs)
                     self.assertEqual(panel.shape, expected.shape)
                     self.assertEqual(panel.dtype, expected.dtype)

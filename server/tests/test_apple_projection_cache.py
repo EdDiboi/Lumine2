@@ -125,12 +125,26 @@ class FirstProjectionTests(unittest.TestCase):
         for offset in ((9,) if affine else (9, 10)):
             initial = mx.concatenate((rows(offset), left.features[None], rows(6)), axis=1)
             check(initial, apple_replay.ImageRows(None, left, offset), False)
+            if not affine:
+                model = SimpleNamespace(execution_layers=[layer])
+                plan = apple_replay.plan_image(model, initial, left, offset)
+                self.assertIsNotNone(plan)
+                self.assertIsNotNone(plan.normalized)
+                mx.async_eval(*plan.front)
+                with patch("sash.apple_dense.dense_gdn_qkv", side_effect=AssertionError):
+                    check(initial, plan, False)
+                self.assertIsNone(plan.front)
+                self.assertIsNone(plan.panel)
+                self.assertIsNone(plan.normalized)
+                # A second call must read the new activation, even with the same layout.
+                changed = mx.concatenate((rows(offset), left.features[None], rows(6)), axis=1)
+                check(changed, plan, False)
         self.assertIsNotNone(left.projected)
         if not affine:
             with self.assertRaisesRegex(ValueError, "retained image prefix"):
                 apple_gdn.split_update(layer.linear_attn, initial, mx.zeros((14, 256, 4, 32, 8), dtype=mx.bfloat16),
                                        None, None, lut, image=SimpleNamespace(previous=left.projected[2]))
-            for total in (1793, 1808):
+            for total in (897, 912, 913, 1793, 1808):
                 with self.subTest(cold=total):
                     right = frame()
                     offset = total - 886

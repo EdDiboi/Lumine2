@@ -189,10 +189,13 @@ _BODY = r"""
         }
     }
     float2 reciprocal=1.f/mass;
-    if constexpr (PANEL) {
-        // Same lane and row pair as apple_dense._pack with TM=4.
+    if constexpr (PANEL != 0) {
+        // Two 16-row fragments per group. The 29th group contributes only
+        // one fragment to the last 48-row panel. All barriers are complete.
+        constexpr int tm = int(PANEL)==3 ? 3 : 4;
         const int frag=qr/16;
-        const int slot=(((frag/4)*256 + head*16 + offset/16)*4 + frag%4)*32 + lane;
+        if (tm == 3 && frag >= 57) return;
+        const int slot=(((frag/tm)*256 + head*16 + offset/16)*tm + frag%tm)*32 + lane;
         LOOP for(short d=0; d<8; ++d) {
             HalfTile packed;
             LOOP for(short r=0; r<2; ++r) {
@@ -205,7 +208,7 @@ _BODY = r"""
                     packed[4*r+c] = att * gate;
                 }
             }
-            ((device HalfTile*)result)[slot+d*4*32]=packed;
+            ((device HalfTile*)result)[slot+d*tm*32]=packed;
         }
         return;
     }
@@ -271,16 +274,18 @@ def _long(q, keys, values, valid, qg=None, *, panel=False):
     # A full 32-key tile must fit in the allocated buffer. Causal masking
     # uses the logical offset. Values in the reserved tail should be finite.
     n = q.shape[2]
-    panel = panel and n in (895, 896) and qg is not None
+    panel = panel and 895 <= n <= 912 and qg is not None
+    partial = panel and n > 896
     blocks = (n + 31) // 32
     tail = _tail_kernel()(
         inputs=[keys, values, valid], grid=(4 * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(4, 32, 256)], output_dtypes=[mx.bfloat16])[0]
     output = _prefill_kernel()(
         inputs=[q, keys, values, valid, tail, q if qg is None else qg],
-        template=[("WM", 2), ("GATED", qg is not None), ("PANEL", panel)],
+        template=[("WM", 2), ("GATED", qg is not None), ("PANEL", 3 if partial else panel)],
         grid=(128 * blocks, 16, 1), threadgroup=(128, 1, 1),
-        output_shapes=[(14, 256, 4, 32, 8) if panel else (1, n, 16, 256)],
+        output_shapes=[(19, 256, 3, 32, 8) if partial else
+                       (14, 256, 4, 32, 8) if panel else (1, n, 16, 256)],
         output_dtypes=[mx.bfloat16])[0]
     if panel:
         return output

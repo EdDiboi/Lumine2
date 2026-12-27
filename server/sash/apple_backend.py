@@ -1121,15 +1121,42 @@ class AppleBackend:
         self._prepared = _Prepared(prefix, images[0].grid, len(ids), 0.0, replay)
         return True
 
-    def _prepare_turn(self, token_ids, serials, starts, ids, observations, action_only, *, retain=False):
-        mx = self.mx
-        retained = None
-        prepared, self._prepared = self._prepared, None
-        if (prepared is not None and action_only and len(observations) == 2
+    def _can_resume(self, prepared, token_ids, serials, observations, action_only):
+        return (prepared is not None and action_only and len(observations) == 2
                 and self.prefill_chunk == 1024 and len(token_ids) == prepared.length
                 and prepared.replay is getattr(self, "_replay", None)
                 and observations[0].grid == observations[1].grid == prepared.grid
-                and prepared.prefix.matches(token_ids, serials)):
+                and prepared.prefix.matches(token_ids, serials))
+
+    def _can_reuse_text(self, prepared, arrival, token_ids, starts, observations):
+        return (arrival is not None and len(starts) == 2 and not self.history._episodes
+                and starts[1] == len(prepared.prefix.ids) + arrival.offset
+                and observations[1].features.shape == (880, 4096)
+                and token_ids[len(prepared.prefix.ids):] == arrival.ids)
+
+    def _plan_arrival(self, token_ids, serials, starts, observations, action_only):
+        """Build a lazy first projection while the vision encoder runs."""
+        prepared = self._prepared
+        if (prepared is None or prepared.arrival is None or self._static is not None
+                or self.history.history_frames != 2 or self._slide_layout != "bf16"
+                or not self._can_resume(prepared, token_ids, serials, observations, action_only)
+                or not self._can_reuse_text(prepared, prepared.arrival, token_ids, starts, observations)
+                or observations[0].features is observations[1].features
+                or observations[0].features.shape != (880, 4096) or prepared.grid != (1, 44, 80)
+                or not hasattr(self._replay, "plan_image") or self._panel_schedule is None
+                or self._panel_schedule.wide or not self._replay._supported(self.lm.model, prepared.prefix.cache)):
+            return None
+        arrival = prepared.arrival
+        before, after = arrival.text
+        embeddings = self.mx.concatenate([before, observations[1].features[None], after], axis=1)
+        image = self._replay.plan_image(self.lm.model, embeddings, observations[1], arrival.offset)
+        return None if image is None else (embeddings, image)
+
+    def _prepare_turn(self, token_ids, serials, starts, ids, observations, action_only, *, retain=False, plan=None):
+        mx = self.mx
+        retained = None
+        prepared, self._prepared = self._prepared, None
+        if self._can_resume(prepared, token_ids, serials, observations, action_only):
             prefix = self._turn_prefix = prepared.prefix
             if retain:
                 saved = _snapshot_copy(mx, prefix.cache)
@@ -1138,14 +1165,16 @@ class AppleBackend:
         else:
             prepared = None
         arrival = None if prepared is None else prepared.arrival
-        if (arrival is not None and len(starts) == 2 and not self.history._episodes
-                and starts[1] == len(prepared.prefix.ids) + arrival.offset
-                and observations[1].features.shape == (880, 4096)
-                and token_ids[len(prepared.prefix.ids):] == arrival.ids):
+        if self._can_reuse_text(prepared, arrival, token_ids, starts, observations):
             self._turn_prefix = None
             cache = prepared.prefix.cache
             cached_tokens = start = len(prepared.prefix.ids)
             positions, next_position = arrival.positions, arrival.following
+            if plan is not None:
+                embeddings, image = plan
+                self._prefill(ids[:, start:], embeddings, positions, cache, 0, len(arrival.ids),
+                              need_hidden=False, image=image)
+                return cache, cached_tokens, next_position, None, start, prepared, retained
             before, after = arrival.text
             pieces = [before, observations[1].features[None], after]
         else:
@@ -1222,8 +1251,12 @@ class AppleBackend:
         mx = self.mx
         ids = mx.array([token_ids], dtype=mx.int32)
         serials = tuple(obs.serial for obs in observations)
+        plan = self._plan_arrival(token_ids, serials, starts, observations, action_only)
         mx.eval(current.features)
         prefill_started = perf_counter()
+        if plan is not None:
+            # The first language dispatch stays after the vision fence.
+            mx.async_eval(*plan[1].front)
         # An identical two-image prompt can skip both prefill chunks.
         # Both staged and ordinary slides rebuild from the system. A warm append
         # has different chunk boundaries and can round differently.
@@ -1271,7 +1304,7 @@ class AppleBackend:
                     self._prepared = None
                     logging.getLogger(__name__).warning("Skipped optional static prefill split.")
             cache, cached_tokens, next_position, hidden, start, prepared, retained = self._prepare_turn(
-                token_ids, serials, starts, ids, observations, action_only, retain=static and not restored)
+                token_ids, serials, starts, ids, observations, action_only, retain=static and not restored, plan=plan)
             if static and restored:
                 retained = self._initial_image.prefix
             if static and (start == starts[0] or prepared is not None):

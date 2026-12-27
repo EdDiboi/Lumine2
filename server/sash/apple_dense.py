@@ -112,7 +112,7 @@ _multiply = """
 # products, even when all rows fit in one prefill chunk. Preserve that order.
 _project = _layout + """
 #ifdef JOINT_QUERY
-    uint idx = query_index * 4 + simdgroup_index_in_threadgroup;
+    uint idx = query_index * groups + simdgroup_index_in_threadgroup;
 #else
     uint idx = thread_position_in_grid.x / 32;
 #endif
@@ -474,10 +474,11 @@ def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False):
     rows = x.shape[1]
     width = 4096 if half else 8192
     active = half and rows in (895, 896) and tm == 4
-    inputs = [packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if rows in (895, 896) else x,
+    inputs = [packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if 895 <= rows <= 912 else x,
               gdn.in_proj_b.weight, gdn.in_proj_a.weight]
     if activate:
-        if (not active or packed.shape != (14, 256, 4, 32, 8) or packed.dtype != mx.bfloat16
+        partial = half and 897 <= rows <= 912 and packed.shape == (19, 256, 3, 32, 8)
+        if (not (partial or (active and packed.shape == (14, 256, 4, 32, 8))) or packed.dtype != mx.bfloat16
                 or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
                 or gdn.A_log.dtype != mx.bfloat16 or gdn.dt_bias.dtype != mx.bfloat16):
             raise ValueError("Gate activation requires a split BF16 image panel")
@@ -588,7 +589,7 @@ def dense_input(layer, x, *, keep_rows=False):
         return norm(x), None
     tm = _row_blocks(rows)
     tiles = (rows + 16 * tm - 1) // (16 * tm)
-    if not keep_rows and rows in (895, 896):
+    if not keep_rows and 895 <= rows <= 912:
         panel = _input_panel(
             inputs=[x, norm.weight], template=[("TM", tm)],
             grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
@@ -665,9 +666,9 @@ def dense_qkv(attn, x, split_kv, *, packed=None, positions=None):
     if packed is None:
         packed = _pack_input(x, tiles, tm)
     threads = _panel_threads(rows, 128 if rows > 1024 else 64)
-    if rows in (895, 896):
+    if 895 <= rows <= 912:
         x = _panel_rows(packed, rows)
-    if positions is not None and rows in (895, 896):
+    if positions is not None and 895 <= rows <= 912:
         from sash.apple_attention import joint_qkv
 
         return joint_qkv(attn, packed, x, positions)

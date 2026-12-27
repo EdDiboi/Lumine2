@@ -76,17 +76,22 @@ class DenseInputTests(unittest.TestCase):
             self.assertEqual(a.dtype, b.dtype)
             self.assertTrue(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item())
 
-        for n in (895, 896, 897):
+        for n in (895, 896, 897, 902, 912, 913):
             with self.subTest(rows=n):
                 x = mx.random.normal((1, n * 2, 4096), dtype=mx.bfloat16)[:, ::2]
                 with patch.object(dense, "_input_panel", wraps=dense._input_panel) as panel_norm:
                     src, panel = dense.dense_input(layer, x)
-                self.assertEqual(panel_norm.call_count, int(n in (895, 896)))
+                self.assertEqual(panel_norm.call_count, int(895 <= n <= 912))
                 ref = norm(x)
+                if n > 912:
+                    self.assertIsNone(panel)
+                    self.assertIsNone(dense.dense_qkv(attn, src, False, packed=panel))
+                    equal(src, ref)
+                    continue
                 tm = dense._row_blocks(n)
                 equal(panel, dense._pack_input(ref, (n + 16 * tm - 1) // (16 * tm), tm))
                 # Supply unnormalized rows to prove that only shape metadata is read.
-                layout = x if n in (895, 896) else src
+                layout = x if 895 <= n <= 912 else src
                 q, k, v = dense.dense_qkv(attn, layout, False, packed=panel)
                 equal(q, attn.q_proj(ref))
                 equal(k, attn.k_proj(ref))

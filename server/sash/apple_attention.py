@@ -69,8 +69,9 @@ def prepare_qk(attn, qg, k, positions):
     return apply(qg, attn.q_norm, 16, 512), apply(k, attn.k_norm, 4, 256)
 
 
-# Four 64-row query groups share a launch with one 32-row K or V group.
-# All four SIMD groups of a K group own a full 256-channel head. Publish
+# Each set of four query groups shares a launch with one K or V group.
+# Use 48-row tiles for both projections on partial panels.
+# One K threadgroup owns a complete 256-channel head. Publish
 # the rounded projection in shared memory for the original RMS reduction.
 _joint = mx.fast.metal_kernel(
     name="prefill_joint_rotary", header=_header,
@@ -78,11 +79,13 @@ _joint = mx.fast.metal_kernel(
     output_names=["y", "key", "value"],
     source="""
     uint group = threadgroup_position_in_grid.x;
-    uint kv = group / 5;
-    threadgroup bfloat shared[32*256];
-    if (group % 5 != 4) {
+    constexpr uint stride = 5, rows = PARTIAL ? 48 : 32;
+    constexpr uint groups = PARTIAL ? 8 : 4, tiles = PARTIAL ? 19 : 28;
+    uint kv = group / stride;
+    threadgroup bfloat shared[rows*256];
+    if (group % stride != stride - 1) {
         uint query_index = group - kv;
-        constexpr uint TM = 4, N = 8192, K = 4096;
+        constexpr uint TM = PARTIAL ? 3 : 4, N = 8192, K = 4096;
         auto w = qw;
 #define JOINT_QUERY
     """ + _linear_source + """
@@ -90,34 +93,35 @@ _joint = mx.fast.metal_kernel(
         return;
     }
     """ + _layout + """
-    constexpr uint K = 4096, part = 2048, packed_tm = 4, TM = 2, pairs = 2;
+    constexpr uint K = 4096, part = 2048, packed_tm = PARTIAL ? 3 : 4;
+    constexpr uint TM = rows/16, pairs = 8/groups;
     uint sg = simdgroup_index_in_threadgroup;
-    uint tile = kv % 28;
-    uint block = kv / 28;
+    uint tile = kv % tiles;
+    uint block = kv / tiles;
     uint head = block % 4;
     uint len = src_shape[1];
-    auto a = (const device BF*)x + ((tile/2)*256*4 + (tile%2)*2)*32 + lane;
-    auto left = (block<4 ? kw : vw) + (head*256 + sg*64)*K;
-    auto right = left + 32*K;
-    Acc total[TM][4] = {};
+    auto a = (const device BF*)x + (PARTIAL ? tile*256*3 : (tile/2)*256*4 + (tile%2)*2)*32 + lane;
+    auto left = (block<4 ? kw : vw) + (head*256 + sg*32*pairs)*K;
+    auto right = left + 16*pairs*K;
+    Acc total[TM][2*pairs] = {};
     #pragma clang loop unroll(disable)
     for (uint base = 0; base < K; base += part) {
     """ + _multiply + """
         #pragma clang loop unroll(full)
         for (uint m=0; m<TM; ++m) {
             #pragma clang loop unroll(full)
-            for (uint n=0; n<4; ++n) total[m][n] += partial[m][n];
+            for (uint n=0; n<2*pairs; ++n) total[m][n] += partial[m][n];
         }
     }
     #pragma clang loop unroll(full)
     for (uint m=0; m<TM; ++m) {
         #pragma clang loop unroll(full)
-        for (uint n=0; n<4; ++n) {
+        for (uint n=0; n<2*pairs; ++n) {
             #pragma clang loop unroll(full)
             for (uint h=0; h<2; ++h) {
-                uint ch = sg*64 + c + 16*(n/2 + (n%2)*2);
+                uint ch = sg*32*pairs + c + 16*(n/2 + (n%2)*pairs);
                 uint yr = m*16 + h*8 + r;
-                uint row = tile*32 + yr;
+                uint row = tile*rows + yr;
                 bfloat4 v;
                 #pragma clang loop unroll(full)
                 for (uint j=0; j<4; ++j) v[j] = bfloat(total[m][n][h*4+j]);
@@ -132,8 +136,8 @@ _joint = mx.fast.metal_kernel(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint d = lane*4;
     #pragma clang loop unroll(disable)
-    for (uint yr=sg; yr<32; yr+=4) {
-        uint t = tile*32 + yr;
+    for (uint yr=sg; yr<rows; yr+=groups) {
+        uint t = tile*rows + yr;
         if (t>=len) break;
         const threadgroup bfloat* x = shared + yr*256;
         device bfloat* out = key + (head*len + t)*256;
@@ -146,14 +150,17 @@ _joint = mx.fast.metal_kernel(
 def joint_qkv(attn, packed, x, positions):
     """Project one full image panel and normalize K in the same dispatch."""
     n = x.shape[1]
-    if (n not in (895, 896) or packed.shape != (14, 256, 4, 32, 8) or packed.dtype != mx.bfloat16
+    shape = (19, 256, 3, 32, 8) if n > 896 else (14, 256, 4, 32, 8)
+    if (not 895 <= n <= 912 or packed.shape != shape or packed.dtype != mx.bfloat16
             or positions.shape != (3, 1, n) or positions.dtype != mx.int32):
         raise ValueError("Joint attention requires a BF16 image panel and matching rotary positions")
     rot = attn.rotary_emb
     args = [positions, rot.inv_freq, rot.position_selector]
+    tiles, threads = (19, 256) if n > 896 else (28, 128)
     qg, k, v = _joint(
         inputs=[packed, x, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight, *args],
-        grid=(28 * 8 * 5 * 128, 1, 1), threadgroup=(128, 1, 1),
+        template=[("PARTIAL", n > 896)],
+        grid=(tiles * 8 * 5 * threads, 1, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(1, n, 8192), (1, 4, n, 256), (1, 4, n, 256)],
         output_dtypes=[mx.bfloat16] * 3,
     )
@@ -219,7 +226,7 @@ def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False,
         out = mx.concatenate(parts, axis=1)
     else:
         k, v = cache.update_and_fetch(k, v)
-        panel = (n in (895, 896) and projected is not None and _projection_layout(attn.o_proj, n, 4096))
+        panel = (895 <= n <= 912 and projected is not None and _projection_layout(attn.o_proj, n, 4096))
         out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask,
                                    qg=qg, panel=panel)
         if panel and out.ndim == 5:

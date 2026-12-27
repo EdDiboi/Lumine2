@@ -101,9 +101,12 @@ class PreparedPrefixTests(unittest.TestCase):
                 staged = b._prepared
                 self.assertEqual(staged.length - len(staged.prefix.ids), size)
                 frame = _frame(3)
+                b._panel_schedule = SimpleNamespace(wide=False)
                 with patch.object(b, "_positions", side_effect=AssertionError), \
-                     patch.object(b.lm.model, "embed_tokens", side_effect=AssertionError):
+                     patch.object(b.lm.model, "embed_tokens", side_effect=AssertionError), \
+                     patch.object(b._replay, "plan_image", create=True, return_value=None) as decline:
                     b.generate("x", frame, 32)
+                decline.assert_called_once()
                 self.assertIs(b._turn_prefix.cache, staged.prefix.cache)
                 expected = self.backend()
                 expected._prompt = render
@@ -133,6 +136,75 @@ class PreparedPrefixTests(unittest.TestCase):
                 self.assertEqual(b._turn_prefix.next_position, expected._turn_prefix.next_position)
                 np.testing.assert_array_equal(np.hstack(b._turn_prefix.cache[0].state),
                                               np.hstack(expected._turn_prefix.cache[0].state))
+
+    def test_bf16_plan_submits_the_fresh_frame_after_the_vision_fence(self):
+        b = self.backend()
+        b._slide_layout = "bf16"
+        b.prepare_next_frame("x")
+        staged, frame = b._prepared, _frame(3)
+        b._panel_schedule = SimpleNamespace(wide=False)
+        events = []
+        image = SimpleNamespace(front=(object(), object(), object()))
+        original = b._prefill
+
+        def plan(model, embeddings, current, offset):
+            self.assertIs(model, b.lm.model)
+            self.assertIs(current, frame)
+            self.assertEqual(offset, staged.arrival.offset)
+            np.testing.assert_array_equal(embeddings[0, offset:offset + 880], frame.features)
+            image.embeddings = embeddings
+            events.append("plan")
+            return image
+
+        def fence(value, *rest):
+            events.append("vision" if value is frame.features else "cache")
+
+        def submit(*arrays):
+            self.assertEqual(arrays, image.front)
+            events.append("submit")
+
+        def prefill(ids, embeddings, positions, cache, start, stop, **kwargs):
+            self.assertIs(kwargs["image"], image)
+            self.assertIs(embeddings, image.embeddings)
+            self.assertIs(cache, staged.prefix.cache)
+            self.assertIs(positions, staged.arrival.positions)
+            self.assertFalse(kwargs["need_hidden"])
+            events.append("prefill")
+            return original(ids, embeddings, positions, cache, start, stop, need_hidden=False)
+
+        b._replay.plan_image = plan
+        b.mx.eval, b.mx.async_eval = fence, submit
+        with patch.object(b, "_prefill", prefill), \
+             patch("sash.apple_backend.perf_counter", side_effect=lambda: len(events)):
+            b.generate("x", frame, 32)
+        self.assertEqual(events, ["plan", "vision", "submit", "prefill", "cache"])
+        self.assertEqual(b.last_metrics["vision_ms"], 2000)
+        self.assertEqual(b.last_metrics["prefill_ms"], 3000)
+
+    def test_bf16_plan_falls_back_on_changed_inputs_or_context(self):
+        for change in ("prefix", "text", "grid", "serial", "static", "adaptive", "chunk", "wide", "layout"):
+            with self.subTest(change=change):
+                b = self.backend()
+                b._slide_layout = "bf16"
+                b.prepare_next_frame("x")
+                self.assertIsNotNone(b._prepared.arrival)
+                b._panel_schedule = SimpleNamespace(wide=change == "wide")
+                frame = _frame(3, (1, 80, 44)) if change == "grid" else _frame(3)
+                if change == "prefix":
+                    b._prepared.prefix.ids[-1] += 1
+                if change == "text":
+                    b._prepared.arrival.ids[-1] += 1
+                if change == "serial":
+                    b._prepared.prefix.observations = (-1,)
+                if change == "static":
+                    frame.features = b.history.entries("x")[0][0].features
+                if change == "chunk":
+                    b.prefill_chunk = 512
+                if change == "layout":
+                    b._replay._supported = lambda *args: False
+                with patch.object(b._replay, "plan_image", create=True, side_effect=AssertionError):
+                    b.generate("x", frame, 32, action_only=change != "adaptive")
+                self.assertIsNone(b._prepared)
 
     def test_prepared_capacity_covers_arrival_and_decode(self):
         b = self.backend()

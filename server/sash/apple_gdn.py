@@ -555,6 +555,15 @@ def _paired_z_kernel():
     // Stage 1 reads Q1, K1 and V1 in their original channel locations.
     uint wc = tc;
     if constexpr (STAGE == 1) wc += tc < 16 ? 16 : (tc < 32 ? 32 : 64);
+    // A 32-row tile can straddle 48-row panels. Compute both bases once.
+    // The last tile has no live second fragment. Point it back at fragment 56.
+    uint panel_start[2];
+    if constexpr (uint(PANEL) == 3) {
+        for (uint m=0; m<2; ++m) {
+            uint f = min(2*tr + m, 56u);
+            panel_start[m] = (f/3)*768 + f%3;
+        }
+    }
     auto bp = (const device BF*)w + tc * 256 * 4 * 32 + lane;
     Acc acc[2][4] = {};
     #pragma clang loop unroll(disable)
@@ -564,7 +573,10 @@ def _paired_z_kernel():
         for (uint j = 0; j < 2; ++j) {
             #pragma clang loop unroll(full)
             for (uint m = 0; m < 2; ++m) {
-                if constexpr (PANEL) {
+                if constexpr (uint(PANEL) == 3) {
+                    uint slot = panel_start[m] + (p + j) * 3;
+                    act[j][m] = ((const device BF*)x)[slot * 32 + lane];
+                } else if constexpr (PANEL != 0) {
                     // Each 64-row panel supplies two 32-row projection tiles.
                     uint slot = (tr / 2) * 1024 + (p + j) * 4 + (tr % 2) * 2 + m;
                     act[j][m] = ((const device BF*)x)[slot * 32 + lane];
@@ -664,11 +676,15 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     if dense and saved is not None:
         raise ValueError("A full input panel cannot be combined with a retained image prefix")
     start = 880 if saved is not None else 0
-    activate = packed and gdn.A_log.dtype == gdn.dt_bias.dtype == mx.bfloat16
+    partial = dense and 897 <= length <= 912 and panel.shape == (19, 256, 3, 32, 8)
+    activate = (packed or partial) and gdn.A_log.dtype == gdn.dt_bias.dtype == mx.bfloat16
     if dense:
         from sash.apple_dense import dense_gdn_qkv
 
-        if activate:
+        if activate and image is not None and getattr(image, "front", None) is not None:
+            src, beta, g = image.front
+            image.front = None
+        elif activate:
             src, beta, g = dense_gdn_qkv(gdn, x, panel, half=True, activate=True)
             # Submit the fresh image projection while building the rest of the graph.
             if image is not None and image.current is not None:
@@ -696,9 +712,9 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
         q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
         return _paired_z_kernel()(
-            inputs=[panel if packed else x, projection.weight if dense else _packed_z(projection),
+            inputs=[panel if packed or partial else x, projection.weight if dense else _packed_z(projection),
                     q, k, v, g, beta, initial],
-            template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which), ("PANEL", packed)],
+            template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which), ("PANEL", 3 if partial else packed)],
             grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[v.shape, (1, 16, 128, 128), src.shape],
             output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],

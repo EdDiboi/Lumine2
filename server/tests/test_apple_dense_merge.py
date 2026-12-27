@@ -137,14 +137,14 @@ class DenseMergeTests(unittest.TestCase):
                   patch.object(apple_dense, "_kv", wraps=apple_dense._kv) as separate,
                   patch.object(apple_sdpa, "attention", wraps=apple_sdpa.attention) as sdpa):
                 out = apple_attention.attention(attn, x, cache, pos, "causal", packed=panel, joint=joint)
-            use_joint = joint and n in (895, 896)
-            self.assertEqual((fused.call_count, separate.call_count), (int(use_joint), int(not use_joint)))
+            use_joint = joint and 895 <= n <= 912
+            self.assertEqual((fused.call_count, separate.call_count), (int(use_joint), int(n <= 912 and not use_joint)))
             self.assertEqual(cache.offset, offset + n)
             sdpa.assert_called_once()
             q, k, v = sdpa.call_args.args
             return sdpa.call_args.kwargs["qg"], q, k, v, out
 
-        for n, offset in ((895, 0), (896, 0), (895, 2193), (896, 2199), (897, 2199)):
+        for n, offset in ((895, 0), (896, 0), (895, 2193), (896, 2199), (897, 2199), (902, 1297), (912, 1297), (913, 1297)):
             with self.subTest(rows=n, prefix=offset):
                 prefix = tuple(mx.random.normal((1, 4, offset, 256), dtype=mx.bfloat16)
                                for _ in range(2)) if offset else None
@@ -207,12 +207,10 @@ class DenseMergeTests(unittest.TestCase):
                 for name, got, ref in zip(("output", "K", "V"), actual, expected, strict=True):
                     self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item(), name)
 
-    def test_merged_hidden_and_cache_bits(self):
+    def _dense_fixture(self):
         import mlx.core as mx
-        from mlx_vlm.models.cache import ArraysCache, KVCache
         from mlx_vlm.models.qwen3_5.language import Qwen3_5DecoderLayer
-        from sash import apple_attention, apple_dense, apple_replay, apple_sdpa
-        from sash.apple_gdn import silu_table
+        from sash import apple_attention, apple_sdpa
 
         if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
             self.skipTest("requires supported M5 attention")
@@ -236,6 +234,60 @@ class DenseMergeTests(unittest.TestCase):
         model = SimpleNamespace(execution_layers=layers, fa_idx=1, norm=layers[0].input_layernorm)
         prev = (mx.random.normal((1, 3, 8192), dtype=mx.bfloat16),
                 mx.random.normal((1, 32, 128, 128)))
+        return model, prev
+
+    def test_preparation_hidden_and_cache_bits(self):
+        import mlx.core as mx
+        from mlx_vlm.models.cache import ArraysCache, KVCache
+        from sash import apple_attention, apple_dense, apple_gdn, apple_replay, apple_sdpa
+
+        model, prev = self._dense_fixture()
+        # Keep attention off the final layer and feed its output to fresh recurrent state.
+        model.execution_layers.append(model.execution_layers[0])
+        rng = np.random.default_rng(614)
+
+        def run():
+            cache = [ArraysCache(2), KVCache(), ArraysCache(2)]
+            cache[0][0], cache[0][1] = prev
+            cache[1].state = prefix
+            cache[1].prefix_cache_reserve(3328)
+            hidden = apple_replay._forward(model, x, pos, cache, lut=apple_gdn.silu_table())
+            self.assertEqual(cache[1].offset, offset + rows)
+            return hidden, *cache[0].state, *cache[1].state, *cache[2].state
+
+        for rows, offset in ((896, 1152), (897, 1152), (902, 1297), (912, 2199), (913, 2199)):
+            with self.subTest(rows=rows, prefix=offset):
+                prefix = tuple(mx.random.normal((1, 4, offset, 256), dtype=mx.bfloat16) for _ in range(2))
+                x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
+                # Independent strided rotary axes exercise positions unrelated to the cache offset.
+                pos = mx.array(rng.integers(0, 8192, (3, 1, 2 * rows), dtype=np.int32))[..., ::2]
+                with (patch.object(apple_dense, "dense_input", lambda layer, h: (layer.input_layernorm(h), None)),
+                      patch.object(apple_dense, "dense_qkv", return_value=None)):
+                    expected = run()
+                    mx.eval(*expected)
+                with (patch.object(apple_gdn, "split_update", wraps=apple_gdn.split_update) as split,
+                      patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as joint,
+                      patch.object(apple_sdpa, "_long", wraps=apple_sdpa._long) as sdpa):
+                    actual = run()
+                eligible = rows <= 912
+                self.assertEqual(split.call_count, 2 if eligible else 0)
+                self.assertEqual(joint.call_count, int(eligible))
+                sdpa.assert_called_once()
+                self.assertEqual(sdpa.call_args.kwargs["panel"], eligible)
+                labels = ("hidden", "conv", "state", "K", "V", "next conv", "next state")
+                for name, got, ref in zip(labels, actual, expected, strict=True):
+                    self.assertEqual(got.shape, ref.shape, name)
+                    self.assertEqual(got.dtype, ref.dtype, name)
+                    bits = mx.uint32 if ref.dtype == mx.float32 else mx.uint16
+                    self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
+
+    def test_merged_hidden_and_cache_bits(self):
+        import mlx.core as mx
+        from mlx_vlm.models.cache import ArraysCache, KVCache
+        from sash import apple_attention, apple_dense, apple_replay
+        from sash.apple_gdn import silu_table
+
+        model, prev = self._dense_fixture()
         prefix = tuple(mx.random.normal((1, 4, 1297, 256), dtype=mx.bfloat16) for _ in range(2))
 
         def run(x, pos, merged):
