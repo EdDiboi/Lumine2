@@ -80,6 +80,25 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### BF16 prefill without a prepared prefix
+
+When requests arrive back to back, the server can have both images left to process. For 1,791–1,808 rows the split gated delta layers can now consume the normalized input panel for both halves of QKV and for the Z projection. With BF16 gate parameters they also compute the two gates in the first projection. The server keeps normalized rows when it needs them for the next frame. This optimization leaves the 895–896 rows used after successful preparation on the existing path.
+
+The M5 Max comparison used the original BF16 checkpoint with the compact decode cache, two-frame history and 140 different 720p images. Each session processed both images after arrival, with the system text already cached. The two builds took turns running first on each image. A second pass reversed the order for every image. All times are in milliseconds.
+
+| Measurement | Earlier median | New median | Median paired saving | 95% interval | Faster frames |
+|---|---:|---:|---:|---:|---:|
+| All rolling prompts | 406.3005 | 405.7795 | 0.3630 | 0.1827 to 0.5045 | 89/138 |
+| 1,791 rows | 405.6150 | 404.9980 | 0.5055 | 0.3550 to 0.7005 | 56/79 |
+| 1,793–1,806 rows | 415.1755 | 415.1980 | 0.1350 | -0.1860 to 0.3775 | 33/59 |
+| Full call, all rolling prompts | 526.4243 | 526.2494 | 0.2577 | -0.0519 to 0.5658 | 78/138 |
+
+The clearest gain was at 1,791 rows. For the longer prompts and the full call across all prompts, the interval includes zero.
+
+The comparison averages each frame's times over both passes before computing medians. Paired savings use the difference from `d362270` on the same frame. The intervals resample blocks of six consecutive observations within each group. The first two frames established history. Full calls include JPEG encoding through response parsing in the same process. Other GPU activity varied during the runs.
+
+Both passes matched all 140 reference replies, sampled token sequences, action batches and 1,824,950 verification scores. A separate replay matched all 19,878,756,352 compared cache and projection values. Device checks covered each length from 895 through 912 and 1,791 through 1,808 with both empty and populated recurrent state.
+
 ### Reusing the system tokens during BF16 preparation
 
 The private preparation pass can reuse the system tokens up to the first image marker. It renders the template again and tokenizes the part starting at the first image. The next request still encodes the entire prompt. Before using the staged cache, the server verifies the prefix token IDs, retained observation, grid dimensions and prompt length. Reusing the remaining text embeddings and rotary positions also requires the exact remaining token IDs and image offset.

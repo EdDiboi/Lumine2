@@ -468,17 +468,26 @@ def _panel_threads(rows, default):
     return default
 
 
+def _gdn_image_panel(rows, panel):
+    """Layouts shared by both halves of QKV and the paired Z projection."""
+    if rows in (895, 896, 1791, 1792):
+        return panel.shape == (14 if rows <= 896 else 28, 256, 4, 32, 8)
+    if 897 <= rows <= 912 or 1793 <= rows <= 1808:
+        return panel.shape == (19 if rows <= 912 else 38, 256, 3, 32, 8)
+    return False
+
+
 def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False):
     """Return QKV and the raw (b, a) or activated (beta, g) gates."""
     tiles, _, tm, _, _ = packed.shape
     rows = x.shape[1]
     width = 4096 if half else 8192
-    active = half and rows in (895, 896) and tm == 4
-    inputs = [packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if 895 <= rows <= 912 else x,
+    active = half and rows in (895, 896, 1791, 1792) and tm == 4
+    shape_only = 895 <= rows <= 912 or (half and 1791 <= rows <= 1808)
+    inputs = [packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if shape_only else x,
               gdn.in_proj_b.weight, gdn.in_proj_a.weight]
     if activate:
-        partial = half and 897 <= rows <= 912 and packed.shape == (19, 256, 3, 32, 8)
-        if (not (partial or (active and packed.shape == (14, 256, 4, 32, 8))) or packed.dtype != mx.bfloat16
+        if (not half or not _gdn_image_panel(rows, packed) or packed.dtype != mx.bfloat16
                 or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
                 or gdn.A_log.dtype != mx.bfloat16 or gdn.dt_bias.dtype != mx.bfloat16):
             raise ValueError("Gate activation requires a split BF16 image panel")
@@ -575,10 +584,11 @@ def dense_input(layer, x, *, keep_rows=False):
             or norm.eps != 1.e-6 or norm.weight.shape != (4096,) or norm.weight.dtype != mx.bfloat16):
         return norm(x), None
     rows = x.shape[1]
+    split_long = False
     if layer.is_linear:
         gdn = layer.linear_attn
-        # At 1776 through 1792 rows, reserve 64-row panels for split GDN.
-        split_long = (1776 <= rows <= 1792 and not getattr(gdn, "training", True)
+        # Only a split projection can consume the long panel without normalized rows.
+        split_long = (1776 <= rows <= 1808 and not getattr(gdn, "training", True)
                       and _dense(gdn.in_proj_qkv, 4096, 8192)
                       and _dense(gdn.in_proj_z, 4096, 4096)
                       and gdn.A_log.shape == gdn.dt_bias.shape == (32,))
@@ -589,7 +599,7 @@ def dense_input(layer, x, *, keep_rows=False):
         return norm(x), None
     tm = _row_blocks(rows)
     tiles = (rows + 16 * tm - 1) // (16 * tm)
-    if not keep_rows and 895 <= rows <= 912:
+    if not keep_rows and (895 <= rows <= 912 or (split_long and rows >= 1791)):
         panel = _input_panel(
             inputs=[x, norm.weight], template=[("TM", tm)],
             grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),

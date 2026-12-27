@@ -86,7 +86,7 @@ class PairedZTests(unittest.TestCase):
             self.skipTest("requires the M5 matrix layout")
         from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update
         from mlx_vlm.models.qwen3_5.language import Qwen3_5DecoderLayer
-        from sash import apple_gdn, apple_replay
+        from sash import apple_dense, apple_gdn, apple_replay
         from sash.apple_dense import dense_input
         from sash.apple_gdn import split_update
 
@@ -116,14 +116,17 @@ class PairedZTests(unittest.TestCase):
             bits = mx.uint32 if ref.dtype == mx.float32 else mx.uint16
             self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
 
-        lengths = (895, 896, 897, 902, 1791, 1798) if affine else (895, 896, 897, 902, 912, 1791, 1798)
+        lengths = (895, 896, 897, 902, 1791, 1798) if affine else (
+            895, 896, 897, 902, 912, 1791, 1792, 1793, 1798, 1808)
         for rows in (*lengths, 1297, 1328, 1431, 1479):
             h = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
-            x, panel = dense_input(layer, h)
+            with patch.object(apple_dense, "_input_panel", wraps=apple_dense._input_panel) as pack:
+                x, panel = dense_input(layer, h)
+            self.assertEqual(pack.call_count, int(not affine and rows in lengths))
             self.assertEqual(panel is None, affine)
             # Supply the original hidden rows on the panel-only path. Any accidental
             # read of these values would change both the recurrence and the Z output.
-            inputs = h if not affine and 895 <= rows <= 912 else x
+            inputs = h if not affine and rows in lengths else x
             residual = h if affine else None
 
             # Preserve the reference's 1024-row chunking, including the two thin gates.
@@ -133,7 +136,7 @@ class PairedZTests(unittest.TestCase):
             src = project(gdn.in_proj_qkv)
             z = project(gdn.in_proj_z).reshape(1, rows, 32, 128)
             b, a = project(gdn.in_proj_b), project(gdn.in_proj_a)
-            if not affine and 895 <= rows <= 912:
+            if not affine and rows in lengths:
                 from sash.apple_dense import PanelSchedule, dense_gdn_qkv
 
                 # Check the thin projections before they feed the FP32 state.
@@ -150,6 +153,13 @@ class PairedZTests(unittest.TestCase):
                     check("first head group", first, expected)
                     check("beta", actual_beta, beta)
                     check("decay", actual_decay, decay)
+            if not affine and rows in (1791, 1808):
+                with self.assertRaisesRegex(ValueError, "panel shape"):
+                    split_update(gdn, inputs, panel[:-1], state, history, lut, None, None)
+                with patch.object(apple_dense, "_input_pack", wraps=apple_dense._input_pack) as pack:
+                    kept, _ = dense_input(layer, h, keep_rows=True)
+                pack.assert_called_once()
+                check("retained rows", kept, layer.input_layernorm(h))
             for prev, initial in ((None, None), (history, state)):
                 with self.subTest(rows=rows, cached=initial is not None):
                     prefix = mx.zeros_like(history) if prev is None else prev
@@ -179,6 +189,19 @@ class PairedZTests(unittest.TestCase):
                     check("QKV right", right, mx.concatenate((q1, k1, v1), axis=-1))
                     check("history", cache[0], src[:, -3:])
                     check("state", cache[1], final)
+                    if not affine and rows in (1792, 1793) and initial is not None:
+                        # Non-BF16 gate parameters require separate gate activation,
+                        # while the QKV and Z projections still use the panel alone.
+                        with (patch.object(gdn, "A_log", gdn.A_log.astype(mx.float32)),
+                              patch.object(gdn, "dt_bias", gdn.dt_bias.astype(mx.float32))):
+                            y32, final32 = gated_delta_update(
+                                q, k, v, a, b, gdn.A_log, gdn.dt_bias, state=initial, use_kernel=True)
+                            parts, state32, z32, history32 = split_update(
+                                gdn, inputs, panel, initial, prev, lut)
+                            check("FP32 gate recurrence", mx.concatenate(parts, axis=2), y32)
+                            check("FP32 gate state", state32, final32)
+                            check("FP32 gate Z", z32, z)
+                            check("FP32 gate history", history32, src[:, -3:])
                     ref = project(gdn.out_proj, gdn.norm(y, z).reshape(x.shape))
                     check("output", projected, h + ref if affine else ref)
 
@@ -201,3 +224,7 @@ class PairedZTests(unittest.TestCase):
         gdn.A_log = gdn.A_log.reshape(1, 32)
         x = mx.zeros((1, 1792, 4096), dtype=mx.bfloat16)
         self.assertIsNone(dense_input(layer, x)[1])
+        x = mx.zeros((1, 1793, 4096), dtype=mx.bfloat16)
+        with patch.object(apple_dense, "_input_pack", wraps=apple_dense._input_pack) as pack:
+            dense_input(layer, x)
+        pack.assert_called_once()
