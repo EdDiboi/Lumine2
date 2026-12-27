@@ -80,6 +80,25 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### Joint projections and prepared text at `1fe6584`
+
+The BF16 path now projects queries, gates, keys and values in one dispatch for the first seven full-attention layers. The last layer can still skip its query projection when only the cache is needed. The recurrent layers compute the two thin gates with the first half of QKV. The MLP keeps the three original 4,096-term FP32 sums. A prepared arrival reuses text embeddings and rotary positions only after checking the prompt, image layout and history.
+
+On the M5 Max the original BF16 checkpoint with the compact decode cache processed 140 different 720p frames over local HTTP. The client waited 200 ms after each reply. The first two frames established history. All 138 rolling requests used a prepared prefix. Times are in milliseconds. Each sum is calculated per request before taking percentiles.
+
+| HTTP replay | Previous `2961707` p50 | Joint projections p50 | Joint projections p95 |
+|---|---:|---:|---:|
+| Prefill on arrival | 202.38 | 201.04 | 201.87 |
+| Queue plus prefill | 203.56 | 201.62 | 205.09 |
+| Preparation plus prefill | 406.46 | 402.69 | 407.68 |
+| Response through parsing | 331.91 | 327.82 | 504.76 |
+
+The fastest prefill was 200.46 ms. None of the 138 rolling requests finished prefill under 200 ms. Preparation runs between requests and can still delay the next one. This test used recorded frames with light background GPU use.
+
+Two in-process comparisons alternated which version ran first, reversing that order in the second run. The new build finished prefill sooner in 275 of 276 comparisons. Averaging the two orders for each frame gave a median saving of 1.48 ms on arrival and 1.85 ms including preparation. The two arrival lengths, 895 and 896 tokens, both improved.
+
+All 140 HTTP replies, generated tokens, action batches and 1,824,950 verifier scores matched the original reference. A separate comparison with `2961707` matched the live bits of all 64 cache tensors and the eight KV offsets at the prepared prefix and before and after decoding. The rotary positions, retained image projections and both sampler states also matched.
+
 ### Adaptive BF16 prefill at `2961707`
 
 On the M5 Max, smaller threadgroups helped when the GPU was lightly loaded. Wider groups had helped during an earlier run with a second GPU workload. The BF16 two-frame path now starts with 64 or 128 threads per group. It switches to 256 after a language call exceeds 240 ms per image and returns to smaller groups below 225 ms. A direct two-image call counts as two images. Session reset clears the choice. The scheduler measures its own calls and keeps each SIMD group's products and reduction order unchanged.
