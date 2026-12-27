@@ -1,6 +1,7 @@
 """Single-session, native MLX inference for the Lumine2 Qwen3.5 checkpoint."""
 
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import logging
@@ -412,6 +413,7 @@ class AppleBackend:
         self.history.reset()
         self.last_reasoning_context = None
         self.last_metrics = {}
+        self._panel_schedule = None
         self._recent_replies.clear()
         self.last_draft_stats = None
         self._rng = np.random.default_rng(seed)
@@ -522,6 +524,18 @@ class AppleBackend:
 
     def _prefill(self, ids, embeddings, positions, cache, start, stop, *, need_hidden=True, image=None):
         """Bound transient language activations on a cold or sliding prefix."""
+        schedule = nullcontext()
+        if (image is not None and not need_hidden and start == 0 and self.prefill_chunk == 1024
+                and getattr(self, "_slide_layout", None) == "bf16"):
+            from sash.apple_dense import PanelSchedule
+
+            if self._panel_schedule is None:
+                self._panel_schedule = PanelSchedule()
+            schedule = self._panel_schedule.measure(stop)
+        with schedule:
+            return self._prefill_chunks(ids, embeddings, positions, cache, start, stop, need_hidden, image)
+
+    def _prefill_chunks(self, ids, embeddings, positions, cache, start, stop, need_hidden, image):
         # Keep the original reduction shapes for the narrow projections
         # that change arithmetic on a merged two-image slide. The 8-bit
         # GDN gates and the dense BF16 K/V projections differ here.

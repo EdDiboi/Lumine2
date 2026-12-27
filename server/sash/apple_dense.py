@@ -1,5 +1,9 @@
 """Exact batch-one BF16 projections for the M5 prefill path."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import perf_counter
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -383,10 +387,43 @@ def _panel_rows(packed, rows):
     return packed.reshape(1, -1)[:, :rows]
 
 
+# Each SIMD group owns a complete tile. Changing the number of groups
+# scheduled together leaves the products and their order unchanged.
+_wide_panels = ContextVar("wide_panels", default=True)
+
+
+class PanelSchedule:
+    """Select the two-frame geometry from completed language calls."""
+
+    def __init__(self):
+        self.wide = False
+
+    @contextmanager
+    def measure(self, rows):
+        # Normalize a direct two-image call to the cost of a single image.
+        images = 1 if 895 <= rows <= 912 else 2 if 1791 <= rows <= 1808 else 0
+        if not images:
+            yield
+            return
+        token = _wide_panels.set(self.wide)
+        try:
+            start = perf_counter()
+            yield
+            elapsed = (perf_counter() - start) * 1000 / images
+            # Wider groups helped under contention. Use separate thresholds
+            # so small timing variations do not switch back and forth.
+            if elapsed > 240:
+                self.wide = True
+            elif elapsed < 225:
+                self.wide = False
+        finally:
+            _wide_panels.reset(token)
+
+
 def _panel_threads(rows, default):
-    # Wider groups improve throughput on the two-frame windows when other
-    # work is sharing the GPU. Each SIMD group still owns a complete tile.
-    return 256 if 895 <= rows <= 912 or 1791 <= rows <= 1808 else default
+    if _wide_panels.get() and (895 <= rows <= 912 or 1791 <= rows <= 1808):
+        return 256
+    return default
 
 
 def dense_gdn_qkv(gdn, x, packed, *, half=False):
@@ -535,7 +572,7 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     tiles = (rows + 16 * tm - 1) // (16 * tm)
     gate_tm = 2 if tm == 4 and (880 <= rows <= 896 or 1280 <= rows < 1536) else tm
     partial_gate = 897 <= rows <= 912 or 1793 <= rows <= 1808
-    gate_threads = _panel_threads(rows, 64 if gate_tm == 4 and rows <= 1024 else 128)
+    gate_threads = _panel_threads(rows, 64 if partial_gate or (gate_tm == 4 and rows <= 1024) else 128)
     down_threads = _panel_threads(rows, 128 if tm == 4 and rows > 1024 else 64)
     if norm is None:
         packed = _pack_input(x, tiles, tm)

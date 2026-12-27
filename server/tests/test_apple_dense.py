@@ -6,6 +6,77 @@ from unittest.mock import patch
 
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
 class DensePrefillTests(unittest.TestCase):
+    def test_schedule_only_times_complete_bf16_image_calls(self):
+        from sash import apple_dense
+        from sash.apple_backend import AppleBackend
+
+        backend = AppleBackend.__new__(AppleBackend)
+        backend._panel_schedule = None
+        backend.prefill_chunk = 1024
+        backend._slide_layout = "bf16"
+
+        def chunks(*args):
+            return apple_dense._panel_threads(896, 64)
+
+        with (patch.object(backend, "_prefill_chunks", side_effect=chunks),
+              patch.object(apple_dense, "perf_counter", side_effect=[0, .27, 1, 1.2]) as timer):
+            def run(*, image=True, start=0, hidden=False):
+                return backend._prefill(None, None, None, [], start, 896,
+                                        need_hidden=hidden, image=object() if image else None)
+
+            self.assertEqual(run(image=False), 256)
+            self.assertEqual(run(start=1), 256)
+            self.assertEqual(run(hidden=True), 256)
+            backend._slide_layout = "affine8"
+            self.assertEqual(run(), 256)
+            backend._slide_layout = "bf16"
+            backend.prefill_chunk = 256
+            self.assertEqual(run(), 256)
+            timer.assert_not_called()
+            backend.prefill_chunk = 1024
+            self.assertEqual(run(), 64)
+            self.assertEqual(run(), 256)
+            self.assertFalse(backend._panel_schedule.wide)
+            self.assertEqual(timer.call_count, 4)
+
+    def test_prefill_group_schedule(self):
+        from sash import apple_dense
+
+        schedule = apple_dense.PanelSchedule()
+
+        def run(rows, seconds, expected):
+            with patch.object(apple_dense, "perf_counter", side_effect=[0, seconds]):
+                with schedule.measure(rows):
+                    self.assertEqual(apple_dense._panel_threads(rows, 64), expected)
+                    self.assertEqual(apple_dense._panel_threads(1297, 64), 64)
+
+        run(895, .203, 64)
+        run(896, .232, 64)
+        run(902, .268, 64)
+        run(896, .233, 256)
+        run(1798, .424, 256)
+        run(1791, .414, 64)
+        run(896, .204, 64)
+        # Unrelated context lengths retain their normal dispatch and cannot
+        # switch the schedule even if a long prompt takes more than 240 ms.
+        run(1297, .4, 64)
+        run(895, .201, 64)
+
+    def test_group_selection_is_scoped_to_the_call(self):
+        from sash import apple_dense
+
+        a, b = apple_dense.PanelSchedule(), apple_dense.PanelSchedule()
+        b.wide = True
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with a.measure(896):
+                self.assertEqual(apple_dense._panel_threads(896, 128), 128)
+                with b.measure(896):
+                    self.assertEqual(apple_dense._panel_threads(896, 128), 256)
+                self.assertEqual(apple_dense._panel_threads(896, 128), 128)
+                raise RuntimeError("interrupted")
+        self.assertFalse(a.wide)
+        self.assertEqual(apple_dense._panel_threads(896, 128), 256)
+
     def test_mlp_matches_native(self):
         import mlx.core as mx
         import mlx.nn as nn
