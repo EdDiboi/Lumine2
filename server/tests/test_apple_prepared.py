@@ -80,6 +80,74 @@ class PreparedPrefixTests(unittest.TestCase):
         self.assertEqual(actual.next_position, b._turn_prefix.next_position)
         np.testing.assert_array_equal(np.hstack(actual.cache[0].state), np.hstack(b._turn_prefix.cache[0].state))
 
+    def test_bf16_preparation_encodes_the_suffix_only(self):
+        b = self.backend()
+        b._slide_layout = "bf16"
+        entries = b.history.entries("x")
+        frame = _frame(3)
+        ids, starts, _ = b._prompt("x", entries, frame)
+        with patch.object(b.tokenizer, "encode", wraps=b.tokenizer.encode) as encode:
+            b.prepare_next_frame("x")
+            text = encode.call_args.args[0]
+            self.assertTrue(text.startswith(st.IMAGE_PAD))
+            self.assertEqual(text.count(st.IMAGE_PAD), 2)
+            staged = b._prepared
+            self.assertEqual(staged.prefix.ids, ids[:len(staged.prefix.ids)])
+            self.assertEqual(staged.prefix.ids + staged.arrival.ids, ids)
+            self.assertEqual(starts[1], len(staged.prefix.ids) + staged.arrival.offset)
+            b.generate("x", frame, 32)
+            full = encode.call_args_list[1].args[0]
+            self.assertNotEqual(full, text)
+            self.assertTrue(full.endswith(text))
+            self.assertIs(b._turn_prefix.cache, staged.prefix.cache)
+
+    def test_bf16_prepared_suffix_requires_full_token_match(self):
+        b = self.backend()
+        b._slide_layout = "bf16"
+        native = b.tokenizer.encode
+
+        def encode(text, **kwargs):
+            ids = native(text, **kwargs)
+            if text.startswith(st.IMAGE_PAD):
+                # Simulate a context-sensitive tokenizer without changing length.
+                ids[ids.index(st.VISION_END_ID) + 1] += 1
+            return ids
+
+        with patch.object(b.tokenizer, "encode", side_effect=encode):
+            b.prepare_next_frame("x")
+            staged = b._prepared
+            b.generate("x", _frame(3), 32)
+        self.assertIsNot(b._turn_prefix.cache, staged.prefix.cache)
+        self.assertEqual(b.last_metrics["prepared_tokens"], 0)
+        expected = self.backend()
+        expected._slide_layout = "bf16"
+        expected.generate("x", _frame(3), 32)
+        self.assertEqual(b._turn_prefix.next_position, expected._turn_prefix.next_position)
+        np.testing.assert_array_equal(np.hstack(b._turn_prefix.cache[0].state),
+                                      np.hstack(expected._turn_prefix.cache[0].state))
+
+    def test_bf16_rebuilds_a_changed_system_prefix(self):
+        b = self.backend()
+        b._slide_layout = "bf16"
+        original = b._system_prefix
+        b.prepare_next_frame("x")
+        staged = b._prepared
+        native = b.tokenizer.encode
+
+        def encode(text, **kwargs):
+            ids = native(text, **kwargs)
+            if st.IMAGE_PAD in text:
+                ids[1] += 1
+            return ids
+
+        with patch.object(b.tokenizer, "encode", side_effect=encode):
+            b.generate("x", _frame(3), 32)
+        self.assertIsNot(b._turn_prefix.cache, staged.prefix.cache)
+        self.assertIsNot(b._system_prefix, original)
+        self.assertEqual(b._system_prefix.ids[1], original.ids[1] + 1)
+        self.assertEqual(b.last_metrics["cached_prefix_tokens"], 0)
+        self.assertEqual(b.last_metrics["prepared_tokens"], 0)
+
     def test_bf16_arrival_reuses_only_known_text_and_positions(self):
         for size in (895, 896):
             with self.subTest(size=size):
@@ -87,8 +155,8 @@ class PreparedPrefixTests(unittest.TestCase):
                 b._slide_layout = "bf16"
                 prompt = b._prompt
 
-                def render(system, entries, frame):
-                    ids, starts, observations = prompt(system, entries, frame)
+                def render(system, entries, frame, **kwargs):
+                    ids, starts, observations = prompt(system, entries, frame, **kwargs)
                     # Shorten the fixture's assistant text for the partial panel.
                     if size == 895:
                         cut = len(ids) - starts[0] - 896 - size
@@ -271,7 +339,13 @@ class PreparedPrefixTests(unittest.TestCase):
         self.assertTrue(b.last_metrics["reused_prefill"])
 
     def test_changed_action_on_static_hit_stages_next_prefix(self):
+        for layout in ("bf16", "affine8"):
+            with self.subTest(layout=layout):
+                self._changed_action_on_static_hit(layout)
+
+    def _changed_action_on_static_hit(self, layout):
         b = self.backend()
+        b._slide_layout = layout
         image = _frame(3)
 
         def repeat(serial, slot):

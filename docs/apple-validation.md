@@ -80,6 +80,22 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### Reusing the system tokens during BF16 preparation
+
+The private preparation pass can reuse the system tokens up to the first image marker. It renders the template again and tokenizes the part starting at the first image. The next request still encodes the entire prompt. Before using the staged cache, the server verifies the prefix token IDs, retained observation, grid dimensions and prompt length. Reusing the remaining text embeddings and rotary positions also requires the exact remaining token IDs and image offset.
+
+On an M5 Max, the median time to render and tokenize the tentative prompt fell from 1.067 ms to 0.226 ms over 34 changing frames. The following comparison used 140 distinct 720p observations, the original BF16 checkpoint, two-frame Instant history and the compact decode cache. Each of two sessions saw the same frames. The sessions alternated which ran first and a second pass reversed that order on every frame. These in-process measurements exclude the first two observations, the client delay and HTTP transport.
+
+| Stage | Median paired saving | 95% interval | Faster frames |
+|---|---:|---:|---:|
+| Preparation | 0.785 ms | 0.706 to 0.971 ms | 125/138 |
+| Prefill on arrival | −0.045 ms | −0.181 to 0.151 ms | 64/138 |
+| Preparation plus prefill | 0.749 ms | 0.590 to 0.923 ms | 110/138 |
+
+The figures use the difference from `def5de4`, averaged over the two orders for each frame before taking the median. Intervals resample circular blocks of six consecutive frames. The measurable benefit was in preparation. This can reduce waiting when the next image arrives before preparation finishes.
+
+Both orders matched all 140 replies, sampled token sequences, parsed action batches and 1,824,950 verifier scores. An independent state comparison matched 26,661,371,904 cache and projection values. Another 22 BF16 turns matched 11,157,880 scores, covering the English prompt, reasoning mode, a smaller image, disabled drafts and a smaller prefill chunk. Another 66 BF16 turns matched 870,675 verifier scores across repeated frames, one-pixel changes, rejected drafts, resets and changes to prompts and sampling. These checks cover the tested inputs.
+
 ### Repeating the BF16 prefill measurement
 
 The M5 Max ran the same 140 different 720p frames through local HTTP with two-frame history, the original BF16 checkpoint and the compact decode cache. The client waited 200 ms after each parsed reply. All 138 requests after startup used a prepared prefix. Timings are in milliseconds.

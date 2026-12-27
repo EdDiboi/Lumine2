@@ -508,7 +508,7 @@ class AppleBackend:
         self._last_image = _Observation(self._serial, features, thw)
         return self._last_image
 
-    def _prompt(self, system, entries, current):
+    def _prompt(self, system, entries, current, *, staging=False):
         observations = [obs for obs, _ in entries] + [current]
         image_turn = {"role": "user", "content": [{"type": "image"}]}
         messages = [{"role": "system", "content": system}]
@@ -517,8 +517,19 @@ class AppleBackend:
         messages.append(image_turn)
         rendered = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
         rendered += "<|im_start|>assistant\n"
-        template_ids = self.tokenizer.encode(rendered, add_special_tokens=False)
         ids, starts = [], []
+        # Only the private preparation branch can use a tentative prefix.
+        # The actual request always encodes the whole prompt. _can_resume
+        # and _can_reuse_text check its IDs before using the prepared rows.
+        if staging:
+            prefix = self._system_prefix.ids
+            marker = rendered.find(st.IMAGE_PAD)
+            if (prefix and prefix[-1] == st.VISION_START_ID and marker >= 0
+                    and rendered[:marker].endswith(st.VISION_START)
+                    and rendered.count(st.IMAGE_PAD) == len(observations)):
+                ids = prefix.copy()
+                rendered = rendered[marker:]
+        template_ids = self.tokenizer.encode(rendered, add_special_tokens=False)
         for token in template_ids:
             if token == st.IMAGE_PAD_ID:
                 if len(starts) == len(observations):
@@ -1023,7 +1034,8 @@ class AppleBackend:
             return
         # Use a placeholder to render the complete template, not as input.
         # The language model never sees an estimated or duplicated frame.
-        token_ids, starts, observations = self._prompt(system, entries, retained)
+        token_ids, starts, observations = self._prompt(
+            system, entries, retained, staging=self._slide_layout == "bf16" and not stable)
         # A repeated image can produce a different action. Skip staging
         # only if the full prompt is still eligible for snapshot reuse.
         snapshot = self._static
