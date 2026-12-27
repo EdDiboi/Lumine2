@@ -80,6 +80,60 @@ class PreparedPrefixTests(unittest.TestCase):
         self.assertEqual(actual.next_position, b._turn_prefix.next_position)
         np.testing.assert_array_equal(np.hstack(actual.cache[0].state), np.hstack(b._turn_prefix.cache[0].state))
 
+    def test_bf16_arrival_reuses_only_known_text_and_positions(self):
+        for size in (895, 896):
+            with self.subTest(size=size):
+                b = self.backend()
+                b._slide_layout = "bf16"
+                prompt = b._prompt
+
+                def render(system, entries, frame):
+                    ids, starts, observations = prompt(system, entries, frame)
+                    # Shorten the fixture's assistant text for the partial panel.
+                    if size == 895:
+                        cut = len(ids) - starts[0] - 896 - size
+                        del ids[starts[0] + 880:starts[0] + 880 + cut]
+                        starts[1] -= cut
+                    return ids, starts, observations
+
+                b._prompt = render
+                b.prepare_next_frame("x")
+                staged = b._prepared
+                self.assertEqual(staged.length - len(staged.prefix.ids), size)
+                frame = _frame(3)
+                with patch.object(b, "_positions", side_effect=AssertionError), \
+                     patch.object(b.lm.model, "embed_tokens", side_effect=AssertionError):
+                    b.generate("x", frame, 32)
+                self.assertIs(b._turn_prefix.cache, staged.prefix.cache)
+                expected = self.backend()
+                expected._prompt = render
+                expected.generate("x", frame, 32)
+                self.assertEqual(b._turn_prefix.next_position, expected._turn_prefix.next_position)
+                np.testing.assert_array_equal(np.hstack(b._turn_prefix.cache[0].state),
+                                              np.hstack(expected._turn_prefix.cache[0].state))
+
+    def test_bf16_arrival_checks_equal_length_changes(self):
+        for change in ("text", "grid"):
+            with self.subTest(change=change):
+                b = self.backend()
+                b._slide_layout = "bf16"
+                b.prepare_next_frame("x")
+                staged = b._prepared
+                frame = _frame(3, (1, 80, 44)) if change == "grid" else _frame(3)
+                ids, starts, images = b._prompt("x", b.history.entries("x"), frame)
+                if change == "text":
+                    ids[-1] += 1
+                self.assertEqual(len(ids), staged.length)
+                expected = self.backend()
+                for backend in (b, expected):
+                    with patch.object(backend, "_prompt", return_value=(ids, starts, images)):
+                        backend.generate("x", frame, 32)
+                # A changed tail can reuse the left prefix. A new grid cannot.
+                self.assertEqual(b._turn_prefix.cache is staged.prefix.cache, change == "text")
+                self.assertEqual(b._turn_prefix.next_position, expected._turn_prefix.next_position)
+                np.testing.assert_array_equal(np.hstack(b._turn_prefix.cache[0].state),
+                                              np.hstack(expected._turn_prefix.cache[0].state))
+
     def test_prepared_capacity_covers_arrival_and_decode(self):
         b = self.backend()
         for limit in (4096, 2048):

@@ -1,11 +1,13 @@
 """RMSNorm and partial multimodal RoPE for Qwen3.5 prefill."""
 import mlx.core as mx
+
 from sash import apple_sdpa
+from sash.apple_dense import _header, _layout, _linear_source, _multiply
 
 
-# Keep Q and K independent so cache-only prefill can discard the final Q.
+# The final layer keeps Q independent so cache-only prefill can discard it.
 # Two half-row reductions, four elements per lane, match MLX's RMSNorm.
-_source = """
+_address = """
     uint lane = thread_index_in_simdgroup;
     uint row = thread_position_in_grid.x / 32;
     uint t = row / HEADS;
@@ -14,6 +16,8 @@ _source = """
     uint d = lane * 4;
     const device bfloat* x = src + t * src_strides[1] + h * PITCH;
     device bfloat* out = dst + (h * len + t) * 256;
+"""
+_rotary = """
     float a[4], b[4];
     float ss0 = 0.0f, ss1 = 0.0f;
     for (uint j=0; j<4; ++j) {
@@ -41,6 +45,7 @@ _source = """
         for (uint j=0; j<4; ++j) out[d+j] = bfloat(a[j]);
     }
     """
+_source = _address + _rotary
 _kernel = mx.fast.metal_kernel(
     name="lumine_norm_rotary",
     input_names=["src", "w", "positions", "freq", "selector"],
@@ -64,6 +69,102 @@ def prepare_qk(attn, qg, k, positions):
     return apply(qg, attn.q_norm, 16, 512), apply(k, attn.k_norm, 4, 256)
 
 
+# Four 64-row query groups share a launch with one 32-row K or V group.
+# All four SIMD groups of a K group own a full 256-channel head. Publish
+# the rounded projection in shared memory for the original RMS reduction.
+_joint = mx.fast.metal_kernel(
+    name="prefill_joint_rotary", header=_header,
+    input_names=["x", "src", "qw", "kw", "vw", "w", "positions", "freq", "selector"],
+    output_names=["y", "key", "value"],
+    source="""
+    uint group = threadgroup_position_in_grid.x;
+    uint kv = group / 5;
+    threadgroup bfloat shared[32*256];
+    if (group % 5 != 4) {
+        uint query_index = group - kv;
+        constexpr uint TM = 4, N = 8192, K = 4096;
+        auto w = qw;
+#define JOINT_QUERY
+    """ + _linear_source + """
+#undef JOINT_QUERY
+        return;
+    }
+    """ + _layout + """
+    constexpr uint K = 4096, part = 2048, packed_tm = 4, TM = 2, pairs = 2;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint tile = kv % 28;
+    uint block = kv / 28;
+    uint head = block % 4;
+    uint len = src_shape[1];
+    auto a = (const device BF*)x + ((tile/2)*256*4 + (tile%2)*2)*32 + lane;
+    auto left = (block<4 ? kw : vw) + (head*256 + sg*64)*K;
+    auto right = left + 32*K;
+    Acc total[TM][4] = {};
+    #pragma clang loop unroll(disable)
+    for (uint base = 0; base < K; base += part) {
+    """ + _multiply + """
+        #pragma clang loop unroll(full)
+        for (uint m=0; m<TM; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint n=0; n<4; ++n) total[m][n] += partial[m][n];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint m=0; m<TM; ++m) {
+        #pragma clang loop unroll(full)
+        for (uint n=0; n<4; ++n) {
+            #pragma clang loop unroll(full)
+            for (uint h=0; h<2; ++h) {
+                uint ch = sg*64 + c + 16*(n/2 + (n%2)*2);
+                uint yr = m*16 + h*8 + r;
+                uint row = tile*32 + yr;
+                bfloat4 v;
+                #pragma clang loop unroll(full)
+                for (uint j=0; j<4; ++j) v[j] = bfloat(total[m][n][h*4+j]);
+                if (block<4)
+                    *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
+                else if (row<len)
+                    *(device bfloat4*)(value + (head*len + row)*256 + ch) = v;
+            }
+        }
+    }
+    if (block>=4) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint d = lane*4;
+    #pragma clang loop unroll(disable)
+    for (uint yr=sg; yr<32; yr+=4) {
+        uint t = tile*32 + yr;
+        if (t>=len) break;
+        const threadgroup bfloat* x = shared + yr*256;
+        device bfloat* out = key + (head*len + t)*256;
+    """ + _rotary + """
+    }
+    """,
+)
+
+
+def joint_qkv(attn, packed, x, positions):
+    """Project one full image panel and normalize K in the same dispatch."""
+    n = x.shape[1]
+    if (n not in (895, 896) or packed.shape != (14, 256, 4, 32, 8) or packed.dtype != mx.bfloat16
+            or positions.shape != (3, 1, n) or positions.dtype != mx.int32):
+        raise ValueError("Joint attention requires a BF16 image panel and matching rotary positions")
+    rot = attn.rotary_emb
+    args = [positions, rot.inv_freq, rot.position_selector]
+    qg, k, v = _joint(
+        inputs=[packed, x, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight, *args],
+        grid=(28 * 8 * 5 * 128, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(1, n, 8192), (1, 4, n, 256), (1, 4, n, 256)],
+        output_dtypes=[mx.bfloat16] * 3,
+    )
+    q = _kernel(
+        inputs=[qg, attn.q_norm.weight, *args], template=[("HEADS", 16), ("PITCH", 512)],
+        grid=(n * 16 * 32, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(1, 16, n, 256)], output_dtypes=[mx.bfloat16],
+    )[0]
+    return qg, q, k, v
+
+
 def supports_qk(attn):
     rot = attn.rotary_emb
     return ((attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim) == (16, 4, 256)
@@ -82,12 +183,14 @@ def _dense_kv(proj, x):
 
 
 def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False, packed=None,
-              split_system=False):
+              split_system=False, joint=False):
     from sash.apple_affine import project_query
-    from sash.apple_dense import dense_project, dense_qkv
+    from sash.apple_dense import _linear_output, _panel_rows, _projection_layout, dense_project, dense_qkv
 
     n = x.shape[1]
-    projected = dense_qkv(attn, x, split_kv, packed=packed) if residual is None else None
+    projected = None
+    if residual is None:
+        projected = dense_qkv(attn, x, split_kv, packed=packed, positions=positions if joint else None)
     if projected is None:
         qg = project_query(attn.q_proj, x)
         if split_kv or split_system:
@@ -99,9 +202,12 @@ def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False,
             out = attn(x, mask=mask, cache=cache, position_ids=positions)
             return out if residual is None else residual + out
         v = v.reshape(1, n, 4, 256).transpose(0, 2, 1, 3)
+        q, k = prepare_qk(attn, qg, k, positions)
+    elif len(projected) == 4:
+        qg, q, k, v = projected
     else:
         qg, k, v = projected
-    q, k = prepare_qk(attn, qg, k, positions)
+        q, k = prepare_qk(attn, qg, k, positions)
     if split_system:
         # Below 512 queries MLX rounds scores to BF16 before softmax.
         # Recreate both causal calls with the original logical cache lengths.
@@ -113,7 +219,11 @@ def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False,
         out = mx.concatenate(parts, axis=1)
     else:
         k, v = cache.update_and_fetch(k, v)
-        out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask, qg=qg)
+        panel = (n in (895, 896) and projected is not None and _projection_layout(attn.o_proj, n, 4096))
+        out = apple_sdpa.attention(q, k, v, cache=cache, scale=attn.scale, mask=mask,
+                                   qg=qg, panel=panel)
+        if panel and out.ndim == 5:
+            return _linear_output(out, attn.o_proj.weight, _panel_rows(out, n), 64)
     if residual is not None:
         from sash.apple_affine import project_residual
 

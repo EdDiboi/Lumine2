@@ -103,6 +103,69 @@ class DenseMergeTests(unittest.TestCase):
         model = SimpleNamespace(execution_layers=[SimpleNamespace(is_linear=False) for _ in range(32)])
         self.assertFalse(apple_replay._supported(model, [KVCache() for _ in range(32)]))
 
+    def test_joint_qkv_matches_separate_causal_prefill(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx_vlm.models.cache import KVCache
+        from mlx_vlm.models.qwen3_5.language import Qwen3_5Attention
+        from sash import apple_attention, apple_dense, apple_sdpa
+
+        if mx.default_device() != mx.gpu or not apple_sdpa._is_supported():
+            self.skipTest("requires supported M5 attention")
+        mx.random.seed(518)
+        attn = Qwen3_5Attention(SimpleNamespace(
+            hidden_size=4096, head_dim=256, num_attention_heads=16, num_key_value_heads=4,
+            attention_bias=False, rms_norm_eps=1e-6, max_position_embeddings=262144,
+            rope_parameters=dict(partial_rotary_factor=0.25, rope_theta=10_000_000, mrope_section=[11, 11, 10])))
+        attn.set_dtype(mx.bfloat16)
+        for norm in (attn.q_norm, attn.k_norm):
+            norm.weight = mx.random.normal((256,), dtype=mx.bfloat16)
+        attn.eval()
+        mx.eval(attn.parameters())
+        self.assertTrue(apple_attention.supports_qk(attn))
+
+        norm = nn.RMSNorm(4096, eps=1e-6)
+        norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
+        layer = SimpleNamespace(is_linear=False, input_layernorm=norm, self_attn=attn)
+
+        def run(joint):
+            cache = KVCache()
+            if offset:
+                cache.state = prefix
+                cache.prefix_cache_reserve(3328)
+            with (patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as fused,
+                  patch.object(apple_dense, "_kv", wraps=apple_dense._kv) as separate,
+                  patch.object(apple_sdpa, "attention", wraps=apple_sdpa.attention) as sdpa):
+                out = apple_attention.attention(attn, x, cache, pos, "causal", packed=panel, joint=joint)
+            use_joint = joint and n in (895, 896)
+            self.assertEqual((fused.call_count, separate.call_count), (int(use_joint), int(not use_joint)))
+            self.assertEqual(cache.offset, offset + n)
+            sdpa.assert_called_once()
+            q, k, v = sdpa.call_args.args
+            return sdpa.call_args.kwargs["qg"], q, k, v, out
+
+        for n, offset in ((895, 0), (896, 0), (895, 2193), (896, 2199), (897, 2199)):
+            with self.subTest(rows=n, prefix=offset):
+                prefix = tuple(mx.random.normal((1, 4, offset, 256), dtype=mx.bfloat16)
+                               for _ in range(2)) if offset else None
+                step = 2 if n == 895 else 1
+                x = mx.random.normal((1, n * step, 4096), dtype=mx.bfloat16)[:, ::step]
+                # Reuse the normalized panel on the cached path, pack inside attention otherwise.
+                x, panel = apple_dense.dense_input(layer, x) if offset else (x, None)
+                t = mx.arange(n)
+                pos = mx.stack((t // 880, (t // 40) % 22, t % 40))[:, None, :] + offset
+                if step == 2:
+                    pos = mx.repeat(pos, 2, axis=-1)[..., ::2]
+                # The independent final-layer path leaves Q outside the KV cache graph.
+                expected = run(False)
+                actual = run(True)
+                labels = ("Q/G", "Q", "cached K", "cached V", "output")
+                for name, got, ref in zip(labels, actual, expected, strict=True):
+                    self.assertEqual(got.shape, ref.shape, name)
+                    self.assertEqual(got.dtype, mx.bfloat16, name)
+                    self.assertEqual(ref.dtype, got.dtype, name)
+                    self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item(), name)
+
     def test_affine_system_preserves_short_attention_and_kv_reductions(self):
         import mlx.core as mx
         from mlx_vlm.models.cache import KVCache

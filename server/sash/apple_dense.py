@@ -111,11 +111,15 @@ _multiply = """
 # The native dense down projection uses three separate FP32 sums of 4096
 # products, even when all rows fit in one prefill chunk. Preserve that order.
 _project = _layout + """
+#ifdef JOINT_QUERY
+    uint idx = query_index * 4 + simdgroup_index_in_threadgroup;
+#else
     uint idx = thread_position_in_grid.x / 32;
+#endif
 """ + _panel + """
     constexpr uint part = 4096;
     Acc total[TM][2*pairs] = {};
-    #pragma clang loop unroll(disable)
+    #pragma clang loop unroll(full)
     for (uint base = 0; base < K; base += 4096) {
 """ + _multiply + """
         #pragma clang loop unroll(full)
@@ -328,11 +332,7 @@ _linear = mx.fast.metal_kernel(
 # Append one SIMD group per 16 rows and 32 gate channels to QKV.
 # MLX thin NAX uses four interleaved streams of 64 products, reducing
 # the four FP32 partials in order before the single BF16 rounding.
-_qkv_gates = mx.fast.metal_kernel(
-    name="prefill_panel_dense_qkv_gates",
-    input_names=["x", "w", "src", "bw", "aw"], output_names=["y", "out_b", "out_a"],
-    header=_header,
-    source="""
+_qkv_source = """
     #define GDN_QKV
     uint tid = thread_position_in_grid.x;
     if (tid >= uint(x_shape[0]) * N) {
@@ -340,7 +340,9 @@ _qkv_gates = mx.fast.metal_kernel(
         uint id = (tid - uint(x_shape[0]) * N) / 32;
         uint slab = id / 2;
         auto gate = (id & 1) ? aw : bw;
+#ifndef ACTIVATE_GATES
         auto dst = (id & 1) ? out_a : out_b;
+#endif
         constexpr uint height = TM == 2 ? 4 : TM;
         auto src_tile = (const device BF*)x + ((slab / height * 256 * height + slab % height)*32 + lane);
         Acc total[2] = {};
@@ -372,12 +374,52 @@ _qkv_gates = mx.fast.metal_kernel(
             for (uint n = 0; n < 2; ++n) {
                 bfloat4 val;
                 for (uint i = 0; i < 4; ++i) val[i] = bfloat(total[n][4*h+i]);
+#ifdef ACTIVATE_GATES
+                uint ch = n*16+c, index = rr*32+ch;
+                if ((id & 1) == 0) {
+                    for (uint i = 0; i < 4; ++i) val[i] = activate_beta(val[i]);
+                    *(device bfloat4*)(out_b + index) = val;
+                } else {
+                    bfloat4 z = val + *(const device bfloat4*)(bias + ch);
+                    float4 decay = -metal::precise::exp(float4(*(const device bfloat4*)(alog + ch)));
+                    float4 step;
+                    for (uint i = 0; i < 4; ++i) step[i] = float(positive_step(z[i]));
+                    *(device float4*)(out_a + index) = metal::precise::exp(decay * step);
+                }
+#else
                 *(device bfloat4*)(dst + rr*32 + n*16 + c) = val;
+#endif
             }
         }
         return;
     }
-    """ + _linear_source,
+    """ + _linear_source
+
+_qkv_gates = mx.fast.metal_kernel(
+    name="prefill_panel_dense_qkv_gates",
+    input_names=["x", "w", "src", "bw", "aw"], output_names=["y", "out_b", "out_a"],
+    header=_header, source=_qkv_source,
+)
+
+# Keep MLX's BF16 sigmoid and logaddexp(x, 0) rounding before the FP32 decay.
+_activation_header = """
+inline bfloat activate_beta(bfloat x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return x < 0 ? y : 1 - y;
+}
+inline bfloat positive_step(bfloat x) {
+    if (metal::isnan(x)) return metal::numeric_limits<bfloat>::quiet_NaN();
+    bfloat p = metal::max(x, bfloat(0));
+    bfloat u = metal::exp(-metal::abs(x));
+    float t = 1.0f + float(u);
+    return p + (t == 1.0f ? u : bfloat(float(u) * (metal::log(t) / (t - 1.0f))));
+}
+"""
+
+_qkv_activated = mx.fast.metal_kernel(
+    name="prefill_panel_dense_qkv_activated",
+    input_names=["x", "w", "src", "bw", "aw", "alog", "bias"], output_names=["y", "out_b", "out_a"],
+    header=_header + _activation_header, source="#define ACTIVATE_GATES\n" + _qkv_source,
 )
 
 
@@ -426,18 +468,27 @@ def _panel_threads(rows, default):
     return default
 
 
-def dense_gdn_qkv(gdn, x, packed, *, half=False):
-    """Use only when dense_input has verified all three BF16 projections."""
+def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False):
+    """Return QKV and the raw (b, a) or activated (beta, g) gates."""
     tiles, _, tm, _, _ = packed.shape
     rows = x.shape[1]
     width = 4096 if half else 8192
     active = half and rows in (895, 896) and tm == 4
-    return _qkv_gates(
-        inputs=[packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if rows in (895, 896) else x,
-                gdn.in_proj_b.weight, gdn.in_proj_a.weight],
+    inputs = [packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if rows in (895, 896) else x,
+              gdn.in_proj_b.weight, gdn.in_proj_a.weight]
+    if activate:
+        if (not active or packed.shape != (14, 256, 4, 32, 8) or packed.dtype != mx.bfloat16
+                or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
+                or gdn.A_log.dtype != mx.bfloat16 or gdn.dt_bias.dtype != mx.bfloat16):
+            raise ValueError("Gate activation requires a split BF16 image panel")
+        inputs.extend((gdn.A_log, gdn.dt_bias))
+    op = _qkv_activated if activate else _qkv_gates
+    return op(
+        inputs=inputs,
         template=[("K", 4096), ("N", width), ("TM", 2 if active else tm)],
         grid=(tiles * (width + tm * 64), 1, 1), threadgroup=(_panel_threads(rows, 64), 1, 1),
-        output_shapes=[(1, rows, width), (1, rows, 32), (1, rows, 32)], output_dtypes=[mx.bfloat16] * 3,
+        output_shapes=[(1, rows, width), (1, rows, 32), (1, rows, 32)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32 if activate else mx.bfloat16],
     )
 
 
@@ -572,7 +623,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     tiles = (rows + 16 * tm - 1) // (16 * tm)
     gate_tm = 2 if tm == 4 and (880 <= rows <= 896 or 1280 <= rows < 1536) else tm
     partial_gate = 897 <= rows <= 912 or 1793 <= rows <= 1808
-    gate_threads = _panel_threads(rows, 64 if partial_gate or (gate_tm == 4 and rows <= 1024) else 128)
+    small_gate = partial_gate or rows in (895, 896) or (gate_tm == 4 and rows <= 1024)
+    gate_threads = _panel_threads(rows, 64 if small_gate else 128)
     down_threads = _panel_threads(rows, 128 if tm == 4 and rows > 1024 else 64)
     if norm is None:
         packed = _pack_input(x, tiles, tm)
@@ -597,8 +649,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     return _linear_output(act, mlp.down_proj.weight, residual, down_threads)
 
 
-def dense_qkv(attn, x, split_kv, *, packed=None):
-    """Share the input pack where profitable. Allow pruning Q on cache-only prefill."""
+def dense_qkv(attn, x, split_kv, *, packed=None, positions=None):
+    """Project Q/G, K and V. A joint projection also returns rotated Q and K."""
     if not _prefill(x) or x.shape[2] != 4096:
         return None
     rows = x.shape[1]
@@ -615,6 +667,10 @@ def dense_qkv(attn, x, split_kv, *, packed=None):
     threads = _panel_threads(rows, 128 if rows > 1024 else 64)
     if rows in (895, 896):
         x = _panel_rows(packed, rows)
+    if positions is not None and rows in (895, 896):
+        from sash.apple_attention import joint_qkv
+
+        return joint_qkv(attn, packed, x, positions)
     # Native Q is faster for full 64-row tiles on the long window.
     qg = (attn.q_proj(x) if 1776 <= rows <= 1792
           else _linear_output(packed, attn.q_proj.weight, x, threads))

@@ -147,7 +147,7 @@ _BODY = r"""
                 LOOP for(short b=0; b<2; ++b)
                     LOOP for(short r=0; r<2; ++r)
                         LOOP for(short c=0; c<4; ++c)
-                            if(j*32 + b*16 + x+c > prefix + qr + r*8)
+                            if(j*32 + b*16 + x+c > prefix + (PANEL ? min(qr+r*8,nq-1) : qr+r*8))
                                 s[b][r*4+c] = low;
             }
             float2 hi=peak;
@@ -189,6 +189,26 @@ _BODY = r"""
         }
     }
     float2 reciprocal=1.f/mass;
+    if constexpr (PANEL) {
+        // Same lane and row pair as apple_dense._pack with TM=4.
+        const int frag=qr/16;
+        const int slot=(((frag/4)*256 + head*16 + offset/16)*4 + frag%4)*32 + lane;
+        LOOP for(short d=0; d<8; ++d) {
+            HalfTile packed;
+            LOOP for(short r=0; r<2; ++r) {
+                const int row=min(qr+r*8,nq-1);
+                LOOP for(short c=0; c<4; ++c) {
+                    bfloat att = bfloat(ot[d][4*r+c]*reciprocal[r]);
+                    bfloat z = qg[row*8192+head*512+256+offset+d*16+c];
+                    auto u = 1 / (1 + metal::precise::exp(metal::abs(z)));
+                    bfloat gate = z < 0 ? u : 1-u;
+                    packed[4*r+c] = att * gate;
+                }
+            }
+            ((device HalfTile*)result)[slot+d*4*32]=packed;
+        }
+        return;
+    }
     LOOP for(short r=0; r<2; ++r) {
         const int row=qr+r*8;
         if(row<nq){
@@ -247,19 +267,23 @@ def _prefill_kernel():
         compile_options={"math_mode": "safe"})
 
 
-def _long(q, keys, values, valid, qg=None):
+def _long(q, keys, values, valid, qg=None, *, panel=False):
     # A full 32-key tile must fit in the allocated buffer. Causal masking
     # uses the logical offset. Values in the reserved tail should be finite.
     n = q.shape[2]
+    panel = panel and n in (895, 896) and qg is not None
     blocks = (n + 31) // 32
     tail = _tail_kernel()(
         inputs=[keys, values, valid], grid=(4 * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(4, 32, 256)], output_dtypes=[mx.bfloat16])[0]
     output = _prefill_kernel()(
         inputs=[q, keys, values, valid, tail, q if qg is None else qg],
-        template=[("WM", 2), ("GATED", qg is not None)],
+        template=[("WM", 2), ("GATED", qg is not None), ("PANEL", panel)],
         grid=(128 * blocks, 16, 1), threadgroup=(128, 1, 1),
-        output_shapes=[(1, n, 16, 256)], output_dtypes=[mx.bfloat16])[0]
+        output_shapes=[(14, 256, 4, 32, 8) if panel else (1, n, 16, 256)],
+        output_dtypes=[mx.bfloat16])[0]
+    if panel:
+        return output
     if qg is not None:
         return output.reshape(1, n, 4096)
     return output.transpose(0, 2, 1, 3)
@@ -419,8 +443,8 @@ def gated_output(attention, qg):
     return output.reshape(batch, length, heads * width)
 
 
-def attention(q, k, v, *, mask, cache, scale, qg=None):
-    """Return BHLD attention, or gated BLD when given the unsplit projection."""
+def attention(q, k, v, *, mask, cache, scale, qg=None, panel=False):
+    """Return BHLD or gated BLD. A requested gated panel may fall back to BLD."""
     n, m = q.shape[2], k.shape[2]
     if (_is_supported() and mx.default_device() == mx.gpu
             and type(cache) is KVCache and isinstance(mask, str) and mask == "causal"
@@ -443,7 +467,7 @@ def attention(q, k, v, *, mask, cache, scale, qg=None):
                 return _draft(q, keys if n < 16 else k, values, m)
             if (512 <= n <= 1024 or 1776 <= n <= 1900) and capacity >= ((m + 31) // 32) * 32:
                 if qg is None or (qg.dtype == mx.bfloat16 and qg.shape == (1, n, 8192)):
-                    return _long(q, keys, values, m, qg)
+                    return _long(q, keys, values, m, qg, panel=panel)
     out = qwen.scaled_dot_product_attention(q, k, v, mask=mask, cache=cache, scale=scale)
     return gated_output(out, qg) if qg is not None else out
 

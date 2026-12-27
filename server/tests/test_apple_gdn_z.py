@@ -133,6 +133,23 @@ class PairedZTests(unittest.TestCase):
             src = project(gdn.in_proj_qkv)
             z = project(gdn.in_proj_z).reshape(1, rows, 32, 128)
             b, a = project(gdn.in_proj_b), project(gdn.in_proj_a)
+            if not affine and rows in (895, 896):
+                from sash.apple_dense import PanelSchedule, dense_gdn_qkv
+
+                # Check the thin projections before they feed the FP32 state.
+                # The packed source must work without a row-major input.
+                decay, beta = apple_gdn._compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
+                for wide in (False, True):
+                    schedule = PanelSchedule()
+                    schedule.wide = wide
+                    with schedule.measure(rows):
+                        first, actual_beta, actual_decay = dense_gdn_qkv(
+                            gdn, inputs, panel, half=True, activate=True)
+                    expected = mx.concatenate((src[:, :, :1024], src[:, :, 2048:3072],
+                                               src[:, :, 4096:6144]), axis=-1)
+                    check("first head group", first, expected)
+                    check("beta", actual_beta, beta)
+                    check("decay", actual_decay, decay)
             for prev, initial in ((None, None), (history, state)):
                 with self.subTest(rows=rows, cached=initial is not None):
                     prefix = mx.zeros_like(history) if prev is None else prev

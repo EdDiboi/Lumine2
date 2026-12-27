@@ -202,12 +202,22 @@ class _InitialImage:
 
 
 @dataclass
+class _Arrival:
+    ids: list[int]
+    offset: int
+    positions: object
+    following: int
+    text: tuple[object, object]
+
+
+@dataclass
 class _Prepared:
     prefix: _Prefix
     grid: tuple[int, int, int]
     length: int
     elapsed_ms: float
     replay: object
+    arrival: _Arrival | None = None
 
 
 def _image_positions(token_ids, observations, config):
@@ -1050,11 +1060,23 @@ class AppleBackend:
         positions = mx.array(layout[0][..., first:end])
         image = (self._replay.ImageRows(retained) if self._slide_layout in ("bf16", "affine8")
                  and retained.projected is not None and hasattr(self._replay, "ImageRows") else None)
+        arrival = None
+        if (not stable and self._slide_layout == "bf16" and len(token_ids) - end in (895, 896)
+                and end < starts[1] and starts[1] + 880 < len(token_ids)):
+            # Reuse only known text and the exact coordinates. The incoming image
+            # is supplied by the caller after all suffix IDs have been checked.
+            embed = self.lm.model.embed_tokens
+            text = (embed(mx.array([token_ids[end:starts[1]]], dtype=mx.int32)),
+                    embed(mx.array([token_ids[starts[1] + 880:]], dtype=mx.int32)))
+            arrival = _Arrival(token_ids[end:], starts[1] - end, mx.array(layout[0][..., end:]), layout[1], text)
+            mx.async_eval(*arrival.text)
         self._prefill(ids, embeddings, positions, cache, 0, end - first, need_hidden=False, image=image)
+        if arrival is not None:
+            mx.eval(*arrival.text)
         following = int(layout[0][0, 0, end - 1]) + 1
         prefix = _Prefix(token_ids[:end], (retained.serial,), cache, following)
         self._prepared = _Prepared(prefix, retained.grid, len(token_ids),
-                                   (perf_counter() - started) * 1000, self._replay)
+                                   (perf_counter() - started) * 1000, self._replay, arrival)
 
     def _remember_initial(self, image, ids, start, serials, cache, next_position, replay):
         # The first image has the same system context as the left image
@@ -1115,19 +1137,31 @@ class AppleBackend:
                     retained = _Prefix(prefix.ids, prefix.observations, saved, prefix.next_position)
         else:
             prepared = None
-        cache, start, cached_tokens, positions, next_position = self._resume(
-            token_ids, serials, starts[0], ids, observations)
-        # Slice before embedding so a cache hit consumes only the new suffix.
-        pieces = []
-        cursor = start
-        for offset, obs in zip(starts, observations, strict=True):
-            if offset < start:
-                continue
-            if offset > cursor:
-                pieces.append(self.lm.model.embed_tokens(ids[:, cursor:offset]))
-            pieces.append(obs.features[None, :, :])
-            cursor = offset + obs.features.shape[0]
-        pieces.append(self.lm.model.embed_tokens(ids[:, cursor:]))
+        arrival = None if prepared is None else prepared.arrival
+        if (arrival is not None and len(starts) == 2 and not self.history._episodes
+                and starts[1] == len(prepared.prefix.ids) + arrival.offset
+                and observations[1].features.shape == (880, 4096)
+                and token_ids[len(prepared.prefix.ids):] == arrival.ids):
+            self._turn_prefix = None
+            cache = prepared.prefix.cache
+            cached_tokens = start = len(prepared.prefix.ids)
+            positions, next_position = arrival.positions, arrival.following
+            before, after = arrival.text
+            pieces = [before, observations[1].features[None], after]
+        else:
+            cache, start, cached_tokens, positions, next_position = self._resume(
+                token_ids, serials, starts[0], ids, observations)
+            # Slice before embedding so a cache hit consumes only the new suffix.
+            pieces = []
+            cursor = start
+            for offset, obs in zip(starts, observations, strict=True):
+                if offset < start:
+                    continue
+                if offset > cursor:
+                    pieces.append(self.lm.model.embed_tokens(ids[:, cursor:offset]))
+                pieces.append(obs.features[None, :, :])
+                cursor = offset + obs.features.shape[0]
+            pieces.append(self.lm.model.embed_tokens(ids[:, cursor:]))
         embeddings = mx.concatenate(pieces, axis=1)
         stop = len(token_ids) - start
         # Preserve the adaptive decoder's hidden-state contract even on a

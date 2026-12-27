@@ -76,6 +76,41 @@ class CachedSDPATests(unittest.TestCase):
                 self.assertTrue(mx.array_equal(
                     out.view(mx.uint16), expected.reshape(out.shape).view(mx.uint16)).item())
 
+    def test_direct_panel_matches_gated_pack(self):
+        from sash import apple_dense
+
+        mx = self.mx
+        bits = mx.arange(65536, dtype=mx.uint16).view(mx.bfloat16)
+        for n, prefix in ((895, 2193), (896, 2199), (897, 2199)):
+            m = n + prefix
+            self.cache = type(self.cache)()
+            self.append(3839)
+            self.cache.trim(3839 - prefix)
+            self.append(n)
+            q = self.normal(n, 16)
+            gate = mx.tile(bits, (n + 15) // 16)[:n*4096].reshape(1, n, 16, 256)
+            all_bits = mx.concatenate([mx.zeros_like(gate), gate], axis=-1).reshape(1, n, 8192)
+            finite = self.normal(n, 1, 8192).reshape(1, n, 8192)
+            for case in ("finite_values", "masked_nan", "short_backing"):
+                with self.subTest(n=n, case=case):
+                    if case == "masked_nan":
+                        for pos in (prefix + 64, m):
+                            self.cache.values[:, 1, pos, 129] = mx.array(float("nan"), mx.bfloat16)
+                    if case == "short_backing":
+                        self.cache.values = self.cache.values[:, :, :m, :]
+                    k, v = self.cache.state
+                    qg = finite if case == "finite_values" else all_bits
+                    kwargs = dict(mask="causal", cache=self.cache, scale=0.0625, qg=qg)
+                    reference = self.sdpa.attention(q, k, v, **kwargs)
+                    expected = (apple_dense._pack_input(reference, 14, 4)
+                                if n in (895, 896) and case != "short_backing" else reference)
+                    panel = self.sdpa.attention(q, k, v, panel=True, **kwargs)
+                    self.assertEqual(panel.shape, expected.shape)
+                    self.assertEqual(panel.dtype, expected.dtype)
+                    self.assertTrue(mx.array_equal(
+                        panel.view(mx.uint16), expected.view(mx.uint16)).item())
+                    self.assertEqual(self.cache.offset, m)
+
     def test_wide_prefill_on_reserved_cache(self):
         for prefix in (1297, 2304):
             self.cache = type(self.cache)()

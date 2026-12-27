@@ -399,6 +399,7 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
             elif rotary:
                 out = attention(layer.self_attn, inputs, entry, positions, mask, residual=residual,
                                 split_kv=merged_layout == "bf16", packed=panel,
+                                joint=i < len(layers) - 1,
                                 split_system=merged_layout is not None and 1280 <= h.shape[1] < 1536)
             else:
                 out = layer.self_attn(inputs, mask=mask, cache=entry, position_ids=positions)

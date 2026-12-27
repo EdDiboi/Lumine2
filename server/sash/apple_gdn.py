@@ -664,16 +664,24 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     if dense and saved is not None:
         raise ValueError("A full input panel cannot be combined with a retained image prefix")
     start = 880 if saved is not None else 0
+    activate = packed and gdn.A_log.dtype == gdn.dt_bias.dtype == mx.bfloat16
     if dense:
         from sash.apple_dense import dense_gdn_qkv
 
-        src, b, a = dense_gdn_qkv(gdn, x, panel, half=True)
+        if activate:
+            src, beta, g = dense_gdn_qkv(gdn, x, panel, half=True, activate=True)
+            # Submit the fresh image projection while building the rest of the graph.
+            if image is not None and image.current is not None:
+                mx.async_eval(src, beta, g)
+        else:
+            src, b, a = dense_gdn_qkv(gdn, x, panel, half=True)
     else:
         from sash.apple_affine import first_qkv
 
         src = first_qkv(gdn.in_proj_qkv, x[:, start:] if start else x)
         b, a = gdn._project_gates(x) if gates is None else gates
-    g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
+    if not activate:
+        g, beta = _compute_g_beta(gdn.A_log, a, b, gdn.dt_bias)
     if initial is None:
         initial = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
     if prev is None:
