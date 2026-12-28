@@ -167,6 +167,17 @@ def summarize(turns):
             queued = prefill_stats([ms + q for ms, q in zip(active, waits, strict=True)])
         return dict(slides=len(samples), prefill=prefill_stats(active), queue=queue, prefill_with_queue=queued)
 
+    def preparation(samples):
+        # A long preparation can overlap JPEG encoding. Measure the actual
+        # queue separately instead of inferring it from the client delay.
+        prepared = [t for t in samples if t["prepared_tokens"] > 0]
+        if not prepared:
+            return None
+        sizes = [t["prepared_tokens"] for t in prepared]
+        return dict(slides=len(prepared), min_rows=min(sizes), max_rows=max(sizes),
+                    over_gap=sum(t["prepare_ms"] > t["gap_ms"] for t in prepared),
+                    **stats([t["prepare_ms"] for t in prepared]))
+
     # Compare like-sized suffixes. A full prompt cache hit has zero new rows.
     # Keep all slides in the aggregate, including legacy reports with no sizes.
     groups = {}
@@ -178,7 +189,8 @@ def summarize(turns):
             break
         groups.setdefault(int(total - cached), []).append(turn)
     by_rows = None if groups is None else [
-        dict(rows=rows, **language(group)) for rows, group in sorted(groups.items())]
+        dict(rows=rows, preparation=preparation(group), **language(group))
+        for rows, group in sorted(groups.items())]
     wall = [t["wall_ms"] for t in warm]
     period = [t["interreply_ms"] for t in warm]
     return dict(**language(warm), **stats(wall),

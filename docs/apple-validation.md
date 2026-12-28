@@ -96,6 +96,19 @@ For a shared Mac, add `--gpu-accounting` to both commands. The benchmark reads G
 
 Check `summary.gpu_accounting.other_gpu_ms_per_second` for activity from other processes, including the display compositor. Compare runs with similar gaps and background activity. GPU time can overlap across clients, so this rate can exceed 1,000 and cannot be subtracted from prefill latency. The report omits app names and process IDs. Clients that appear, disappear or reset their counters are excluded and counted in `unmatched_clients`. If the Mac does not expose usable counters for the replay, `gpu_accounting` is `null`.
 
+### Measuring preparation by active row count
+
+Each entry in `summary.prefill_by_rows` groups requests by the number of new rows on arrival. Its `preparation` field summarizes only requests that reused prepared history. It reports the number of prepared slides, the range of history rows, timing in milliseconds and the count where preparation took longer than that request’s actual client delay (`over_gap`). It is `null` when no request in the group reused preparation. The worker can finish during JPEG encoding, so use `queue` to measure how long the request actually waited.
+
+A 140-frame M5 Max replay of `18c16cd` used the original BF16 weights, both optional caches and a 200 ms client delay. After two startup frames, the median active prefill was 199.875 ms and p95 was 204.101 ms. Other GPU clients recorded 20.442 ms per second across the run. All replies, sampled tokens, action batches and 1,824,950 verifier scores matched the reference.
+
+| Active rows | History rows | Median preparation (ms) | Longer than client delay | Median active prefill (ms) | Under 200 ms | Under 200 ms with queue |
+|---:|---:|---:|---:|---:|---:|---:|
+| 895 | 896 | 198.201 | 2/79 | 199.514 | 48/79 | 48/79 |
+| 896 | 897–910 | 203.605 | 59/59 | 200.017 | 29/59 | 16/59 |
+
+The median including worker wait was 200.086 ms. The final 57 requests all had 896 active rows, so the two groups also differ in scene content and timing within the run. Repeat comparisons on the same sequence under similar load.
+
 ### Recovering after a slow prefill on the M5 Max
 
 A prefill over 240 ms per image switches the scheduler to wider threadgroups. Previously, the scheduler could stay there indefinitely if times settled between 225 and 240 ms. After four 895- or 896-row calls in that band, it now tries the usual groups on the next call. If that call is still too slow, the wait doubles up to 32 qualifying calls. A time below 225 ms still restores the usual groups immediately. The retry uses a real request and adds no model evaluations. Each SIMD group computes the same tile in the same order.

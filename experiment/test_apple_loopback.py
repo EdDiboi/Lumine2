@@ -108,6 +108,25 @@ class LoopbackReportTests(unittest.TestCase):
         del turns[-1]["server"]["cached_prefix_tokens"]
         self.assertIsNone(summarize(turns)["prefill_by_rows"])
 
+    def test_preparation_by_active_rows_uses_each_actual_gap(self):
+        turns = [self.sample(300, 700), self.sample(300, 350)]
+        for rows, prepared, duration, gap in [
+            (896, 897, 199, 198), (896, 910, 201, 201), (896, 0, 0, 200),
+            (895, 896, 198, 200), (1792, 0, 0, 0),
+        ]:
+            turn = self.sample(duration, 190, 0)
+            turn.update(prepared_tokens=prepared, gap_ms=gap)
+            turn["server"].update(input_tokens=1297 + prepared + rows,
+                                  cached_prefix_tokens=1297 + prepared)
+            turns.append(turn)
+        short, long, direct = summarize(turns)["prefill_by_rows"]
+        self.assertEqual(short["preparation"]["over_gap"], 0)
+        self.assertEqual(long["slides"], 3)
+        self.assertEqual(long["preparation"], dict(
+            slides=2, min_rows=897, max_rows=910, over_gap=1, mean_ms=200, p50_ms=200, p95_ms=200.9))
+        self.assertEqual(long["queue"]["p50_ms"], 0)
+        self.assertIsNone(direct["preparation"])
+
     def test_reject_different_gap_reply_and_score_count(self):
         turn = dict(index=10, reply="a", scores=123)
         original = dict(gap_ms=200, turns=[turn])
