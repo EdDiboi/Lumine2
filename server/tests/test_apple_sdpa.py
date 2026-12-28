@@ -182,6 +182,37 @@ class CachedSDPATests(unittest.TestCase):
                 k, v = self.append(rows)
                 self.check(self.normal(rows, 16), k, v, "prefill")
 
+    def test_paired_heads_on_rolled_back_cache(self):
+        # Poison the spare rows in both backing layouts. Check each possible
+        # 32-key tail across full and partial query fragments, including
+        # direct two-image calls that do not use a packed output.
+        from sash import apple_dense
+
+        mx = self.mx
+        for initial in (3327, 3328):
+            self.cache = type(self.cache)()
+            self.append(initial)
+            for tail in range(32):
+                end = 3072 + tail
+                for n in (895, 896, 897, 912, 1791, 1792, 1793, 1808):
+                    with self.subTest(initial=initial, rows=n, end=end):
+                        self.cache.values[:, :, end:, :] = mx.array(float("nan"), mx.bfloat16)
+                        self.cache.trim(self.cache.offset - (end - n))
+                        k, v = self.append(n)
+                        q = self.normal(n, 16)
+                        gate = self.normal(n, 1, 8192).reshape(1, n, 8192)
+                        options = dict(mask="causal", cache=self.cache, scale=0.0625)
+                        raw = self.sdpa.attention(q, k, v, **options)
+                        expected = self.sdpa.gated_output(raw, gate)
+                        if n <= 912:
+                            tiles, tm = (14, 4) if n <= 896 else (19, 3)
+                            expected = apple_dense._pack_input(expected.reshape(1, n, 4096), tiles, tm)
+                        actual = self.sdpa.attention(q, k, v, qg=gate, panel=n <= 912, **options)
+                        self.assertEqual(actual.shape, expected.shape)
+                        self.assertTrue(mx.array_equal(
+                            actual.view(mx.uint16), expected.view(mx.uint16)).item())
+                        self.assertEqual(self.cache.offset, end)
+
     def test_capacity_and_offset_guard(self):
         self.append(3328)
         self.cache.trim(3328 - 3095)

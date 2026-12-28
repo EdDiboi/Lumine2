@@ -83,15 +83,21 @@ inline float reduce_row(float prev, thread const FloatTile& s, short r) {
 }
 """
 _BODY = r"""
-    constexpr short rows = 16*WM;
-    const int head = threadgroup_position_in_grid.y;
-    const int block = threadgroup_position_in_grid.x*rows;
+    // Share key/value cache lines between two query heads for the same
+    // 16 rows. Other shapes visit two adjacent fragments of a single head.
+    constexpr bool paired = FRAGMENTS > 0;
+    constexpr int fragments = paired ? FRAGMENTS : 1;
+    constexpr int partner = paired ? 2 : 1;
+    const int bank = threadgroup_position_in_grid.y;
+    const int gx = threadgroup_position_in_grid.x;
     const int lane = thread_index_in_simdgroup;
     const int group = simdgroup_index_in_threadgroup;
     const short x = ((lane & 1) << 2) | (lane & 8);
     const short y = ((lane >> 1) & 3) | ((lane >> 2) & 4);
-    const int qr = block + group/2*16 + y;
-    const int offset = 128*(group%2) + x;
+    const int block = paired ? (fragments - 1 - gx%fragments)*16 : gx*16*WM;
+    const int head = paired ? bank*4 + (gx/fragments)*2 + group%2 : bank;
+    const int qr = block + y + (paired ? 0 : group/2*16);
+    const int offset = 128*(paired ? group/2 : group%2) + x;
     const int nq = query_shape[2];
     const int nk = valid;
     const int prefix = nk-nq;
@@ -100,8 +106,9 @@ _BODY = r"""
     const device bfloat* k = key + (head/4)*key_strides[1] + y*256 + offset;
     const device bfloat* v = value + (head/4)*value_strides[1] + y*256 + offset;
     const device bfloat* vt = tail + ((head/4)*32+y)*256 + offset;
-    // Each adjacent pair of SIMD groups handles the same 16 query rows,
-    // one per 128-channel half. Retain the split before the final FP32 add.
+    // Each pair of SIMD groups handles the same 16 query rows,
+    // one per 128-channel half. Paired heads alternate within a half,
+    // so partners differ in bit 1. Retain the split before the FP32 add.
     HalfTile qt[8];
     FloatTile ot[8];
     LOOP for(short d=0; d<8; ++d) {
@@ -111,7 +118,7 @@ _BODY = r"""
                 qt[d][4*r+c]=q[min(qr+8*r,nq-1)*stride+16*d+c];
     }
     // Match MLX even if unused backing rows contain nonfinite values.
-    // Both halves of its 64-row query tile visit the same 32-key blocks.
+    // All fragments of its 64-row query tile visit the same 32-key blocks.
     const int stop=min((nk+31)/32,(prefix+(block / 64 + 1)*64+31)/32);
     const int unmasked=(prefix+block)/32;
     constexpr float low=-metal::numeric_limits<float>::max();
@@ -129,7 +136,7 @@ _BODY = r"""
         const int end=last ? stop : stop-1;
         for(int j=begin; j<end; ++j) {
             const device bfloat* rows_v = (last && j == (nk-1)/32) ? vt : v;
-            const int slot=group^(j&1);
+            const int slot=group^((j&1)*partner);
             FloatTile s[2] = {next[0],next[1]};
             LOOP for(short d=4; d<8; d+=2)
                 multiply<true>(s[0],s[1],qt[d],qt[d+1],fetch<true>(k+16*d));
@@ -139,7 +146,7 @@ _BODY = r"""
             threadgroup_barrier(mem_flags::mem_threadgroup);
             LOOP for(short b=0; b<2; ++b)
                 LOOP for(short i=0; i<8; ++i)
-                    s[b][i] += exchange[slot^1][(b*8+i)*32+lane];
+                    s[b][i] += exchange[slot^partner][(b*8+i)*32+lane];
             LOOP for(short b=0; b<2; ++b)
                 LOOP for(short i=0; i<8; ++i)
                     s[b][i] *= 1.44269504089f/16.f;
@@ -190,11 +197,8 @@ _BODY = r"""
     }
     float2 reciprocal=1.f/mass;
     if constexpr (PANEL != 0) {
-        // Two 16-row fragments per group. The 29th group contributes only
-        // one fragment to the last 48-row panel. All barriers are complete.
         constexpr int tm = int(PANEL)==3 ? 3 : 4;
         const int frag=qr/16;
-        if (tm == 3 && frag >= 57) return;
         const int slot=(((frag/tm)*256 + head*16 + offset/16)*tm + frag%tm)*32 + lane;
         LOOP for(short d=0; d<8; ++d) {
             HalfTile packed;
@@ -277,13 +281,18 @@ def _long(q, keys, values, valid, qg=None, *, panel=False):
     panel = panel and 895 <= n <= 912 and qg is not None
     partial = panel and n > 896
     blocks = (n + 31) // 32
+    # Each KV head serves two pairs of query heads at each fragment.
+    paired = panel or (qg is not None and 1791 <= n <= 1808)
+    fragments = (n + 15) // 16 if paired else 0
+    grid = (128 * fragments * 2, 4, 1) if paired else (128 * blocks, 16, 1)
     tail = _tail_kernel()(
         inputs=[keys, values, valid], grid=(4 * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(4, 32, 256)], output_dtypes=[mx.bfloat16])[0]
     output = _prefill_kernel()(
         inputs=[q, keys, values, valid, tail, q if qg is None else qg],
-        template=[("WM", 2), ("GATED", qg is not None), ("PANEL", 3 if partial else panel)],
-        grid=(128 * blocks, 16, 1), threadgroup=(128, 1, 1),
+        template=[("WM", 2), ("GATED", qg is not None), ("PANEL", 3 if partial else panel),
+                  ("FRAGMENTS", fragments)],
+        grid=grid, threadgroup=(128, 1, 1),
         output_shapes=[(19, 256, 3, 32, 8) if partial else
                        (14, 256, 4, 32, 8) if panel else (1, n, 16, 256)],
         output_dtypes=[mx.bfloat16])[0]

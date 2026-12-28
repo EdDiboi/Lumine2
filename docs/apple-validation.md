@@ -92,6 +92,27 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### Paired BF16 query heads on the M5 Max
+
+For packed queries of 895–912 rows and gated queries of 1,791–1,808 rows, each threadgroup works on two query heads that read the same keys and values. The dispatch grid places the longest causal spans first. The two channel halves still accumulate separately and combine in FP32. The order of keys within a query stays the same. A separate check covered all 36 supported lengths, all 32 final key positions within a tile and two cache layouts after rollback. The 2,304 outputs matched the unpaired path bit for bit.
+
+The comparison with `62f052c` used 140 distinct 720p images, the original BF16 weights, Instant mode, two-frame history and both the compact decode and packed prefill caches. With preparation, the previous image was processed before arrival. The two-image run started both images on arrival. The in-process call includes image processing, vision, active language prefill, decoding and action parsing. It excludes advance preparation and HTTP transport.
+
+| Measurement | Earlier median | New median | Median paired saving | 95% interval | Faster frames |
+|---|---:|---:|---:|---:|---:|
+| Prefill on arrival | 200.6512 | 200.4948 | 0.1180 | 0.0840 to 0.1755 | 108/138 |
+| Arrival, 895 rows | 200.6455 | 200.5050 | 0.1165 | 0.0670 to 0.2070 | 63/79 |
+| Arrival, 896 rows | 200.6570 | 200.4780 | 0.1210 | 0.0700 to 0.1765 | 45/59 |
+| Preparation | 199.7296 | 199.5892 | 0.0617 | 0.0260 to 0.1199 | 86/138 |
+| Preparation plus prefill | 400.4928 | 400.1880 | 0.2243 | 0.1563 to 0.3239 | 99/138 |
+| In-process call, prepared | 321.1543 | 320.7655 | 0.0705 | -0.1947 to 0.3656 | 72/138 |
+| Two-image prefill | 400.1740 | 399.5540 | 0.3328 | 0.1720 to 0.4395 | 97/138 |
+| In-process call, both images | 521.0087 | 519.9647 | 0.3739 | 0.0544 to 0.5930 | 83/138 |
+
+All times are milliseconds. Each workload ran twice, alternating which build ran first on each frame and reversing that order in the second pass. The table averages each build’s two times per frame and reports the median over all 138 requests after history setup. Savings use within-frame differences. Intervals resample blocks of six frames.
+
+Each pass reproduced all 140 replies, sampled tokens, action batches and 1,824,950 verifier scores. Independent replays matched 26,661,371,904 cache and projection values with preparation and 19,878,756,352 without, bit for bit.
+
 ### Tiled BF16 prefill on the M5 Max
 
 Building the optional cache took 37.0 ms in one local startup, including the memory check. Unpacking the 46 buffers reproduced all 771,751,936 BF16 values bit for bit.
