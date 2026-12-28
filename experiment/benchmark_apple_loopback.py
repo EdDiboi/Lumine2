@@ -16,9 +16,13 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
+import subprocess
 import sys
 import time
 from unittest.mock import patch
+from xml.parsers.expat import ExpatError
 
 
 def arguments():
@@ -32,6 +36,8 @@ def arguments():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--gap-ms", type=int, default=0, help="Delay after each parsed reply, in ms")
     parser.add_argument("--prepare-next-frame", action="store_true")
+    parser.add_argument("--gpu-accounting", action="store_true",
+                        help="Report GPU time for this process and other clients during the replay")
     parser.add_argument("--output", type=Path, required=True, help="New JSON report")
     parser.add_argument("--reference", type=Path, help="Check exact agreement with a previous run")
     args = parser.parse_args()
@@ -44,6 +50,55 @@ def arguments():
     if args.output.exists():
         parser.error("Choose a new output file")
     return args
+
+
+def gpu_sample():
+    """Read cumulative AGX counters. Keep only registry IDs and the replay/other split in memory."""
+    try:
+        start = time.monotonic_ns()
+        raw = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-a", "-r", "-c", "AGXDeviceUserClient", "-d", "1", "-l"],
+            stderr=subprocess.DEVNULL, timeout=3)
+        stamp = (start + time.monotonic_ns()) // 2
+        clients = plistlib.loads(raw)
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ExpatError, ValueError):
+        return None
+    if not isinstance(clients, list):
+        return None
+    counters = {}
+    for client in clients:
+        if not isinstance(client, dict) or not client.get("AppUsage"):
+            continue
+        name = client.get("IOUserClientCreator")
+        owner = re.match(r"pid ([0-9]+),", name) if isinstance(name, str) else None
+        entry = client.get("IORegistryEntryID")
+        usage = client["AppUsage"]
+        if not owner or type(entry) is not int or not isinstance(usage, list):
+            return None
+        if any(not isinstance(row, dict) or type(row.get("accumulatedGPUTime")) is not int
+               or row["accumulatedGPUTime"] < 0 for row in usage):
+            return None
+        counters[entry, owner[1] == str(os.getpid())] = sum(row["accumulatedGPUTime"] for row in usage)
+    return stamp, counters
+
+
+def gpu_interval(before, after):
+    """Aggregate only clients present at both endpoints. GPU work can overlap."""
+    if before is None or after is None:
+        return None
+    start, first = before
+    end, last = after
+    elapsed = end - start
+    if elapsed <= 0:
+        return None
+    matched = {k for k in first.keys() & last.keys() if last[k] >= first[k]}
+    if not any(own for _, own in matched):
+        return None
+    replay = sum(last[k] - first[k] for k in matched if k[1])
+    other = sum(last[k] - first[k] for k in matched if not k[1])
+    return dict(interval_ms=round(elapsed / 1e6, 3), replay_gpu_ms=round(replay / 1e6, 3),
+                other_gpu_ms=round(other / 1e6, 3), other_gpu_ms_per_second=round(other * 1000 / elapsed, 3),
+                unmatched_clients=len(first.keys() | last.keys()) - len(matched))
 
 
 def measure(client, prompt, images, gap_ms):
@@ -176,8 +231,10 @@ def run_session(args, settings, prompt, images, backend_module, create_app, serv
             if not client.raw_frames or client.mode != "instant" or config["action_window_frames"] != 2:
                 raise RuntimeError("Expected two-frame Instant mode over the JPEG transport")
             client.reset(system=prompt)
+            before = gpu_sample() if getattr(args, "gpu_accounting", False) else None
             samples = measure(client, prompt, images, args.gap_ms)
-    return samples, captures, config["runtime"]
+            accounting = gpu_interval(before, gpu_sample()) if before is not None else None
+    return samples, captures, config["runtime"], accounting
 
 
 def replay(args):
@@ -212,7 +269,7 @@ def replay(args):
         if image is None or image.shape != (720, 1280, 3):
             raise ValueError(f"Expected a 1280 x 720 PNG at frame {index}")
         images.append(image)
-    samples, captures, runtime = run_session(args, settings, prompt, images, apple_backend, create_app, serve)
+    samples, captures, runtime, accounting = run_session(args, settings, prompt, images, apple_backend, create_app, serve)
     turns = []
     for index, (sample, capture) in enumerate(zip(samples, captures, strict=True), args.offset):
         jpeg, reply, slices, timing = sample
@@ -224,10 +281,13 @@ def replay(args):
                           logits=score_digest(blocks), scores=sum(r.size for r in blocks),
                           prepared_tokens=server.get("prepared_tokens", 0), prepare_ms=server.get("prepare_ms", 0),
                           **timing))
+    summary = summarize(turns)
+    if getattr(args, "gpu_accounting", False):
+        summary["gpu_accounting"] = accounting
     return dict(settings=settings, prompt=sha256(prompt.encode()).hexdigest(), mlx=mx.__version__,
                 mlx_vlm=version("mlx-vlm"), model_config=sha256((args.model_path / "config.json").read_bytes()).hexdigest(),
                 runtime=runtime, gap_ms=args.gap_ms, prepare_next_frame=args.prepare_next_frame,
-                summary=summarize(turns), turns=turns)
+                summary=summary, turns=turns)
 
 
 def check(report, reference):

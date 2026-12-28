@@ -92,6 +92,10 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+For a shared Mac, add `--gpu-accounting` to both commands. The benchmark reads GPU counters just before the first frame and after the last reply. The interval includes warmup and client delays. No sampling runs between frames.
+
+Check `summary.gpu_accounting.other_gpu_ms_per_second` for activity from other processes, including the display compositor. Compare runs with similar gaps and background activity. GPU time can overlap across clients, so this rate can exceed 1,000 and cannot be subtracted from prefill latency. The report omits app names and process IDs. Clients that appear, disappear or reset their counters are excluded and counted in `unmatched_clients`. If the Mac does not expose usable counters for the replay, `gpu_accounting` is `null`.
+
 ### BF16 recurrent cache writes on the M5 Max
 
 For 895–912 input rows with prepacked Z weights, the Z projection now also assembles the recurrent cache. Extra threadgroups copy the first 16 heads of the FP32 state and interleave the last three Q, K and V rows for the next convolution. The recurrence writes the remaining 16 heads directly into the second half of the state. This removes a temporary copy without changing the order of any reductions. The first layer retains its image projections. Two-image windows and calls with stale or missing Z tiles keep the regular cache update.

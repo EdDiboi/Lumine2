@@ -1,7 +1,49 @@
 """Timing and parity checks for saved HTTP replay data. No server or model required."""
+import os
+import plistlib
+import subprocess
 import unittest
+from unittest.mock import patch
 
-from experiment.benchmark_apple_loopback import check, summarize
+from experiment.benchmark_apple_loopback import check, gpu_interval, gpu_sample, summarize
+
+
+class GPUAccountingTests(unittest.TestCase):
+    @staticmethod
+    def snapshot(*rows):
+        clients = [dict(IORegistryEntryID=entry, IOUserClientCreator=f"pid {pid}, example",
+                        AppUsage=[dict(accumulatedGPUTime=value) for value in values])
+                   for entry, pid, values in rows]
+        with patch.object(subprocess, "check_output", return_value=plistlib.dumps(clients)):
+            return gpu_sample()[1]
+
+    def test_split_by_client_and_drop_identities(self):
+        pid = os.getpid()
+        a = self.snapshot((11, pid, [10, 20]), (12, pid, [12]), (13, pid + 1, [20]), (14, pid + 2, []))
+        b = self.snapshot((13, pid + 1, [500_000_020]), (12, pid, [100_000_012]), (11, pid, [10, 400_000_020]))
+        self.assertEqual(gpu_interval((0, a), (2_000_000_000, b)), dict(
+            interval_ms=2000, replay_gpu_ms=500, other_gpu_ms=500, other_gpu_ms_per_second=250,
+            unmatched_clients=0))
+
+    def test_ignore_resets_and_clients_that_join_or_leave(self):
+        a = {(1, True): 0, (2, False): 100, (3, False): 80}
+        b = {(1, True): 900_000_000, (2, False): 30, (4, False): 900_000_000}
+        stats = gpu_interval((1, a), (1_000_000_001, b))
+        self.assertEqual(stats["unmatched_clients"], 3)
+        self.assertEqual(stats["other_gpu_ms"], 0)
+        self.assertEqual(stats["replay_gpu_ms"], 900)
+
+    def test_missing_or_unsupported_counters_are_unavailable(self):
+        for data in (b"invalid", b"<?xml version='1.0'?><plist>", plistlib.dumps({}),
+                     plistlib.dumps([dict(AppUsage=[{}])])):
+            with self.subTest(data=data), patch.object(subprocess, "check_output", return_value=data):
+                self.assertIsNone(gpu_sample())
+        for exc in (PermissionError(), subprocess.TimeoutExpired("ioreg", 3)):
+            with patch.object(subprocess, "check_output", side_effect=exc):
+                self.assertIsNone(gpu_sample())
+        sample = (2, {(1, True): 10})
+        for missing in (None, (1, {}), (1, {(1, False): 10}), (1, {(1, True): 20}), sample):
+            self.assertIsNone(gpu_interval(missing, sample))
 
 
 class LoopbackReportTests(unittest.TestCase):
