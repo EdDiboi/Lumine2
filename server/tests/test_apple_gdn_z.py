@@ -255,17 +255,32 @@ class PairedZTests(unittest.TestCase):
                         qkv, gate = gdn.in_proj_qkv, gdn.in_proj_z
                         tiles = [apple_gdn._tile_projection(p.weight) for p in (qkv, gate)]
                         kernel = apple_gdn._paired_z_kernel()
+                        cached = apple_gdn._cached_z_kernel()
                         for fresh in ((True, True), (False, True), (True, False)):
                             originals = [p.weight if ok else mx.array(p.weight)
                                          for p, ok in zip((qkv, gate), fresh, strict=True)]
                             with (patch.dict(vars(qkv), _mixed_prefill_tiles=(originals[0], tiles[0])),
                                   patch.dict(vars(gate), _mixed_prefill_tiles=(originals[1], tiles[1])),
                                   patch.object(apple_gdn, "_paired_z_kernel") as factory,
+                                  patch.object(apple_gdn, "_cached_z_kernel") as cache_factory,
                                   patch.object(apple_gdn, "_conv_heads", wraps=apple_gdn._conv_heads) as convs):
                                 factory.return_value.side_effect = kernel
+                                cache_factory.return_value.side_effect = cached
                                 parts, state_out, raw_z, history_out = split_update(
                                     gdn, inputs, panel, initial, prev, lut)
-                                calls = factory.return_value.call_args_list
+                                calls = list(factory.return_value.call_args_list)
+                                if rows in lengths and fresh[1] and rows <= 912:
+                                    cache_factory.assert_called_once_with()
+                                    cache_factory.return_value.assert_called_once()
+                                    calls.append(cache_factory.return_value.call_args)
+                                    kwargs = calls[-1].kwargs
+                                    self.assertIs(kwargs["inputs"][-2], convs.call_args_list[0].args[1])
+                                    self.assertIs(kwargs["inputs"][-1], convs.call_args_list[1].args[1])
+                                    self.assertEqual(kwargs["output_shapes"][1], (1, 32, 128, 128))
+                                    self.assertEqual(kwargs["output_shapes"][-1], (1, 3, 8192))
+                                else:
+                                    cache_factory.assert_not_called()
+                                self.assertEqual(len(calls), 2)
                                 for i, proj in enumerate((qkv, gate)):
                                     used = fresh[i] and rows in lengths
                                     kwargs = calls[i].kwargs

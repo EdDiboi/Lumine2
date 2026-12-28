@@ -92,6 +92,27 @@ The test checks every JPEG, response, sampled token sequence, parsed action batc
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
 
+### BF16 recurrent cache writes on the M5 Max
+
+For 895–912 input rows with prepacked Z weights, the Z projection now also assembles the recurrent cache. Extra threadgroups copy the first 16 heads of the FP32 state and interleave the last three Q, K and V rows for the next convolution. The recurrence writes the remaining 16 heads directly into the second half of the state. This removes a temporary copy without changing the order of any reductions. The first layer retains its image projections. Two-image windows and calls with stale or missing Z tiles keep the regular cache update.
+
+The comparison with `49240ed` used 140 distinct 720p images, the original BF16 weights, Instant mode, two-frame history and both the compact decode and packed prefill caches. With preparation, the previous image was processed before arrival. The two-image run started both images on arrival. The in-process call includes image processing, vision, active language prefill, decoding and action parsing. It excludes advance preparation and HTTP transport.
+
+| Measurement | Earlier median | New median | Median paired saving | 95% interval | Faster frames |
+|---|---:|---:|---:|---:|---:|
+| Prefill on arrival | 200.6188 | 200.5312 | 0.1123 | 0.0562 to 0.1575 | 90/138 |
+| Arrival, 895 rows | 200.5975 | 200.5375 | 0.1415 | 0.0295 to 0.1980 | 51/79 |
+| Arrival, 896 rows | 200.6320 | 200.5165 | 0.0820 | 0.0470 to 0.1470 | 39/59 |
+| Preparation | 199.8981 | 199.6366 | 0.1492 | 0.1142 to 0.1962 | 95/138 |
+| Preparation plus prefill | 400.6994 | 400.4865 | 0.2874 | 0.1978 to 0.3279 | 103/138 |
+| In-process call, prepared | 322.8049 | 322.3320 | -0.0703 | -0.2686 to 0.1573 | 67/138 |
+| Two-image prefill | 399.6990 | 399.8768 | 0.0950 | -0.0260 to 0.2495 | 78/138 |
+| In-process call, both images | 520.9398 | 521.4356 | 0.0638 | -0.2077 to 0.2107 | 71/138 |
+
+All times are milliseconds. Each workload ran twice, alternating which build ran first on each frame and reversing that order in the second pass. The table averages each build’s two times per frame and reports the median over all 138 requests after history setup. Savings use within-frame differences. Intervals resample blocks of six frames.
+
+Each pass reproduced all 140 replies, sampled tokens, action batches and 1,824,950 verifier scores. Independent replays matched 26,661,371,904 cache and projection values with preparation and 19,878,756,352 without, bit for bit. A separate GPU test covered all 36 lengths from 895–912 and 1,791–1,808 rows with both empty and populated caches. It checked each combination of current and stale QKV and Z tiles. All 72 combined writes and 216 fallback cases matched the reference.
+
 ### Paired BF16 query heads on the M5 Max
 
 For packed queries of 895–912 rows and gated queries of 1,791–1,808 rows, each threadgroup works on two query heads that read the same keys and values. The dispatch grid places the longest causal spans first. The two channel halves still accumulate separately and combine in FP32. The order of keys within a query stays the same. A separate check covered all 36 supported lengths, all 32 final key positions within a tile and two cache layouts after rollback. The 2,304 outputs matched the unpaired path bit for bit.

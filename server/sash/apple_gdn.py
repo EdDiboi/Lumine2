@@ -497,7 +497,12 @@ _split_body = """
         for (uint p = 0; p < 2; ++p) {
             float4 state;
             for (uint i = 0; i < 4; ++i) state[i] = s[p][i][r];
+#ifdef STORE_CACHE
+            // The first 16 heads occupy 16 * 128 * 128 / 4 float4 values.
+            ((device float4*)final)[65536 + (row ^ r) * 32 + ch * 2 + p] = state;
+#else
             ((device float4*)final)[(row ^ r) * 32 + ch * 2 + p] = state;
+#endif
         }
     }
 """
@@ -548,23 +553,64 @@ def initialize_prefill(model):
 
 @lru_cache(maxsize=1)
 def _paired_z_kernel():
+    return _make_z_kernel(store_cache=False)
+
+
+@lru_cache(maxsize=1)
+def _cached_z_kernel():
+    return _make_z_kernel(store_cache=True)
+
+
+def _make_z_kernel(*, store_cache):
     from sash.apple_affine import _header
 
     return mx.fast.metal_kernel(
-        name="prefill_mixed_z",
-        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial"],
-        output_names=["y", "final", "z"], header=_header,
-        source=_z_coordinates + """
+        name="prefill_mixed_z_cache" if store_cache else "prefill_mixed_z",
+        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial"]
+                    + (["state_left", "raw_left", "raw_right"] if store_cache else []),
+        output_names=["y", "final", "z"] + (["history"] if store_cache else []), header=_header,
+        source=("#define STORE_CACHE\n" if store_cache else "") + _z_coordinates + """
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint T = q_shape[1];
+#ifdef STORE_CACHE
+    // Each 32-row tile needs 16 projection groups. Keep all 64
+    // recurrence groups. Extra groups copy the first 16 heads and
+    // interleave the last three raw Q/K/V rows for the next convolution.
+    // The recurrence writes the remaining 16 heads directly into final.
+    constexpr uint compute_groups = 64 + ROW_TILES * 16;
+    // Insert the copies after 128 projection and 64 recurrent groups.
+    if (gid - 192u < 64u) {
+        uint id = (gid - 192u) * 128 + thread_position_in_threadgroup.x;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; ++j) {
+            uint i = id + j * 8192;
+            ((device uint4*)final)[i] = ((const device uint4*)state_left)[i];
+        }
+        if (id < 1536) {
+            uint col = id % 512;
+            uint origin = (T - 3) * 512 + id;
+            // Each half has 128 Q, 128 K and 256 V vectors per row.
+            uint dest = id / 512 * 1024 + col + min(col / 128, 2u) * 128;
+            auto out = (device uint4*)history;
+            out[dest] = ((const device uint4*)raw_left)[origin];
+            out[dest + (col < 256 ? 128 : 256)] = ((const device uint4*)raw_right)[origin];
+        }
+        return;
+    }
+    if (gid >= 256u) gid -= 64u;
+#endif
     // Stage 1 updates the first 16 heads while projecting the other 16.
     // Stage 2 updates the other 16 while projecting all of Z.
     constexpr uint first = STAGE == 2 ? 16 : 0;
     constexpr uint heads = STAGE ? 16 : 32;
     constexpr uint shift = STAGE ? 128 : 64;
     if constexpr (DENSE_Z || STAGE) {
+#ifdef STORE_CACHE
+        gid = gid < shift ? gid + compute_groups - shift : gid - shift;
+#else
         gid = gid < shift ? gid + threadgroups_per_grid.x - shift : gid - shift;
+#endif
     }
     constexpr uint nrec = STAGE ? 4 : 2;
     constexpr uint split = 16 * heads / nrec;
@@ -759,7 +805,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
 
     panel_layout = 3 if packed and panel.shape[2] == 3 else packed
 
-    def stage(which, rows, projection):
+    def stage(which, rows, projection, left_state=None):
         if start:
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
         q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
@@ -772,6 +818,20 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                     row_tiles, coeff = groups, tiled[1]
                 else:
                     del projection._mixed_prefill_tiles
+        # Keep the separate state and history path for retained images,
+        # non-tiled weights, system prompts and full two-image windows.
+        if (which == 2 and row_tiles and activate and image is None
+                and 895 <= length <= 912
+                and src.shape == rows.shape == (1, length, 4096)
+                and src.dtype == rows.dtype == mx.bfloat16):
+            return _cached_z_kernel()(
+                inputs=[panel, coeff, q, k, v, g, beta, initial, left_state, src, rows],
+                template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2),
+                          ("PANEL", panel_layout), ("ROW_TILES", row_tiles)],
+                grid=((256 + tiles) * 32 + 64 * 128, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[v.shape, (1, 32, 128, 128), src.shape, (1, 3, 8192)],
+                output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
+            )
         return _paired_z_kernel()(
             inputs=[panel if packed else x, coeff,
                     q, k, v, g, beta, initial],
@@ -783,7 +843,11 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
         )
 
     y0, f0, other = stage(1, src, gdn.in_proj_qkv)
-    y1, f1, z = stage(2, other, gdn.in_proj_z)
+    second = stage(2, other, gdn.in_proj_z, f0)
+    if len(second) == 4:
+        y1, final, z, tail = second
+        return (y0, y1), final, z.reshape(1, length, 32, 128), tail
+    y1, f1, z = second
     if image is not None and image.current is not None:
         offset = image.offset - start
         projections = (x, src, other, z.reshape(1, length, 32, 128)) if dense else (src, other, z)
