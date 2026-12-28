@@ -350,9 +350,11 @@ class AppleBackend:
             self.runtime_info["m5_fast_path"] = "packed-vision-recurrent-replay"
             if self._slide_layout == "bf16" and self._joint_weights_supported:
                 from sash.apple_compact import initialize
+                from sash.apple_gdn import initialize_prefill
 
                 self._compact_decode = initialize(self.lm.model)
                 self.runtime_info["compact_decode"] = self._compact_decode
+                self.runtime_info["packed_prefill"] = initialize_prefill(self.lm.model)
 
     def _setup(self, model, processor, history_frames, reasoning_history_rounds,
                force_thinking_steps, max_len, history_trim=1, *, sampling=None, draft_tokens=0,

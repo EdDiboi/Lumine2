@@ -503,6 +503,49 @@ _split_body = """
 """
 
 
+def _tile_projection(weight):
+    # Stage one projects Q1, K1 and V1. Stage two uses all the Z rows.
+    if weight.shape[0] == 8192:
+        weight = mx.concatenate((weight[1024:2048], weight[3072:4096], weight[6144:]), axis=0)
+    # Arrange 64 output channels by 16 input channels per step. Each lane
+    # takes four adjacent coefficients from each of two rows eight apart.
+    parts = weight.reshape(64, 4, 2, 2, 4, 256, 2, 2, 4)
+    return mx.contiguous(parts.transpose(0, 5, 1, 3, 6, 4, 7, 2, 8).reshape(4096, 4096))
+
+
+def initialize_prefill(model):
+    """Optionally tile the mixed projections of a frozen BF16 model at startup."""
+    import os
+
+    from sash.apple_affine import _dense
+    from sash.apple_compact import _fits, _supported
+
+    if os.environ.get("LUMINE_PACKED_PREFILL") != "1" or mx.default_device() != mx.gpu or not _supported():
+        return False
+    blocks = [layer.linear_attn for layer in model.execution_layers if layer.is_linear]
+    if len(blocks) != 24 or not all(
+            _dense(block.in_proj_qkv, 4096, 8192) and _dense(block.in_proj_z, 4096, 4096)
+            for block in blocks):
+        return False
+    # The first layer is submitted in parts as the image arrives. Its
+    # original weights keep the second dispatch close to the first.
+    blocks = blocks[1:]
+    if not _fits(sum(2 * block.in_proj_z.weight.nbytes for block in blocks)):
+        return False
+    entries = []
+    try:
+        for i in range(0, len(blocks), 4):
+            batch = [(p, p.weight, _tile_projection(p.weight))
+                     for block in blocks[i:i + 4] for p in (block.in_proj_qkv, block.in_proj_z)]
+            mx.eval([data for _, _, data in batch])
+            entries.extend(batch)
+    except (RuntimeError, MemoryError, ValueError):
+        return False
+    for proj, weight, data in entries:
+        object.__setattr__(proj, "_mixed_prefill_tiles", (weight, data))
+    return True
+
+
 @lru_cache(maxsize=1)
 def _paired_z_kernel():
     from sash.apple_affine import _header
@@ -541,10 +584,12 @@ def _paired_z_kernel():
         if (tile >= 64 * ((T + 31) / 32)) return;
     }
     uint tr = tile % 4 + tile / 256 * 4, tc = tile / 4 % 64;
+    // Only the optional BF16 weight layout specializes the row tile count.
+    constexpr bool tiled = ROW_TILES != 0;
     uint full = T / 128;
     if constexpr (DENSE_Z || STAGE) {
         // Reuse each 64-row slice of the weight across token tiles.
-        uint row_tiles = (T + 31) / 32;
+        uint row_tiles = tiled ? ROW_TILES : (T + 31) / 32;
         tr = tile % row_tiles;
         tc = tile / row_tiles;
     } else if (tile >= full * 256) {
@@ -552,9 +597,10 @@ def _paired_z_kernel():
         tr = 4 * full + tail / 64;
         tc = tail % 64;
     }
-    // Stage 1 reads Q1, K1 and V1 in their original channel locations.
+    // Only the original row-major QKV matrix needs a channel offset.
     uint wc = tc;
-    if constexpr (STAGE == 1) wc += tc < 16 ? 16 : (tc < 32 ? 32 : 64);
+    if constexpr (STAGE == 1 && DENSE_Z && !tiled)
+        wc += tc < 16 ? 16 : (tc < 32 ? 32 : 64);
     // A 32-row tile can straddle 48-row panels. Compute both bases once.
     // Clamp an unused second fragment to the last live one in either window.
     uint panel_start[2];
@@ -565,6 +611,9 @@ def _paired_z_kernel():
         }
     }
     auto bp = (const device BF*)w + tc * 256 * 4 * 32 + lane;
+    auto ap = (const device BF*)x;
+    if constexpr (PANEL != 0 && uint(PANEL) != 3)
+        ap += ((tr / 2) * 1024 + (tr % 2) * 2) * 32 + lane;
     Acc acc[2][4] = {};
     #pragma clang loop unroll(disable)
     for (uint p = 0; p < 256; p += 2) {
@@ -577,9 +626,7 @@ def _paired_z_kernel():
                     uint slot = panel_start[m] + (p + j) * 3;
                     act[j][m] = ((const device BF*)x)[slot * 32 + lane];
                 } else if constexpr (PANEL != 0) {
-                    // Each 64-row panel supplies two 32-row projection tiles.
-                    uint slot = (tr / 2) * 1024 + (p + j) * 4 + (tr % 2) * 2 + m;
-                    act[j][m] = ((const device BF*)x)[slot * 32 + lane];
+                    act[j][m] = ap[((p + j) * 4 + m) * 32];
                 } else {
                     #pragma clang loop unroll(full)
                     for (uint h = 0; h < 2; ++h) {
@@ -592,7 +639,7 @@ def _paired_z_kernel():
             }
             #pragma clang loop unroll(full)
             for (uint n = 0; n < 4; ++n) {
-                if constexpr (DENSE_Z) {
+                if constexpr (DENSE_Z && !tiled) {
                     #pragma clang loop unroll(full)
                     for (uint h = 0; h < 2; ++h) {
                         uint row = wc * 64 + n * 16 + h * 8 + r;
@@ -653,7 +700,7 @@ def paired_z(gdn, x, q, k, v, a, b, state, *, z_start=0):
     tiles = max(512, 64 * ((length - z_start + 31) // 32))
     return _paired_z_kernel()(
         inputs=[x, proj.weight if dense else _packed_z(proj), q, k, v, g, beta, state],
-        template=[("DENSE_Z", dense), ("Z_START", z_start), ("STAGE", 0), ("PANEL", False)],
+        template=[("DENSE_Z", dense), ("Z_START", z_start), ("STAGE", 0), ("PANEL", False), ("ROW_TILES", 0)],
         grid=((512 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
         output_shapes=[v.shape, state.shape, (1, length - z_start, 32, 128)],
         output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
@@ -707,7 +754,8 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     weight = _conv_weight(gdn)
     # The mixed kernel rotates 128 threadgroups. Even a short suffix
     # must launch at least that many, including the 64 recurrence groups.
-    tiles = max(256, 64 * ((length - start + 31) // 32))
+    groups = (length - start + 31) // 32
+    tiles = max(256, 64 * groups)
 
     panel_layout = 3 if packed and panel.shape[2] == 3 else packed
 
@@ -715,10 +763,20 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
         if start:
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
         q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
+        coeff = projection.weight if dense else _packed_z(projection)
+        row_tiles = 0
+        if packed:
+            tiled = vars(projection).get("_mixed_prefill_tiles")
+            if tiled is not None:
+                if tiled[0] is coeff:
+                    row_tiles, coeff = groups, tiled[1]
+                else:
+                    del projection._mixed_prefill_tiles
         return _paired_z_kernel()(
-            inputs=[panel if packed else x, projection.weight if dense else _packed_z(projection),
+            inputs=[panel if packed else x, coeff,
                     q, k, v, g, beta, initial],
-            template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which), ("PANEL", panel_layout)],
+            template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which),
+                      ("PANEL", panel_layout), ("ROW_TILES", row_tiles)],
             grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[v.shape, (1, 16, 128, 128), src.shape],
             output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],

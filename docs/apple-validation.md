@@ -38,6 +38,18 @@ The change at `a62b13d` shares projections between two short verification blocks
 
 The decoder comparison against `74fd3d8` used the same starting state for both decoders on 140 frames. The 16 paired computations affected 12 frames. Those frames ran twice per decoder in mirrored order, with a single comparison on each remaining frame. The new decoder saved a median of 30.61 ms on the affected frames and was faster on all 12. Across all 140 frames the median paired saving was 0.07 ms and the mean was 3.84 ms. Sampled tokens, all 1,824,950 scores, random states, draft counts, cache offsets and the full cache allocations matched, including unused K/V rows. The timing excludes comparison overhead.
 
+### Optional BF16 prefill cache
+
+On the M5 Max, set `LUMINE_PACKED_PREFILL=1` to arrange the weights for the two mixed projections in GPU read order. The option works independently of the decode cache. To enable both, run
+
+```bash
+LUMINE_PACKED_PREFILL=1 LUMINE_COMPACT_DECODE=1 LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
+```
+
+The prefill cache uses **1,472 MiB** of extra unified memory. It holds the second half of each QKV projection and the full Z matrix for 23 gated delta layers. The first gated delta layer uses the original weights so its second dispatch can start soon after the first. The added layout serves BF16 panels of 895–912 and 1,791–1,808 rows. A startup check verifies the device, projection shapes and memory budget. If allocation fails, the model keeps its original projections. The service reports the result in `runtime.packed_prefill`.
+
+Use a frozen checkpoint. The cache preserves every BF16 coefficient and the original accumulation order. Replacing a weight object causes fallback on its next eligible call. Restart the service after editing weights in place. To disable the cache, omit the variable or set it to `0`. It does not apply to affine checkpoints.
+
 ### When preparation helps
 
 In a two-frame Instant session, the next prompt reuses the current image and the reply just generated. A history slide changes the context of that image, so recurrent state has to be recomputed. With `--prepare-next-frame`, the model can do this after the reply is sent, while the client is waiting. A rapid follow-up request can cancel pending work. Once work has started, the next request waits on the same model thread. An immediate capture loop may leave too little time to benefit. There is no automatic delay in the client.
@@ -79,6 +91,29 @@ done
 The test checks every JPEG, response, sampled token sequence, parsed action batch and block of compact verifier scores. Timing summaries exclude the first two observations. For longer recordings, use the same `--offset`, `--frames` and `--seed` for each command.
 
 For the 200 ms language target, divide `summary.prefill.under_200_ms` by `summary.slides`. Only requests strictly below 200 ms count. The `prefill_with_queue` and `prefill_with_preparation` summaries apply the same test after adding worker wait and earlier work, respectively. The top-level `over_200_ms` measures the full HTTP response. When the GPU is shared with another workload, repeat the replay after that workload finishes before comparing builds.
+
+### Tiled BF16 prefill on the M5 Max
+
+Building the optional cache took 37.0 ms in one local startup, including the memory check. Unpacking the 46 buffers reproduced all 771,751,936 BF16 values bit for bit.
+
+The following replays compared the cache-enabled build with `f6e8dbc`. Both builds used the original BF16 checkpoint, compact decode, Instant mode, a two-frame history and the same 140 distinct 720p images. The prepared run completed the previous image before the next arrival. The other run processed both images on arrival. The full call includes JPEG processing, vision, active language prefill, decoding and action parsing. Preparation and HTTP transport are outside that call.
+
+| Measurement | Earlier median | New median | Median paired saving | 95% interval | Faster frames |
+|---|---:|---:|---:|---:|---:|
+| Prefill on arrival | 200.6478 | 200.3850 | 0.2945 | 0.1870 to 0.3673 | 106/138 |
+| Arrival, 895 rows | 200.6720 | 200.4535 | 0.2440 | 0.1300 to 0.2980 | 55/79 |
+| Arrival, 896 rows | 200.5680 | 200.3170 | 0.3675 | 0.1990 to 0.4130 | 51/59 |
+| Preparation | 204.0022 | 203.6030 | 0.2715 | 0.1638 to 0.3499 | 97/138 |
+| Preparation plus prefill | 404.5301 | 403.8823 | 0.5275 | 0.3728 to 0.6370 | 107/138 |
+| In-process call, prepared | 332.5019 | 330.4040 | 0.1456 | -0.0571 to 0.4801 | 77/138 |
+| Two-image prefill | 400.0198 | 399.2160 | 0.7763 | 0.6520 to 0.8813 | 120/138 |
+| In-process call, both images | 519.3591 | 518.6979 | 0.6712 | 0.4726 to 0.8401 | 95/138 |
+
+All times are milliseconds. Each workload ran twice, alternating which build went first on successive frames and reversing that order on the second pass. Each frame's two times per build were averaged before taking medians. Savings are the within-frame differences. Intervals resample blocks of six frames. Timing excludes the two initial frames and retains all 138 rolling requests.
+
+Each pass matched all 140 reference responses, sampled token sequences, action batches and 1,824,950 verifier scores. Separate state audits compared 26,661,371,904 cache and projection values with preparation and 19,878,756,352 without. All matched bit for bit.
+
+Both prefill comparisons favored the cache. The full-call interval includes zero with preparation. Other GPU use varied during the runs. These relative measurements do not establish a 200 ms latency guarantee. Device checks also covered every length from 895 through 912 and from 1,791 through 1,808 with and without existing recurrent state.
 
 ### BF16 prefill without a prepared prefix
 

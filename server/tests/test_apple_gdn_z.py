@@ -70,6 +70,52 @@ class PairedZTests(unittest.TestCase):
             self.assertNotIn("_prefill_z_tiles", proj.parameters())
             previous = current
 
+    def test_optional_prefill_tiles(self):
+        import os
+
+        import mlx.core as mx
+        import mlx.nn as nn
+        from sash import apple_compact, apple_gdn
+
+        if mx.default_device() != mx.gpu or not apple_compact._supported():
+            self.skipTest("requires the supported M5 Max GPU and MLX build")
+        qkv = mx.zeros((8192, 4096), dtype=mx.bfloat16)
+        z = mx.zeros((4096, 4096), dtype=mx.bfloat16)
+        projs = [nn.Linear(1, 1, bias=False) for _ in range(48)]
+        layers = []
+        for left, right in zip(projs[::2], projs[1::2], strict=True):
+            left.weight, right.weight = qkv, z
+            block = SimpleNamespace(in_proj_qkv=left, in_proj_z=right)
+            layers.append(SimpleNamespace(is_linear=True, linear_attn=block))
+        model = SimpleNamespace(execution_layers=layers)
+        initialize = apple_gdn.initialize_prefill
+        with (patch.dict(os.environ, LUMINE_PACKED_PREFILL="0"),
+              patch.object(apple_compact, "_fits") as fits,
+              patch.object(apple_gdn, "_tile_projection") as tile):
+            self.assertFalse(initialize(model))
+            os.environ["LUMINE_PACKED_PREFILL"] = "1"
+            projs[0].weight = z
+            self.assertFalse(initialize(model))
+            projs[0].weight = qkv
+            fits.assert_not_called()
+            fits.return_value = False
+            self.assertFalse(initialize(model))
+            fits.assert_called_once_with(1472 << 20)
+            tile.assert_not_called()
+            fits.return_value = True
+            tile.side_effect = [z] * 8 + [MemoryError()]
+            self.assertFalse(initialize(model))
+            self.assertFalse(any("_mixed_prefill_tiles" in vars(p) for p in projs))
+            tile.side_effect = None
+            tile.return_value = z
+            self.assertTrue(initialize(model))
+            self.assertEqual(tile.call_count, 9 + 46)
+            self.assertFalse(any("_mixed_prefill_tiles" in vars(p) for p in projs[:2]))
+            for p in projs[2:]:
+                self.assertIs(vars(p)["_mixed_prefill_tiles"][0], p.weight)
+                self.assertEqual(set(p.parameters()), {"weight"})
+                self.assertEqual(set(p.state), {"weight"})
+
     def test_split_update_bitwise(self):
         self._check_split_update(False)
 
@@ -204,6 +250,35 @@ class PairedZTests(unittest.TestCase):
                             check("FP32 gate history", history32, src[:, -3:])
                     ref = project(gdn.out_proj, gdn.norm(y, z).reshape(x.shape))
                     check("output", projected, h + ref if affine else ref)
+
+                    if not affine and (rows in lengths or rows == 1297):
+                        qkv, gate = gdn.in_proj_qkv, gdn.in_proj_z
+                        tiles = [apple_gdn._tile_projection(p.weight) for p in (qkv, gate)]
+                        kernel = apple_gdn._paired_z_kernel()
+                        for fresh in ((True, True), (False, True), (True, False)):
+                            originals = [p.weight if ok else mx.array(p.weight)
+                                         for p, ok in zip((qkv, gate), fresh, strict=True)]
+                            with (patch.dict(vars(qkv), _mixed_prefill_tiles=(originals[0], tiles[0])),
+                                  patch.dict(vars(gate), _mixed_prefill_tiles=(originals[1], tiles[1])),
+                                  patch.object(apple_gdn, "_paired_z_kernel") as factory,
+                                  patch.object(apple_gdn, "_conv_heads", wraps=apple_gdn._conv_heads) as convs):
+                                factory.return_value.side_effect = kernel
+                                parts, state_out, raw_z, history_out = split_update(
+                                    gdn, inputs, panel, initial, prev, lut)
+                                calls = factory.return_value.call_args_list
+                                for i, proj in enumerate((qkv, gate)):
+                                    used = fresh[i] and rows in lengths
+                                    kwargs = calls[i].kwargs
+                                    self.assertIs(kwargs["inputs"][1], tiles[i] if used else proj.weight)
+                                    expected_tiles = (rows + 31) // 32 if used else 0
+                                    self.assertEqual(dict(kwargs["template"])["ROW_TILES"], expected_tiles)
+                                    if rows in lengths:
+                                        self.assertEqual("_mixed_prefill_tiles" in vars(proj), fresh[i])
+                            check("tiled QKV", convs.call_args_list[1].args[1], right)
+                            check("tiled recurrence", mx.concatenate(parts, axis=2), y)
+                            check("tiled history", history_out, src[:, -3:])
+                            check("tiled state", state_out, final)
+                            check("tiled Z", raw_z, z)
 
         if affine:
             # The packed right half depends on all three quantized arrays.
