@@ -62,6 +62,45 @@ class DensePrefillTests(unittest.TestCase):
         run(1297, .4, 64)
         run(895, .201, 64)
 
+    def test_retry_normal_groups_after_a_transient_delay(self):
+        from sash import apple_dense
+
+        schedule = apple_dense.PanelSchedule()
+
+        def run(ms, rows=895):
+            with patch.object(apple_dense, "perf_counter", side_effect=[0, ms / 1000]):
+                with schedule.measure(rows):
+                    return apple_dense._panel_threads(rows, 64)
+
+        self.assertEqual(run(245), 64)
+        self.assertEqual(run(231), 256)
+        self.assertEqual(run(233, 896), 256)
+        self.assertEqual(run(459, 1792), 256)
+        self.assertEqual(run(246), 256)
+        self.assertEqual([run(233) for _ in range(4)], [256] * 4)
+        self.assertEqual(run(226), 64)
+        self.assertEqual(run(231), 64)
+        self.assertFalse(schedule.wide)
+
+    def test_back_off_after_an_unsuccessful_retry(self):
+        from sash import apple_dense
+
+        schedule = apple_dense.PanelSchedule()
+
+        def run(ms):
+            with patch.object(apple_dense, "perf_counter", side_effect=[0, ms / 1000]):
+                with schedule.measure(896):
+                    return apple_dense._panel_threads(896, 64)
+
+        for count in (4, 8, 16, 32, 32):
+            self.assertEqual(run(252), 64)
+            self.assertEqual([run(230) for _ in range(count)], [256] * count)
+        self.assertEqual(run(250), 64)
+        self.assertEqual(run(220), 256)
+        self.assertEqual(run(245), 64)
+        self.assertEqual([run(228) for _ in range(4)], [256] * 4)
+        self.assertEqual(run(208), 64)
+
     def test_group_selection_is_scoped_to_the_call(self):
         from sash import apple_dense
 

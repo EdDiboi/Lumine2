@@ -439,6 +439,8 @@ class PanelSchedule:
 
     def __init__(self):
         self.wide = False
+        self._steady = 0
+        self._retry_after = 4
 
     @contextmanager
     def measure(self, rows):
@@ -456,8 +458,20 @@ class PanelSchedule:
             # so small timing variations do not switch back and forth.
             if elapsed > 240:
                 self.wide = True
-            elif elapsed < 225:
+                self._steady = 0
+            elif elapsed < 225 or not self.wide:
                 self.wide = False
+                self._steady = 0
+                self._retry_after = 4
+            elif rows in (895, 896):
+                # A single slow call can leave the wider groups in use long
+                # after the load drops. Try the normal groups on a real call.
+                # Space out retries if the normal groups are still too slow.
+                self._steady += 1
+                if self._steady >= self._retry_after:
+                    self.wide = False
+                    self._steady = 0
+                    self._retry_after = min(32, self._retry_after * 2)
         finally:
             _wide_panels.reset(token)
 

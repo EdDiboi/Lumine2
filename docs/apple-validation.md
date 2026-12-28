@@ -96,6 +96,25 @@ For a shared Mac, add `--gpu-accounting` to both commands. The benchmark reads G
 
 Check `summary.gpu_accounting.other_gpu_ms_per_second` for activity from other processes, including the display compositor. Compare runs with similar gaps and background activity. GPU time can overlap across clients, so this rate can exceed 1,000 and cannot be subtracted from prefill latency. The report omits app names and process IDs. Clients that appear, disappear or reset their counters are excluded and counted in `unmatched_clients`. If the Mac does not expose usable counters for the replay, `gpu_accounting` is `null`.
 
+### Recovering after a slow prefill on the M5 Max
+
+A prefill over 240 ms per image switches the scheduler to wider threadgroups. Previously, the scheduler could stay there indefinitely if times settled between 225 and 240 ms. After four 895- or 896-row calls in that band, it now tries the usual groups on the next call. If that call is still too slow, the wait doubles up to 32 qualifying calls. A time below 225 ms still restores the usual groups immediately. The retry uses a real request and adds no model evaluations. Each SIMD group computes the same tile in the same order.
+
+We compared against `0746b1e` while the display shared the GPU. For the recovery test, both sessions started with wide groups just before preparing frame three. All subsequent decisions used actual measured durations. The normal test allowed the scheduler to choose from the start. Both tests used 140 distinct 720p images, the original BF16 weights, Instant mode, two-frame history, advance preparation, compact decode and packed prefill.
+
+| Start and measurement | Earlier median | New median | Median paired saving | 95% interval | Faster frames |
+|---|---:|---:|---:|---:|---:|
+| Wide, Prefill on arrival | 233.396 | 226.845 | 6.683 | 6.361 to 6.992 | 136/138 |
+| Wide, Preparation plus prefill | 466.285 | 453.599 | 11.885 | 11.192 to 12.607 | 138/138 |
+| Wide, In-process call, prepared | 366.990 | 360.181 | 6.681 | 6.306 to 7.300 | 135/138 |
+| Normal, Prefill on arrival | 226.902 | 226.951 | 0.007 | -0.310 to 0.307 | 69/138 |
+| Normal, Preparation plus prefill | 454.052 | 453.902 | 0.100 | -0.152 to 0.341 | 71/138 |
+| Normal, In-process call, prepared | 360.554 | 360.165 | 0.351 | -0.126 to 0.632 | 78/138 |
+
+Times are milliseconds. The in-process call includes image processing, vision, prefill, decoding and action parsing. It excludes preparation and HTTP transport. Each test alternated which build ran first per frame, then reversed the order on a second pass. We averaged each build’s two times for each of the 138 requests after history setup. Savings are the median of paired differences. The 95% intervals resample blocks of six frames. Under this display load, neither build finished an active prefill in under 200 ms. The ordinary start showed no clear speed change.
+
+All four passes matched the reference replies, sampled tokens, action batches and 1,824,950 verifier scores per pass. A separate 140-frame replay starting wide matched all 26,661,371,904 cache and projection values bit for bit.
+
 ### BF16 recurrent cache writes on the M5 Max
 
 For 895–912 input rows with prepacked Z weights, the Z projection now also assembles the recurrent cache. Extra threadgroups copy the first 16 heads of the FP32 state and interleave the last three Q, K and V rows for the next convolution. The recurrence writes the remaining 16 heads directly into the second half of the state. This removes a temporary copy without changing the order of any reductions. The first layer retains its image projections. Two-image windows and calls with stale or missing Z tiles keep the regular cache update.
