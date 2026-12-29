@@ -110,7 +110,7 @@ _multiply = """
 
 # The native dense down projection uses three separate FP32 sums of 4096
 # products, even when all rows fit in one prefill chunk. Preserve that order.
-_project = _layout + """
+_project_start = _layout + """
 #ifdef JOINT_QUERY
     uint idx = query_index * groups + simdgroup_index_in_threadgroup;
 #else
@@ -118,10 +118,12 @@ _project = _layout + """
 #endif
 """ + _panel + """
     constexpr uint part = 4096;
-    Acc total[TM][2*pairs] = {};
+    Acc total[TM][2*pairs] = {};"""
+_partition_loop = """
     #pragma clang loop unroll(full)
     for (uint base = 0; base < K; base += 4096) {
-""" + _multiply + """
+"""
+_partition_end = """
         #pragma clang loop unroll(full)
         for (uint m = 0; m < TM; ++m) {
             #pragma clang loop unroll(full)
@@ -132,6 +134,8 @@ _project = _layout + """
         }
     }
 """
+
+_project = _project_start + _partition_loop + _multiply + _partition_end
 
 # Preserve both 2048-product FP32 sums used by native 4096 x 1024 projections.
 # Each SIMD group produces matched key and value channels for a row tile.
@@ -301,7 +305,7 @@ struct GateSlice {
 
 # Only the MLP down projection adds a residual here. Attention already
 # combines its residual with the next RMSNorm, so it just writes BF16.
-_linear_source = """
+_linear_weights = """
 #ifdef GDN_QKV
     constexpr uint pairs = TM == 2 ? 2 : 1, channels = 32 * pairs, ncol = N / channels;
 #else
@@ -309,7 +313,8 @@ _linear_source = """
 #endif
     auto left_base = w;
     auto right_base = w + 16*K;
-    """ + _project + """
+    """
+_linear_store = """
     #pragma clang loop unroll(full)
     for (uint m = 0; m < TM; ++m) {
         #pragma clang loop unroll(full)
@@ -329,10 +334,68 @@ _linear_source = """
     }
     """
 
+_linear_source = _linear_weights + _project + _linear_store
 _linear = mx.fast.metal_kernel(
     name="prefill_panel_dense_linear",
     input_names=["x", "w", "src"], output_names=["y"], header=_header,
     source=_linear_source,
+)
+
+
+# On a full 64-row panel, read the next 16 inputs and weights before using
+# the current ones. Drain the pipeline at each 4096-product boundary so
+# that all three partial sums are rounded and combined in the usual order.
+_down_slice = """
+    BF livea[TM], livew[2];
+"""
+_down_multiply = """
+        Acc partial[TM][2*pairs] = {};
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < TM; ++m)
+            livea[m] = a[(((base)/16)*packed_tm + m)*32];
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 2; ++n) {
+            auto p = (n ? right : left) + r*K + (base) + c;
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; ++h) {
+                auto v = *(const device bfloat4*)(p + h*8*K);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i) livew[n][4*h+i] = v[i];
+            }
+        }
+        #pragma clang loop unroll(disable)
+        for (uint k = base+16; k < base+part; k += 16) {
+            BF nexta[TM], nextw[2];
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < TM; ++m)
+                nexta[m] = a[(((k)/16)*packed_tm + m)*32];
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 2; ++n) {
+                auto p = (n ? right : left) + r*K + (k) + c;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; ++h) {
+                    auto v = *(const device bfloat4*)(p + h*8*K);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 4; ++i) nextw[n][4*h+i] = v[i];
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < TM; ++m)
+                accumulate(partial[m][0], partial[m][1], livea[m], livew[0], livew[1]);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < TM; ++m) livea[m] = nexta[m];
+            livew[0] = nextw[0];
+            livew[1] = nextw[1];
+        }
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < TM; ++m)
+            accumulate(partial[m][0], partial[m][1], livea[m], livew[0], livew[1]);
+"""
+_down_pipeline = mx.fast.metal_kernel(
+    name="prefill_panel_down_pipeline",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=(_linear_weights + _project_start + _down_slice + _partition_loop
+            + _down_multiply + _partition_end + _linear_store),
 )
 
 
@@ -533,7 +596,10 @@ def _pack_input(x, tiles, tm=4):
 def _linear_output(packed, weight, src, threads):
     width, k = weight.shape
     tiles, _, tm, _, _ = packed.shape
-    return _linear(
+    kernel = _linear
+    if k == 12288 and width == 4096 and tm == 4 and tiles == 14 and src.shape[1] in (895, 896):
+        kernel = _down_pipeline
+    return kernel(
         inputs=[packed, weight, src], template=[("K", k), ("N", width), ("TM", tm)],
         grid=(tiles * width, 1, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(1, src.shape[1], width)], output_dtypes=[mx.bfloat16],

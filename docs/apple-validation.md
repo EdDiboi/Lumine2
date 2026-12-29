@@ -121,6 +121,21 @@ python -m unittest tests.test_apple_dense_merge.DenseMergeTests.test_joint_qkv_m
     tests.test_apple_dense_merge.DenseMergeTests.test_preparation_hidden_and_cache_bits
 ```
 
+### Experimental BF16 down projection
+
+The panel results above cover the attention and gate changes. This experiment adds read ahead to the MLP down projection. It applies to 895 and 896 active rows packed into fourteen 64-row panels, with 12,288 input channels and 4,096 output channels. Other shapes use the original dense projection.
+
+The kernel loads the next sixteen input channels and their weights while it still holds the current operands. It consumes the last fragment before starting the next 4,096-channel sum. This keeps three independent FP32 partial sums and adds them in their original order. The projection rounds to BF16 before the residual addition.
+
+On an M5 Max, the boundary tests matched the expected BF16 bits at 894, 895 and 896 rows. They cover the fallback, the partial final panel and the full panel. They also check cancellation between partial sums and rounding before residual addition. These tests establish numerical behavior on the fixtures. A latency comparison needs paired full-model replays with both execution orders.
+
+Run the boundary tests from the server directory on an M5 Mac.
+
+```sh
+python -m unittest tests.test_apple_dense.DensePrefillTests.test_down_pipeline_boundaries \
+    tests.test_apple_dense.DensePrefillTests.test_down_projection_rounding_boundaries
+```
+
 ### Reproduce the local service test
 
 Set `BASELINE`, `MODEL` and `FRAMES` to a baseline checkout, a local checkpoint and a directory of numbered 1280 × 720 PNGs. The default segment runs from `085.png` through `110.png`. This test uses an ephemeral loopback service with the normal client. Run from the optimized checkout and use new output filenames for each comparison.

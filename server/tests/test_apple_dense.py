@@ -154,6 +154,51 @@ class DensePrefillTests(unittest.TestCase):
                     np.testing.assert_array_equal(np.asarray(actual.view(mx.uint16)),
                                                   np.broadcast_to(expected, src.shape))
 
+    def test_down_pipeline_boundaries(self):
+        import mlx.core as mx
+        import numpy as np
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash import apple_dense
+
+        # Probe the first two loads and the last drain of each 4096-wide sum.
+        # Alternate signs between 16-row blocks and between 64-row panels.
+        signs = np.where(np.indices((14, 4)).sum(axis=0) % 2, -1, 1).astype(np.float32)
+        packed = mx.broadcast_to(mx.array(signs[:, None, :, None, None], dtype=mx.bfloat16),
+                                 (14, 768, 4, 32, 8))
+        signs = np.repeat(signs.reshape(-1), 16)[:, None]
+        weights = np.zeros((64, 12288), dtype=np.float32)
+        expected = np.zeros(64, dtype=np.float32)
+        for part in range(3):
+            for j, offset in enumerate((0, 15, 16, 4095)):
+                channel = 16 * j + 4 * part
+                weights[channel, part * 4096 + offset] = expected[channel] = 4 * part + j + 1
+
+        # The first two results depend on the three separate partial sums.
+        # The last two check the projection rounding and residual boundary.
+        weights[3, [0, 4096, 5120, 6144, 8192]] = [2**25, 1, 1, 1, -(2**25)]
+        weights[19, [0, 4096, 8192]] = [2**25, -(2**25), 1]
+        weights[35, [0, 1, 4096, 8192]] = [1, 2**-9, 2**-9, 2**-9]
+        weights[63, [0, 1]] = [2**-8, 2**-17]
+        expected[[3, 19, 35, 63]] = [4, 1, 1 + 2**-7, 1]
+        weights = mx.tile(mx.array(weights, dtype=mx.bfloat16), (64, 1))
+        residual = np.zeros((896, 4096), dtype=np.float32)
+        residual[:, 63::64] = signs
+        expected = signs * np.tile(expected, 64)
+        # Empty channels are positive zero regardless of the input sign.
+        expected[expected == 0] = 0
+        bits = (expected.view(np.uint32) >> 16).astype(np.uint16)
+        for rows, threads in ((894, 64), (895, 64), (896, 256)):
+            with self.subTest(rows=rows, threads=threads):
+                src = mx.array(residual[None, :rows], dtype=mx.bfloat16)
+                with patch.object(apple_dense, "_down_pipeline", wraps=apple_dense._down_pipeline) as pipe:
+                    actual = apple_dense._linear_output(packed, weights, src, threads)
+                self.assertEqual(pipe.call_count, int(rows in (895, 896)))
+                self.assertEqual(actual.dtype, mx.bfloat16)
+                np.testing.assert_array_equal(np.asarray(actual.view(mx.uint16)), bits[None, :rows])
+
     def test_gate_lookup_uses_rounded_bf16_words(self):
         import mlx.core as mx
         import numpy as np
