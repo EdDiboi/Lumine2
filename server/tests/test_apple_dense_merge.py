@@ -133,12 +133,18 @@ class DenseMergeTests(unittest.TestCase):
             if offset:
                 cache.state = prefix
                 cache.prefix_cache_reserve(3328)
-            with (patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as fused,
+            with (patch.object(apple_attention, "_joint_mixed", wraps=apple_attention._joint_mixed) as full,
+                  patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as partial,
+                  patch.object(apple_attention, "_kernel", wraps=apple_attention._kernel) as rotary,
                   patch.object(apple_dense, "_kv", wraps=apple_dense._kv) as separate,
                   patch.object(apple_sdpa, "attention", wraps=apple_sdpa.attention) as sdpa):
                 out = apple_attention.attention(attn, x, cache, pos, "causal", packed=panel, joint=joint)
-            use_joint = joint and 895 <= n <= 912
-            self.assertEqual((fused.call_count, separate.call_count), (int(use_joint), int(n <= 912 and not use_joint)))
+            fused_qk = joint and n in (895, 896)
+            fused_k = joint and 897 <= n <= 912
+            self.assertEqual(full.call_count, int(fused_qk))
+            self.assertEqual(partial.call_count, int(fused_k))
+            self.assertEqual(rotary.call_count, 2 - 2 * int(fused_qk) - int(fused_k))
+            self.assertEqual(separate.call_count, int(880 <= n <= 912 and not (fused_qk or fused_k)))
             self.assertEqual(cache.offset, offset + n)
             sdpa.assert_called_once()
             q, k, v = sdpa.call_args.args
@@ -271,12 +277,14 @@ class DenseMergeTests(unittest.TestCase):
                     expected = run()
                     mx.eval(*expected)
                 with (patch.object(apple_gdn, "split_update", wraps=apple_gdn.split_update) as split,
-                      patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as joint,
+                      patch.object(apple_attention, "_joint_mixed", wraps=apple_attention._joint_mixed) as full,
+                      patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as partial,
                       patch.object(apple_sdpa, "_long", wraps=apple_sdpa._long) as sdpa):
                     actual = run()
                 eligible = rows <= 912
                 self.assertEqual(split.call_count, 2 if eligible else 0)
-                self.assertEqual(joint.call_count, int(eligible))
+                self.assertEqual(full.call_count, int(rows in (895, 896)))
+                self.assertEqual(partial.call_count, int(897 <= rows <= 912))
                 if rows + offset >= 2048:
                     sdpa.assert_called_once()
                     self.assertEqual(sdpa.call_args.args[3], rows + offset)

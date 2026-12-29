@@ -108,6 +108,27 @@ The offline comparison checks both HTTP reports for the same client delay, input
 
 Use `by_rows` to check whether the two runs processed the same number of new rows. Missing queue measurements leave that comparison empty for the affected group. Check both GPU activity rates before attributing a timing change to the code. A different background workload can affect even a perfectly matched sequence.
 
+### Fused query projection trial on the M5 Max
+
+The `performance/macos-query-layout` branch combines the query projection, RMS normalization and rotary transform for 895 and 896 new rows. Each threadgroup computes 32 rows of a query or its gate. The query passes through BF16 before normalization. The 897–912 row path still normalizes queries in a separate dispatch. The last layer can still compute just the keys and values when building the cache.
+
+Two recorded cases exercised all 32 layers against the original BF16 path. The 895-row case matched 6,175 verifier scores and the 896-row case matched 8,550. These checks establish agreement on those inputs. Full replay latency remains unverified.
+
+For a paired test, set `BASELINE` to a checkout of `4e901c4` and use the same original weights and numbered frames for both runs. From the trial checkout, run the following commands in Bash with the variables from the [local service test](#reproduce-the-local-service-test). The frame directory must contain frames 0 through 139.
+
+```bash
+export LUMINE_COMPACT_DECODE=1 LUMINE_PACKED_PREFILL=1
+common=(--model-path "$MODEL" --frames-dir "$FRAMES" --offset 0 --frames 140
+        --gap-ms 200 --prepare-next-frame --gpu-accounting)
+"$python_bin" experiment/benchmark_apple_loopback.py "${common[@]}" \
+    --root "$BASELINE" --output query-control.json
+"$python_bin" experiment/benchmark_apple_loopback.py "${common[@]}" \
+    --reference query-control.json --output query-trial.json
+"$python_bin" experiment/compare_apple_prefill.py query-control.json query-trial.json
+```
+
+Compare the paired changes at each length. Repeat with the trial running first, use fresh output names and pass the control file first to the comparator in both cases. Report the active median and p95 alongside the fraction of frames below 200 ms and the GPU activity in each run.
+
 ### Measuring preparation by active row count
 
 Each entry in `summary.prefill_by_rows` groups requests by the number of new rows on arrival. Its `preparation` field summarizes only requests that reused prepared history. It reports the number of prepared slides, the range of history rows, timing in milliseconds and the count where preparation took longer than that request’s actual client delay (`over_gap`). It is `null` when no request in the group reused preparation. The worker can finish during JPEG encoding, so use `queue` to measure how long the request actually waited.

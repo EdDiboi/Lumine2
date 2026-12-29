@@ -73,11 +73,7 @@ def prepare_qk(attn, qg, k, positions):
 # Use 48-row tiles for both projections on partial panels.
 # One K threadgroup owns a complete 256-channel head. Publish
 # the rounded projection in shared memory for the original RMS reduction.
-_joint = mx.fast.metal_kernel(
-    name="prefill_joint_rotary", header=_header,
-    input_names=["x", "src", "qw", "kw", "vw", "w", "positions", "freq", "selector"],
-    output_names=["y", "key", "value"],
-    source="""
+_joint_start = """
     uint group = threadgroup_position_in_grid.x;
     constexpr uint stride = 5, rows = PARTIAL ? 48 : 32;
     constexpr uint groups = PARTIAL ? 8 : 4, tiles = PARTIAL ? 19 : 28;
@@ -85,11 +81,8 @@ _joint = mx.fast.metal_kernel(
     threadgroup bfloat shared[rows*256];
     if (group % stride != stride - 1) {
         uint query_index = group - kv;
-        constexpr uint TM = PARTIAL ? 3 : 4, N = 8192, K = 4096;
-        auto w = qw;
-#define JOINT_QUERY
-    """ + _linear_source + """
-#undef JOINT_QUERY
+"""
+_joint_end = """
         return;
     }
     """ + _layout + """
@@ -143,12 +136,91 @@ _joint = mx.fast.metal_kernel(
         device bfloat* out = key + (head*len + t)*256;
     """ + _rotary + """
     }
-    """,
+    """
+
+_joint = mx.fast.metal_kernel(
+    name="prefill_joint_rotary", header=_header,
+    input_names=["x", "src", "qw", "kw", "vw", "w", "positions", "freq", "selector"],
+    output_names=["y", "key", "value"],
+    source=_joint_start + """
+        constexpr uint TM = PARTIAL ? 3 : 4, N = 8192, K = 4096;
+        auto w = qw;
+#define JOINT_QUERY
+    """ + _linear_source + """
+#undef JOINT_QUERY
+    """ + _joint_end,
+)
+
+# One group owns 32 tokens of one Q or gate head. Four SIMD groups
+# each multiply 64 weight rows. Q uses one continuous FP32 sum. Share
+# its rounded values within the group for the same normalization as K.
+_joint_mixed = mx.fast.metal_kernel(
+    name="prefill_joint_qk_rotary", header=_header,
+    input_names=["x", "src", "qw", "kw", "vw", "w", "qn", "positions", "freq", "selector"],
+    output_names=["y", "key", "value", "query"],
+    source=_joint_start + """
+        using namespace mpp::tensor_ops;
+        constexpr auto desc = matmul2d_descriptor(
+            32, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, metal::execution_simdgroup> op;
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint len = src_shape[1];
+        uint tile = query_index % tiles;
+        uint block = query_index / tiles;
+        uint head = block / 2;
+        bool gate = block & 1u;
+        // Each 64-row panel holds four consecutive 16-row fragments per K tile.
+        uint first = (tile/2)*256*4 + (tile%2)*2;
+        auto matrix = (device bfloat*)qw + (block*256 + sg*64)*4096;
+        auto a = op.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
+        auto b = tensor(matrix, extents<int,32,64>(), array<int,2>{1,4096});
+        auto acc = op.get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,float>();
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc.get_capacity(); ++i) acc[i] = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint k=0; k<4096; k+=32) {
+            #pragma clang loop unroll(full)
+            for (ushort i=0; i<a.get_capacity(); i+=8) {
+                auto loc = a.get_multidimensional_index(i);
+                uint slot = first + (k+loc[0])/16*4 + loc[1]/16;
+                BF v = ((const device BF*)x)[slot*32 + lane];
+                #pragma clang loop unroll(full)
+                for (ushort j=0; j<8; ++j) a[i+j] = v[j];
+            }
+            auto weights = tensor(matrix+k, extents<int,32,64>(), array<int,2>{1,4096});
+            op.run(a, weights, acc);
+        }
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc.get_capacity(); i+=4) {
+            auto loc = acc.get_multidimensional_index(i);
+            uint yr = loc[1], ch = sg*64 + loc[0];
+            uint t = tile*rows + yr;
+            bfloat4 v;
+            #pragma clang loop unroll(full)
+            for (ushort j=0; j<4; ++j) v[j] = bfloat(acc[i+j]);
+            if (!gate) *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
+            if (t<len) *(device bfloat4*)(y + t*8192 + block*256 + ch) = v;
+        }
+        if (gate) return;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint d = lane*4;
+        #pragma clang loop unroll(disable)
+        for (uint yr=sg; yr<rows; yr+=groups) {
+            uint t = tile*rows + yr;
+            if (t>=len) break;
+            const threadgroup bfloat* x = shared + yr*256;
+            device bfloat* out = query + (head*len + t)*256;
+            const device bfloat* w = qn;
+    """ + _rotary + """
+        }
+    """ + _joint_end,
 )
 
 
 def joint_qkv(attn, packed, x, positions):
-    """Project one full image panel and normalize K in the same dispatch."""
+    """Project one image panel, folding in K normalization and, for 895 or 896 rows, Q."""
     n = x.shape[1]
     shape = (19, 256, 3, 32, 8) if n > 896 else (14, 256, 4, 32, 8)
     if (not 895 <= n <= 912 or packed.shape != shape or packed.dtype != mx.bfloat16
@@ -156,13 +228,19 @@ def joint_qkv(attn, packed, x, positions):
         raise ValueError("Joint attention requires a BF16 image panel and matching rotary positions")
     rot = attn.rotary_emb
     args = [positions, rot.inv_freq, rot.position_selector]
-    tiles, threads = (19, 256) if n > 896 else (28, 128)
+    inputs = [packed, x, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight]
+    shapes = [(1, n, 8192), (1, 4, n, 256), (1, 4, n, 256)]
+    if n <= 896:
+        qg, k, v, q = _joint_mixed(
+            inputs=[*inputs, attn.q_norm.weight, *args], template=[("PARTIAL", False)],
+            grid=(28 * 8 * 5 * 128, 1, 1), threadgroup=(128, 1, 1),
+            output_shapes=[*shapes, (1, 16, n, 256)], output_dtypes=[mx.bfloat16] * 4,
+        )
+        return qg, q, k, v
     qg, k, v = _joint(
-        inputs=[packed, x, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight, *args],
-        template=[("PARTIAL", n > 896)],
-        grid=(tiles * 8 * 5 * threads, 1, 1), threadgroup=(threads, 1, 1),
-        output_shapes=[(1, n, 8192), (1, 4, n, 256), (1, 4, n, 256)],
-        output_dtypes=[mx.bfloat16] * 3,
+        inputs=[*inputs, *args], template=[("PARTIAL", True)],
+        grid=(19 * 8 * 5 * 256, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=shapes, output_dtypes=[mx.bfloat16] * 3,
     )
     q = _kernel(
         inputs=[qg, attn.q_norm.weight, *args], template=[("HEADS", 16), ("PITCH", 512)],
