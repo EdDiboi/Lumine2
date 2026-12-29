@@ -151,6 +151,27 @@ class CachedSDPATests(unittest.TestCase):
                     q = self.normal(rows, 16, 512)[..., ::2]
                     self.check(q, k, v, "prefill" if rows >= 512 else "draft")
 
+    def test_rollback_with_independent_key_and_value_layouts(self):
+        mx = self.mx
+        rows, end, capacity = 895, 3095, 3328
+        q = self.normal(rows, 16, 512)[..., ::2]
+        keys, values = self.normal(capacity), self.normal(capacity)
+        values[:, :, end:, :] = mx.array(float("nan"), mx.bfloat16)
+
+        def layout(a, interleaved):
+            if interleaved:
+                return mx.contiguous(a.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+            return mx.contiguous(a)
+
+        # Either cache can make MLX zero-fill the unused part of the last
+        # tile. Keep the same logical inputs and vary the two strides alone.
+        for key_view in (False, True):
+            for value_view in (False, True):
+                with self.subTest(key_view=key_view, value_view=value_view):
+                    self.cache.state = layout(keys, key_view), layout(values, value_view)
+                    self.cache.trim(capacity - end)
+                    self.check(q, *self.cache.state, "prefill")
+
     def test_rollbacks_match_mlx_masked_tile_boundaries(self):
         # A zero probability times a nonfinite backed value can be NaN.
         # Compare the raw bits to MLX, including its exact masked tile span.

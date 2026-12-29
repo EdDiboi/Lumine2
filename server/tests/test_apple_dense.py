@@ -154,6 +154,41 @@ class DensePrefillTests(unittest.TestCase):
                     np.testing.assert_array_equal(np.asarray(actual.view(mx.uint16)),
                                                   np.broadcast_to(expected, src.shape))
 
+    def test_gate_lookup_uses_rounded_bf16_words(self):
+        import mlx.core as mx
+        import numpy as np
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash.apple_dense import _gate_pipeline
+
+        # Ones in the input panel turn each dot product into a sum. The last
+        # fragment makes two BF16 ties. The other two sums are outside the
+        # finite nonzero range of FP16. Every four-channel vector repeats.
+        panel = mx.ones((14, 256, 4, 32, 8), dtype=mx.bfloat16)
+        gate = np.zeros((4, 4096), dtype=np.float32)
+        gate[:, 0] = [1, 1, 2**20, -(2**-32)]
+        gate[0, 4080] = 2**-8
+        gate[1, 4095] = 3 * 2**-8
+        gate = mx.tile(mx.array(gate, dtype=mx.bfloat16), (3072, 1))
+        up = mx.zeros((12288, 4096), dtype=mx.bfloat16)
+        up[:, 4095] = 1
+
+        # A reversible table and a unit up projection expose the address
+        # used by the kernel, even where a SiLU table would round to zero.
+        table = mx.array(np.arange(65536, dtype=np.uint16) ^ 0x8041).view(mx.bfloat16)
+        indices = np.array([0x3F80, 0x3F82, 0x4980, 0xAF80], dtype=np.uint16)
+        expected = mx.array(np.tile(indices ^ 0x8041, 2))
+        for threads in (64, 256):
+            with self.subTest(threads=threads):
+                actual = _gate_pipeline(
+                    inputs=[panel, gate, up, table], template=[("TM", 2), ("TILES", 14)],
+                    grid=(14 * 768 * 32, 1, 1), threadgroup=(threads, 1, 1),
+                    output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
+                )[0]
+                self.assertTrue(mx.all(actual.view(mx.uint16) == expected).item())
+
     def test_mlp_matches_native(self):
         import mlx.core as mx
         import mlx.nn as nn
