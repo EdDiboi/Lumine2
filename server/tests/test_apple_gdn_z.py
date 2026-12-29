@@ -116,6 +116,75 @@ class PairedZTests(unittest.TestCase):
                 self.assertEqual(set(p.parameters()), {"weight"})
                 self.assertEqual(set(p.state), {"weight"})
 
+    def test_split_update_sparse(self):
+        import mlx.core as mx
+        import numpy as np
+
+        if (mx.default_device() != mx.gpu or not mx.metal.is_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"
+                or not mx.metal.is_nax_available()):
+            self.skipTest("requires the M5 matrix layout")
+        from sash.apple_gdn import _cached_z_kernel
+
+        half = mx.bfloat16
+        panel = mx.zeros((14, 256, 4, 32, 8), dtype=half)
+        weight = mx.zeros((4096, 4096), dtype=half)
+        left = mx.full((1, 16, 128, 128), 3.0, dtype=mx.float32)
+        initial = np.zeros((1, 32, 128, 128), dtype=np.float32)
+        initial[0, 16, 0, [0, 32]] = 1
+        initial[0, 31, 127, [0, 32]] = 2
+        # The first reduction combines channels 0 and 8 before 16.
+        # FP32 rounds 2**24 + 1 back to 2**24 before cancellation.
+        initial[0, 20, 14, [0, 8, 16, 32]] = [2**24, 1, -(2**24), 1]
+
+        for rows in (895, 896):
+            with self.subTest(rows=rows):
+                key = np.zeros((1, rows, 8, 128), dtype=np.float32)
+                for head in (0, 7):
+                    key[0, :, head, [0, 32]] = 1
+                query = key.copy()
+                query[0, :, 2, [0, 8, 16, 32]] = 1
+                values = np.zeros((1, rows, 16, 128), dtype=np.float32)
+                decay = np.ones((1, rows, 32), dtype=np.float32)
+                beta = np.zeros_like(decay)
+                # At t=0, the two unit keys give a dot of 2 and delta of -2.
+                beta[0, 0, 16] = 1
+                decay[0, -2, 17] = 0
+                beta[0, -2, 17] = 0.25
+                values[0, -2, 1, 7] = 4
+                decay[0, -1, 17] = 0.5
+                decay[0, -1, 31] = 0
+                beta[0, -1, 31] = 0.25
+                values[0, -1, 15, 127] = -6
+
+                expected = np.zeros_like(values)
+                expected[0, :, 0, 0] = -2
+                expected[0, :, 4, 14] = 1
+                expected[0, -2:, 1, 7] = [2, 1]
+                expected[0, :-1, 15, 127] = 4
+                expected[0, -1, 15, 127] = -3
+                final = initial.copy()
+                final[:, :16] = 3
+                final[0, 16, 0, [0, 32]] = -1
+                final[0, 17, 7, [0, 32]] = 0.5
+                final[0, 31, 127, [0, 32]] = -1.5
+
+                raw = mx.zeros((1, rows, 4096), dtype=half)
+                output, state, _, _ = _cached_z_kernel()(
+                    inputs=[panel, weight, mx.array(query, dtype=half), mx.array(key, dtype=half),
+                            mx.array(values, dtype=half), mx.array(decay), mx.array(beta, dtype=half),
+                            mx.array(initial), left, raw, raw],
+                    template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2), ("PANEL", True),
+                              ("ROW_TILES", 28)],
+                    grid=((64 + 28 * 16 + 64) * 128, 1, 1), threadgroup=(128, 1, 1),
+                    output_shapes=[values.shape, final.shape, raw.shape, (1, 3, 8192)],
+                    output_dtypes=[half, mx.float32, half, half],
+                )
+                mx.eval(output, state)
+                np.testing.assert_array_equal(np.asarray(output.view(mx.uint16)),
+                                              expected.view(np.uint32) >> 16)
+                np.testing.assert_array_equal(np.asarray(state.view(mx.uint32)), final.view(np.uint32))
+
     def test_split_update_bitwise(self):
         self._check_split_update(False)
 
