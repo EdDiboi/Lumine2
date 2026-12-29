@@ -142,13 +142,16 @@ class DenseMergeTests(unittest.TestCase):
             self.assertEqual(cache.offset, offset + n)
             sdpa.assert_called_once()
             q, k, v = sdpa.call_args.args
-            return sdpa.call_args.kwargs["qg"], q, k, v, out
+            qg = sdpa.call_args.kwargs["qg"]
+            self.assertEqual(qg.shape, (1, n, 8192))
+            return qg, q, k, v, out
 
-        for n, offset in ((895, 0), (896, 0), (895, 2193), (896, 2199), (897, 2199), (902, 1297), (912, 1297), (913, 1297)):
+        for n, offset in ((894, 2193), (895, 0), (896, 0), (895, 2193), (896, 1152),
+                          (896, 2199), (897, 2199), (902, 1297), (912, 1297), (913, 1297)):
             with self.subTest(rows=n, prefix=offset):
                 prefix = tuple(mx.random.normal((1, 4, offset, 256), dtype=mx.bfloat16)
                                for _ in range(2)) if offset else None
-                step = 2 if n == 895 else 1
+                step = 2 if n == 895 or (n, offset) == (896, 1152) else 1
                 x = mx.random.normal((1, n * step, 4096), dtype=mx.bfloat16)[:, ::step]
                 # Reuse the normalized panel on the cached path, pack inside attention otherwise.
                 x, panel = apple_dense.dense_input(layer, x) if offset else (x, None)
@@ -255,7 +258,9 @@ class DenseMergeTests(unittest.TestCase):
             self.assertEqual(cache[1].offset, offset + rows)
             return hidden, *cache[0].state, *cache[1].state, *cache[2].state
 
-        for rows, offset in ((896, 1152), (897, 1152), (902, 1297), (912, 2199), (913, 2199)):
+        # With the same 895 new rows, one more prefix token selects long attention.
+        for rows, offset in ((895, 1152), (895, 1153), (895, 2193), (896, 1152),
+                             (897, 1152), (902, 1297), (912, 2199), (913, 2199)):
             with self.subTest(rows=rows, prefix=offset):
                 prefix = tuple(mx.random.normal((1, 4, offset, 256), dtype=mx.bfloat16) for _ in range(2))
                 x = mx.random.normal((1, rows, 4096), dtype=mx.bfloat16)
@@ -272,8 +277,12 @@ class DenseMergeTests(unittest.TestCase):
                 eligible = rows <= 912
                 self.assertEqual(split.call_count, 2 if eligible else 0)
                 self.assertEqual(joint.call_count, int(eligible))
-                sdpa.assert_called_once()
-                self.assertEqual(sdpa.call_args.kwargs["panel"], eligible)
+                if rows + offset >= 2048:
+                    sdpa.assert_called_once()
+                    self.assertEqual(sdpa.call_args.args[3], rows + offset)
+                    self.assertEqual(sdpa.call_args.kwargs["panel"], eligible)
+                else:
+                    sdpa.assert_not_called()
                 labels = ("hidden", "conv", "state", "K", "V", "next conv", "next state")
                 for name, got, ref in zip(labels, actual, expected, strict=True):
                     self.assertEqual(got.shape, ref.shape, name)
