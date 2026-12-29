@@ -219,8 +219,11 @@ _gate = mx.fast.metal_kernel(
 
 # Split a 64-row panel into two 32-row multiplies. Partial windows use
 # 19 or 38 tiles of 48 rows, keeping the same order along K.
+# On the 32-row path, all groups read 512 depth elements between
+# rendezvous. The barrier only coordinates progress within a threadgroup.
+# Each lane retains its own accumulators and reads immutable inputs.
 _gate_pipeline = mx.fast.metal_kernel(
-    name="prefill_panel_dense_gate_pipeline",
+    name="prefill_panel_gate_sync_512",
     input_names=["x", "gate", "up", "lut"], output_names=["y"],
     header=_header + """
 // Keep the next K slice ready while multiplying the current slice.
@@ -283,6 +286,10 @@ struct GateSlice {
     #pragma clang loop unroll(disable)
     for (uint k = 16; k < 4096; k += 16) {
         Slice next;
+        if constexpr (TM == 2 && TILES == 14) {
+            if ((k & 511u) == 0u)
+                threadgroup_barrier(mem_flags::mem_none);
+        }
         next.read(a, left, right, k);
         current.multiply(total);
         current = next;

@@ -98,6 +98,29 @@ GPU execution may already overlap the original CPU work. These measurements cann
 
 Run `python -m unittest tests.test_apple_prepared tests.test_apple_arrival` from `server` in the Mac environment to check publication order, cache isolation and fallback. The cache checks use MLX and mlx-vlm with small placeholder arrays.
 
+### Experimental panel replay
+
+The graph planning measurements above isolate the planning change. This branch also tests two GPU changes on top of that work.
+
+* For 895 and 896 rows, the joint attention projection uses eight SIMD groups per threadgroup. Each computes 32 channels. The query stays in shared memory after BF16 rounding for normalization and rotary embedding. The separate query path remains in use for the final layer, where evaluation may only need the key and value cache.
+* The 32-row gate and up projection synchronizes the SIMD groups within a threadgroup every 512 input channels. The barrier has no memory fence. Each lane retains its original FP32 accumulators, then rounds both projections to BF16 before the activation lookup and multiplication.
+
+The numerical comparison rebuilt both histories independently. It used two recorded image pairs, all 32 language layers and the original BF16 weights. Each count is the number of values checked against the reference. The saved score column is a subset of the verifier column.
+
+| Active rows | Prepared history | Prefill | Verifier | Saved scores |
+| ---: | ---: | ---: | ---: | ---: |
+| 895 | 162,873,344 | 195,551,168 | 129,472,543 | 6,175 |
+| 896 | 163,590,144 | 195,780,608 | 130,408,806 | 8,550 |
+
+All 977,676,613 values matched bit for bit in the combined experiment. The implementation here simplifies the group indices for the fixed 256-thread launch. The projection and cache tests cover both full and partial panels. These checks cover the tested inputs only. Timing a complete sequence on an idle device is still necessary to measure any latency change.
+
+Run the device checks on a supported M5 Mac from the server directory.
+
+```sh
+python -m unittest tests.test_apple_dense_merge.DenseMergeTests.test_joint_qkv_matches_separate_causal_prefill \
+    tests.test_apple_dense_merge.DenseMergeTests.test_preparation_hidden_and_cache_bits
+```
+
 ### Reproduce the local service test
 
 Set `BASELINE`, `MODEL` and `FRAMES` to a baseline checkout, a local checkpoint and a directory of numbered 1280 × 720 PNGs. The default segment runs from `085.png` through `110.png`. This test uses an ephemeral loopback service with the normal client. Run from the optimized checkout and use new output filenames for each comparison.
