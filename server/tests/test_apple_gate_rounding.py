@@ -1,0 +1,136 @@
+"""Check both 895/896-row dense gate schedules on M5 using generated BF16 inputs."""
+import importlib.util
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+
+def _bf16(values):
+    """Round finite FP32 to BF16. All nonzero products in this test are normal."""
+    bits = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def _float(words):
+    return (np.asarray(words, dtype=np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def _case():
+    row = np.arange(896)
+    # Exercise each pair once per residue. Vary the active positions through
+    # both halves, leaving 0 for the leading term and 1 for the row tag.
+    pair = np.arange(128)
+    low = 32 * pair + (pair + 2) % 16
+    high = 32 * pair + 16 + 2 * (pair % 8)
+    # Distinguish K slices even if a wrong load selects the same offset.
+    factor = np.ldexp(1.0 - 2 * (pair // 64), pair % 64 - 32).astype(np.float32)
+    k = row % 128
+    residue = np.array([1, -1, 0, 3, -3, 2, -2])[row // 128]
+    x = np.zeros((896, 4096), dtype=np.float32)
+    x[:, 0] = 1
+    x[row, low[k]] = factor[k] * 2**-12
+    x[row, high[k]] = factor[k]
+    x[row, high[k] + 1] = residue * factor[k] * 2**-12
+    # Distinct signed row tags and distinct per-group scales exercise up and padding.
+    x[:, 1] = np.ldexp((1 - 2 * (row % 2)) * (1 + row % 128 / 128), row // 128 - 3)
+    group = np.arange(382)
+    scale = np.ldexp(1 + group % 128 / 128, group // 128 - 1).astype(np.float32)
+    channel = np.arange(32)
+    base = ((channel % 2) * 0x8000 + (119 + channel // 2) * 128).astype(np.uint16)
+    w = np.zeros((32, 4096), dtype=np.float32)
+    w[:, 0] = _float(base)
+    for column, shift in ((low, 12), (high, 8), (high + 1, 13)):
+        w[:, column] = w[:, :1] * 2.0**-shift / factor
+    # In units of the leading power of two, the first K16 adds half an FP32
+    # ulp and ties down. The next adds 2**-8 + residue * 2**-25. Only +3
+    # rounds above the BF16 midpoint. A joined K32 also crosses for +1 and +2.
+    gate = base[None, :] + (residue[:, None] == 3).astype(np.uint16)
+    return x, _bf16(w), gate, scale
+
+
+def _projection(w, scale, up):
+    weights = np.zeros((384, 32, 4096), dtype=np.uint16)
+    if up:
+        weights[0, :, 0] = 0x3F80
+        weights[1] = w
+        weights[2:, :, 1] = _bf16(scale)[:, None]
+    else:
+        weights[0] = w
+        weights[2:] = w
+        weights[1, :, 0] = 0x3F80
+    return weights.reshape(12288, 4096)
+
+
+def _expected(gate, tags, scale, lut):
+    """Return one packed 64-row tile of BF16 words, including padding."""
+    activated = _float(lut[gate])
+    # BF16 times BF16 fits in FP32 exactly. Round at both production boundaries.
+    up = _float(_bf16(tags[:, None] * scale[None, :]))
+    expected = np.empty((64, 384, 32), dtype=np.uint16)
+    expected[:, 0] = lut[gate]                                  # gate witness
+    expected[:, 1] = _bf16(_float(lut[0x3F80]) * _float(gate))   # up witness
+    expected[:, 2:] = _bf16(activated[:, None, :] * up[:, :, None])
+    panel = expected.reshape(4, 2, 2, 4, 768, 2, 2, 4)
+    return panel.transpose(4, 0, 2, 5, 3, 6, 1, 7).reshape(768, 4, 32, 8)
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
+class DenseGateRoundingTests(unittest.TestCase):
+    def test_pair_boundaries_before_down(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash import apple_dense
+        from sash.apple_gdn import silu_table
+
+        x, w, gate, scale = _case()
+
+        def linear(weight):
+            layer = nn.Linear(1, 1, bias=False)
+            layer.weight = weight
+            return layer
+
+        def projection(up):
+            words = mx.array(_projection(w, scale, up), dtype=mx.uint16)
+            return linear(words.view(mx.bfloat16))
+
+        mlp = SimpleNamespace(gate_proj=projection(False), up_proj=projection(True))
+        # Shape and dtype are validated by dense_mlp. The patched down call only
+        # exposes the packed gate, so this transpose never needs materialization.
+        mlp.down_proj = linear(mlp.up_proj.weight.T)
+        identity = mx.array(np.arange(65536, dtype=np.uint16), dtype=mx.uint16).view(mx.bfloat16)
+        silu = silu_table()
+        self.assertEqual(silu.shape, (65536,))
+        self.assertEqual(silu.dtype, mx.bfloat16)
+        active = np.unique(gate)
+        self.assertEqual(active.size, 64)
+        reference = nn.silu(mx.array(active, dtype=mx.uint16).view(mx.bfloat16))
+        np.testing.assert_array_equal(np.asarray(silu.view(mx.uint16))[active],
+                                      np.asarray(reference.view(mx.uint16)))
+        for rows in (895, 896):
+            src = mx.array(x[None, :rows], dtype=mx.bfloat16)
+            for wide in (False, True):
+                for kind, lut in (("identity", identity), ("silu", silu)):
+                    with self.subTest(rows=rows, wide=wide, kind=kind):
+                        schedule = apple_dense.PanelSchedule()
+                        schedule.wide = wide
+                        with schedule.measure(rows), patch.object(
+                                apple_dense, "_linear_output", side_effect=lambda panel, *_: panel) as down:
+                            result = apple_dense.dense_mlp(mlp, src, lut, src)
+                            self.assertIsNotNone(result)
+                            mx.eval(result)
+                        down.assert_called_once()
+                        self.assertEqual(down.call_args.args[3], 256 if wide else 64)
+                        self.assertEqual(result.shape, (14, 768, 4, 32, 8))
+                        self.assertEqual(result.dtype, mx.bfloat16)
+                        words = np.asarray(lut.view(mx.uint16))
+                        output = np.asarray(result.view(mx.uint16))
+                        for tile in range(14):
+                            index = np.minimum(tile * 64 + np.arange(64), rows - 1)
+                            expected = _expected(gate[index], x[index, 1], scale, words)
+                            np.testing.assert_array_equal(output[tile], expected, err_msg=f"tile {tile}")
