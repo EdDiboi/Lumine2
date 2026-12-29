@@ -199,6 +199,43 @@ class DensePrefillTests(unittest.TestCase):
                 self.assertEqual(actual.dtype, mx.bfloat16)
                 np.testing.assert_array_equal(np.asarray(actual.view(mx.uint16)), bits[None, :rows])
 
+    def test_down_pipeline_channel_order(self):
+        import mlx.core as mx
+        import numpy as np
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash import apple_dense
+
+        # Pick one distinct input per output in each partial sum. Each
+        # partition uses a permutation so every input channel contributes.
+        columns = np.arange(4096)
+        picks = (columns, 4095 - columns, (37 * columns + 13) % 4096)
+        weights = np.zeros((4096, 12288), dtype=np.uint16)
+        for part, (indices, word) in enumerate(zip(picks, (0x3F80, 0x4080, 0x4180))):
+            weights[columns, part * 4096 + indices] = word
+        weights = mx.array(weights).view(mx.bfloat16)
+
+        # Each input is -1, 0 or 1. Weights 1, 4 and 16 keep all sums
+        # exact in BF16 and distinguish the three contributions.
+        rng = np.random.default_rng(843)
+        data = rng.integers(-1, 2, (3, 896, 4096), dtype=np.int8)
+        expected = np.full((896, 4096), 32, dtype=np.int8)
+        for part, indices in enumerate(picks):
+            expected += data[part][:, indices] * (4**part)
+
+        for rows, threads in ((895, 64), (896, 256)):
+            with self.subTest(rows=rows, threads=threads):
+                panels = [apple_dense._pack_input(mx.array(x[None, :rows], dtype=mx.bfloat16), 14)
+                          for x in data]
+                packed = mx.concatenate(panels, axis=1)
+                src = mx.full((1, rows, 4096), 32, dtype=mx.bfloat16)
+                actual = apple_dense._linear_output(packed, weights, src, threads)
+                self.assertEqual(actual.dtype, mx.bfloat16)
+                np.testing.assert_array_equal(np.asarray(actual.astype(mx.float32)),
+                                              expected[None, :rows])
+
     def test_gate_lookup_uses_rounded_bf16_words(self):
         import mlx.core as mx
         import numpy as np
