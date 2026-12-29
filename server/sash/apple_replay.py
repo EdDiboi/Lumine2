@@ -133,6 +133,7 @@ class ImageRows:
     panel: mx.array | None = field(init=False, default=None)
     normalized: mx.array | None = field(init=False, default=None)
     front: list[mx.array] | None = field(init=False, default=None)
+    planned: tuple | None = field(init=False, default=None)
 
     def begin(self, layer, h):
         if self.normalized is not None:
@@ -226,6 +227,103 @@ def plan_image(model, embeddings, observation, offset):
     finally:
         _wide_panels.reset(token)
     return image
+
+
+def _plan_inputs(model, h, positions, cache, image, lut):
+    refs = [model, h, positions, cache, image.current, image.current.features, image.current.projected,
+            image.front, image.normalized, image.panel, image.weights, lut]
+    offsets = [image.offset]
+    for layer, entry in zip(model.execution_layers, cache, strict=True):
+        mlp = layer.mlp
+        refs.extend((layer, entry, layer.input_layernorm.weight, layer.post_attention_layernorm.weight,
+                     mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight))
+        if layer.is_linear:
+            gdn = layer.linear_attn
+            if entry[0] is None or entry[1] is None or gdn.training:
+                return None
+            refs.extend((entry[0], entry[1], gdn.in_proj_qkv.weight, gdn.in_proj_z.weight,
+                         gdn.in_proj_b.weight, gdn.in_proj_a.weight, gdn.A_log, gdn.dt_bias,
+                         gdn.conv1d.weight, gdn.norm.weight, gdn.out_proj.weight,
+                         vars(gdn.in_proj_qkv).get("_mixed_prefill_tiles"),
+                         vars(gdn.in_proj_z).get("_mixed_prefill_tiles")))
+        else:
+            attn = layer.self_attn
+            if (entry.keys is None or entry.values is None or entry.offset <= 0
+                    or entry.keys.shape[2] < entry.offset + h.shape[1]
+                    or entry.keys.shape != entry.values.shape
+                    or entry.keys.dtype != mx.bfloat16 or entry.values.dtype != mx.bfloat16):
+                return None
+            refs.extend((entry.keys, entry.values, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight,
+                         attn.q_norm.weight, attn.k_norm.weight, attn.o_proj.weight, attn.rotary_emb.inv_freq,
+                         attn.rotary_emb.position_selector))
+            offsets.extend((entry.offset, attn.scale))
+    return tuple(refs), tuple(offsets)
+
+
+def plan_history(model, h, positions, cache, image):
+    """Leave the live cache, observation and GPU untouched until the vision fence."""
+    from copy import copy
+    from sash.apple_dense import _wide_panels
+    from sash.apple_gdn import silu_table
+
+    if (image.planned is not None or image.front is None or image.current is None
+            or image.previous is not None or image.left is not None or image.current.projected is not None
+            or h.shape not in ((1, 895, 4096), (1, 896, 4096)) or h.dtype != mx.bfloat16
+            or positions.shape != (3, 1, h.shape[1]) or positions.dtype != mx.int32):
+        return
+    lut = silu_table()
+    inputs = _plan_inputs(model, h, positions, cache, image, lut)
+    if inputs is None:
+        return
+    private = []
+    for entry in cache:
+        if type(entry) is ArraysCache:
+            branch = ArraysCache.from_state(list(entry.state), entry.meta_state)
+        else:
+            # Full slices have distinct assignment handles and retain the original inputs.
+            branch = KVCache()
+            branch.offset = entry.offset
+            branch.keys, branch.values = entry.keys[:], entry.values[:]
+            if branch.keys is entry.keys or branch.values is entry.values:
+                return
+        private.append(branch)
+    rows = copy(image)
+    rows.current = copy(image.current)
+    submits = []
+    token = _wide_panels.set(False)
+    try:
+        _forward(model, h, mx.contiguous(positions[..., :h.shape[1]]), private, lut=lut,
+                 image=rows, submissions=submits)
+    finally:
+        _wide_panels.reset(token)
+    if rows.front is None and rows.current is not None and rows.current.projected is not None and len(submits) == 4:
+        image.planned = inputs, private, submits, rows.current.projected
+
+
+def submit_history(model, h, positions, cache, image):
+    from sash.apple_dense import _wide_panels
+    from sash.apple_gdn import silu_table
+
+    (refs, offsets), private, submits, projected = image.planned
+    image.planned = None
+    ready = (image.current is not None and not _wide_panels.get() and _supported(model, cache))
+    now = _plan_inputs(model, h, positions, cache, image, silu_table()) if ready else None
+    image.front = image.normalized = image.panel = None
+    if (now is None or now[1] != offsets or len(refs) != len(now[0])
+            or any(a is not b for a, b in zip(refs, now[0], strict=True))):
+        return False
+    qwen._set_qwen3_5_decode_left_padding(cache, model.execution_layers, None)
+    for entry, updated in zip(cache, private, strict=True):
+        if type(entry) is ArraysCache:
+            entry[0], entry[1] = updated[0], updated[1]
+            entry.advance(h.shape[1])
+            qwen._qwen3_5_advance_lengths_info(entry, h.shape[1])
+        else:
+            entry.keys, entry.values, entry.offset = updated.keys, updated.values, updated.offset
+    image.current.projected = projected
+    for hidden in submits:
+        mx.async_eval(hidden)
+    return True
 
 
 def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
@@ -391,7 +489,7 @@ def _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, dense,
 
 
 def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout=None,
-             image=None, draft=None, compact=False):
+             image=None, draft=None, compact=False, submissions=None):
     if compact:
         from sash import apple_compact as draft
 
@@ -458,7 +556,10 @@ def _forward(model, h, positions, cache, *, record=None, lut=None, merged_layout
         else:
             h = layer(h, mask=mask, cache=entry, position_ids=positions)
         if i % 8 == 2 or compact:
-            mx.async_eval(h)
+            if submissions is None:
+                mx.async_eval(h)
+            else:
+                submissions.append(h)
     return model.norm(h)
 
 

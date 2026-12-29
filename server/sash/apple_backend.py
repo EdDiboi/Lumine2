@@ -585,6 +585,12 @@ class AppleBackend:
             text = self.lm.model.embed_tokens(ids[:, :stop])
             if text.shape == (1, stop, 4096) and text.dtype == self.mx.bfloat16:
                 merge, embeddings = True, text
+        if (not need_hidden and image is not None and getattr(image, "planned", None) is not None
+                and start == 0 and stop in (895, 896) and self.prefill_chunk == 1024 and layout == "bf16"
+                and embeddings is not None and embeddings.shape == (1, stop, 4096)
+                and self._replay.submit_history(self.lm.model, embeddings, positions, cache, image)):
+            self.mx.eval([], [entry.state for entry in cache])
+            return None
         step = stop if merge else self.prefill_chunk
         for left in range(start, stop, step):
             right = min(left + step, stop)
@@ -1164,6 +1170,8 @@ class AppleBackend:
         before, after = arrival.text
         embeddings = self.mx.concatenate([before, observations[1].features[None], after], axis=1)
         image = self._replay.plan_image(self.lm.model, embeddings, observations[1], arrival.offset)
+        if image is not None and hasattr(self._replay, "plan_history"):
+            self._replay.plan_history(self.lm.model, embeddings, arrival.positions, prepared.prefix.cache, image)
         return None if image is None else (embeddings, image)
 
     def _prepare_turn(self, token_ids, serials, starts, ids, observations, action_only, *, retain=False, plan=None):

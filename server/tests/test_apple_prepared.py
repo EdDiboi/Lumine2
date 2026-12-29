@@ -274,6 +274,60 @@ class PreparedPrefixTests(unittest.TestCase):
                     b.generate("x", frame, 32, action_only=change != "adaptive")
                 self.assertIsNone(b._prepared)
 
+    def test_arrival_graph_publishes_after_vision_or_retries_with_current_inputs(self):
+        from contextlib import nullcontext
+
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                b = self.backend()
+                b._slide_layout = "bf16"
+                b.prepare_next_frame("x")
+                prefix, arrival = b._prepared.prefix, b._prepared.arrival
+                frame = _frame(3)
+                b._panel_schedule = SimpleNamespace(wide=False, measure=lambda n: nullcontext())
+                image = SimpleNamespace(front=(object(), object(), object()), planned=None)
+                events = []
+
+                def plan(model, embeddings, positions, cache, rows):
+                    self.assertIs(model, b.lm.model)
+                    self.assertIs(cache, prefix.cache)
+                    self.assertIs(positions, arrival.positions)
+                    self.assertIs(rows, image)
+                    image.planned = embeddings
+                    events.append("plan")
+
+                def apply(model, embeddings, positions, cache, rows):
+                    self.assertIs(model, b.lm.model)
+                    self.assertIs(cache, prefix.cache)
+                    self.assertIs(positions, arrival.positions)
+                    self.assertIs(rows, image)
+                    self.assertIs(embeddings, image.planned)
+                    image.planned = None
+                    events.append("publish")
+                    return accepted
+
+                def fence(*args):
+                    events.append("vision" if args[0] is frame.features else "cache")
+
+                original_call = _RecordingModel.__call__
+
+                def ordinary(model, *args, **kwargs):
+                    events.append("retry")
+                    return original_call(model, *args, **kwargs)
+
+                b._replay.plan_image = lambda *args: image
+                b._replay.plan_history = plan
+                b._replay.submit_history = apply
+                b.mx.eval = fence
+                b.mx.async_eval = lambda *args: events.append("submit")
+                with patch.dict("sys.modules", {"sash.apple_dense": SimpleNamespace(PanelSchedule=object)}), \
+                     patch.object(_RecordingModel, "__call__", ordinary):
+                    b.generate("x", frame, 32)
+                self.assertEqual(events, ["plan", "vision", "submit", "publish"]
+                                 + ([] if accepted else ["retry"]) + ["cache"])
+                self.assertIsNone(image.planned)
+                self.assertIsNone(b._prepared)
+
     def test_prepared_capacity_covers_arrival_and_decode(self):
         b = self.backend()
         for limit in (4096, 2048):

@@ -72,6 +72,32 @@ The response header `X-Evaluation-Timing` separates computation from waiting.
 
 Use the HTTP benchmark for latency. `wall_ms` spans JPEG encoding through parsing all six action slices, including the worker wait. `interreply_ms` also includes the client delay. For language work, add `prepare_ms` to `prefill_ms` per turn. Adding the queue again would double-count the interval where the client waited for preparation to finish.
 
+### Experimental graph planning during image encoding
+
+This branch tests a scheduling change for the BF16 two-frame Instant path. A sliding request must match the prepared prefix, image layout, observation order and known text. The fast path also requires 895 or 896 active tokens, a 1,024-token prefill chunk, a narrow panel schedule and room for every new key and value in the reserved cache.
+
+While the GPU encodes the new image, the CPU builds the language graph with separate cache entries and a temporary observation. Language execution still starts after the vision fence. Before using the graph, the backend checks the inputs, weights, cache objects, offsets and panel schedule again. It discards a stale plan and builds the usual graph from the current state. Use a frozen checkpoint throughout the session.
+
+On an M5 Max, a test with device evaluation disabled measured the following differences in CPU graph construction. Each length used 80 interleaved rounds with two copies of the original path. The entries are medians of paired differences.
+
+| Active tokens | Less CPU work after vision | Additional CPU work across both phases |
+| ---: | ---: | ---: |
+| 895 | 1.477 ms | 0.337 ms |
+| 896 | 1.474 ms | 0.266 ms |
+
+Two recorded frame pairs were checked against the original BF16 path with the same weights and fixed action drafts. Each replay ran 27 vision blocks per image and all 32 language layers. The comparison built both prefill graphs and evaluated one layer at a time, reversing the build order for the second pair.
+
+| Active tokens | Prior tokens | Prefill values | Verifier values | Scores checked against the recording |
+| ---: | ---: | ---: | ---: | ---: |
+| 895 | 896 | 195,551,168 | 129,472,543 | 6,175 |
+| 896 | 901 | 195,780,608 | 130,408,806 | 8,550 |
+
+All 651,213,125 values matched bit for bit across the two paths. Prefill checks covered cache entries, hidden outputs and retained image projections. Verifier checks included the marker, draft, both cache branches and all 14,725 scores. Both paths also reproduced the recorded score digests. These checks cover two examples. Evaluating the layers individually changes execution timing.
+
+GPU execution may already overlap the original CPU work. These measurements cannot establish a change in active prefill or client latency. To test a release, compare identical BF16 replays in both orders, check the recorded verifier scores and action outputs, and report vision, prefill, queue and client time separately. Keep the original scheduling path in service until those checks show a repeatable benefit.
+
+Run `python -m unittest tests.test_apple_prepared tests.test_apple_arrival` from `server` in the Mac environment to check publication order, cache isolation and fallback. The cache checks use MLX and mlx-vlm with small placeholder arrays.
+
 ### Reproduce the local service test
 
 Set `BASELINE`, `MODEL` and `FRAMES` to a baseline checkout, a local checkpoint and a directory of numbered 1280 × 720 PNGs. The default segment runs from `085.png` through `110.png`. This test uses an ephemeral loopback service with the normal client. Run from the optimized checkout and use new output filenames for each comparison.
