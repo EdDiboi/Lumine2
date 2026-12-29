@@ -116,6 +116,44 @@ class DensePrefillTests(unittest.TestCase):
         self.assertFalse(a.wide)
         self.assertEqual(apple_dense._panel_threads(896, 128), 256)
 
+    def test_down_projection_rounding_boundaries(self):
+        import mlx.core as mx
+        import numpy as np
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash.apple_dense import _linear_output
+
+        # Using ones for every packed input makes each weight a summand.
+        # Put one case in each half of two adjacent 32-channel groups.
+        weights = np.zeros((256, 12288), dtype=np.float32)
+        # Three isolated ones survive in their own 4096-product sum. Adding
+        # them individually to 2**25 would discard all three.
+        weights[0, [0, 4096, 5120, 6144, 8192]] = [2**25, 1, 1, 1, -(2**25)]
+        # Cancel the first two partials before adding the last one.
+        weights[16, [0, 4096, 8192]] = [2**25, -(2**25), 1]
+        # Rounding the first partial to BF16 would leave a tie at 1 + 2**-8.
+        weights[32, [0, 1, 4096, 8192]] = [1, 2**-9, 2**-9, 2**-9]
+        # Round the projection before adding the residual of one.
+        weights[48, [0, 1]] = [2**-8, 2**-17]
+        weights = mx.array(weights, dtype=mx.bfloat16)
+        expected = np.zeros(256, dtype=np.uint16)
+        expected[[0, 16, 32, 48]] = [0x4080, 0x3F80, 0x3F81, 0x3F80]
+
+        for tm in (3, 4):
+            inputs = mx.ones((1, 768, tm, 32, 8), dtype=mx.bfloat16)
+            residual = np.zeros((1, 16 * tm - 1, 256), dtype=np.float32)
+            residual[:, :, 48] = 1
+            src = mx.array(residual, dtype=mx.bfloat16)
+            for threads in (64, 256):
+                with self.subTest(tm=tm, threads=threads):
+                    actual = _linear_output(inputs, weights, src, threads)
+                    self.assertEqual(actual.shape, src.shape)
+                    self.assertEqual(actual.dtype, mx.bfloat16)
+                    np.testing.assert_array_equal(np.asarray(actual.view(mx.uint16)),
+                                                  np.broadcast_to(expected, src.shape))
+
     def test_mlp_matches_native(self):
         import mlx.core as mx
         import mlx.nn as nn
@@ -146,8 +184,13 @@ class DensePrefillTests(unittest.TestCase):
                 x = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
                 h = mx.random.normal((1, rows * step, 4096), dtype=mx.bfloat16)[:, ::step]
                 if 895 <= rows <= 912 or 1793 <= rows <= 1808:
-                    with patch.object(apple_dense, "_linear_output", wraps=apple_dense._linear_output) as down:
+                    # Exercise the normal image schedule here. The normalized
+                    # call below runs with the wider default groups.
+                    with (apple_dense.PanelSchedule().measure(rows),
+                          patch.object(apple_dense, "_linear_output", wraps=apple_dense._linear_output) as down):
                         result = dense_mlp(mlp, x, lut, h)
+                        mx.eval(result)
+                    self.assertEqual(down.call_args.args[3], 64)
                     actual = down.call_args.args[0]
                     native = nn.silu(mlp.gate_proj(x)) * mlp.up_proj(x)
                     tm = 4 if rows <= 896 else 3
