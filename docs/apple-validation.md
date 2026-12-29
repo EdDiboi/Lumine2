@@ -96,6 +96,18 @@ For a shared Mac, add `--gpu-accounting` to both commands. The benchmark reads G
 
 Check `summary.gpu_accounting.other_gpu_ms_per_second` for activity from other processes, including the display compositor. Compare runs with similar gaps and background activity. GPU time can overlap across clients, so this rate can exceed 1,000 and cannot be subtracted from prefill latency. The report omits app names and process IDs. Clients that appear, disappear or reset their counters are excluded and counted in `unmatched_clients`. If the Mac does not expose usable counters for the replay, `gpu_accounting` is `null`.
 
+### Compare saved runs frame by frame
+
+The offline comparison checks both HTTP reports for the same client delay, inputs, replies, sampled tokens, action slices and verifier scores. It checks the two startup frames before excluding them from the latency statistics. It needs no GPU or model weights.
+
+```bash
+"$python_bin" experiment/compare_apple_prefill.py baseline-200.json optimized-200.json
+```
+
+`median_delta_ms` is the median of the candidate time minus the reference time for each frame. A negative value means the candidate was faster on the median pair. `gained_under_200_ms` counts frames that crossed below 200 ms. `lost_under_200_ms` counts crossings in the opposite direction. The report shows active prefill, active prefill plus worker wait, and active prefill plus preparation separately.
+
+Use `by_rows` to check whether the two runs processed the same number of new rows. Missing queue measurements leave that comparison empty for the affected group. Check both GPU activity rates before attributing a timing change to the code. A different background workload can affect even a perfectly matched sequence.
+
 ### Measuring preparation by active row count
 
 Each entry in `summary.prefill_by_rows` groups requests by the number of new rows on arrival. Its `preparation` field summarizes only requests that reused prepared history. It reports the number of prepared slides, the range of history rows, timing in milliseconds and the count where preparation took longer than that request’s actual client delay (`over_gap`). It is `null` when no request in the group reused preparation. The worker can finish during JPEG encoding, so use `queue` to measure how long the request actually waited.
