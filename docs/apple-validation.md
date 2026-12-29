@@ -108,6 +108,18 @@ The offline comparison checks both HTTP reports for the same client delay, input
 
 Use `by_rows` to check whether the two runs processed the same number of new rows. Missing queue measurements leave that comparison empty for the affected group. Check both GPU activity rates before attributing a timing change to the code. A different background workload can affect even a perfectly matched sequence.
 
+### Check how many frames meet the 200 ms target
+
+```bash
+"$python_bin" experiment/compare_apple_prefill.py baseline-200.json optimized-200.json --budget
+```
+
+The optional `budget_200_ms` section gives the smallest uniform time saving that would bring 90%, 95% or all of the recorded slides below 200 ms. It reports each run separately, both overall and by row count. These figures describe the recorded times. An optimization can affect different frames by different amounts.
+
+For 138 slides, 95% requires 132 successes. If the 132nd fastest slide took 204.268 ms, the required saving is 4.269 ms. A saving of 4.268 ms would leave that slide at exactly 200 ms. The calculation uses actual frame counts at microsecond precision, so subtracting 200 ms from an interpolated p95 can give a different answer.
+
+`prefill_saving_ms` covers active prefill. `prefill_with_queue_saving_ms` includes the wait for the worker. `lost_to_queue` counts slides that met the target on active time alone and missed it once that wait was included. If any queue timing is missing, the two queue fields are `null` for the affected run and group.
+
 ### Measuring preparation by active row count
 
 Each entry in `summary.prefill_by_rows` groups requests by the number of new rows on arrival. Its `preparation` field summarizes only requests that reused prepared history. It reports the number of prepared slides, the range of history rows, timing in milliseconds and the count where preparation took longer than that request’s actual client delay (`over_gap`). It is `null` when no request in the group reused preparation. The worker can finish during JPEG encoding, so use `queue` to measure how long the request actually waited.

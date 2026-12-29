@@ -18,9 +18,51 @@ def report(times):
 
 
 class PrefillComparisonTests(unittest.TestCase):
-    def compare(self, a, b):
+    def compare(self, a, b, **kwargs):
         with redirect_stderr(io.StringIO()):
-            return compare_prefill(a, b)
+            return compare_prefill(a, b, **kwargs)
+
+    def test_optional_budget_uses_frame_counts(self):
+        a = report([190] * 131 + [204.268] + [210] * 6)
+        b = report([199.999] * 138)
+        b["turns"][0]["server"]["prefill_ms"] = 900
+        default = self.compare(a, b)
+        self.assertNotIn("budget_200_ms", default)
+        result = self.compare(a, b, budget=True)
+        budget = result.pop("budget_200_ms")
+        self.assertEqual(budget, result["by_rows"][0].pop("budget_200_ms"))
+        self.assertEqual(default, result)
+        self.assertEqual(budget["reference"]["prefill_saving_ms"],
+                         {"90%": 0, "95%": 4.269, "100%": 10.001})
+        self.assertEqual(budget["candidate"]["prefill_saving_ms"],
+                         {"90%": 0, "95%": 0, "100%": 0})
+
+    def test_budget_counts_strict_queue_crossings(self):
+        a = report([199.998, 199.999, 200])
+        b = copy.deepcopy(a)
+        for t in b["turns"][2:]:
+            t["server"]["queue_ms"] = .001
+            t["prepare_ms"] = 500
+        result = self.compare(a, b, budget=True)["budget_200_ms"]
+        self.assertEqual(result["reference"]["lost_to_queue"], 0)
+        self.assertEqual(result["candidate"]["lost_to_queue"], 1)
+        self.assertEqual(result["candidate"]["prefill_saving_ms"]["100%"], .001)
+        self.assertEqual(result["candidate"]["prefill_with_queue_saving_ms"]["100%"], .002)
+
+    def test_budget_preserves_complete_groups_on_missing_queue(self):
+        a = report([195, 201])
+        b = copy.deepcopy(a)
+        b["turns"][3]["server"]["input_tokens"] += 1
+        del b["turns"][3]["server"]["queue_ms"]
+        result = self.compare(a, b, budget=True)
+        budget = result["budget_200_ms"]
+        self.assertIsNone(budget["candidate"]["lost_to_queue"])
+        self.assertIsNone(budget["candidate"]["prefill_with_queue_saving_ms"])
+        self.assertEqual(budget["reference"]["prefill_with_queue_saving_ms"]["95%"], 1.001)
+        first, second = [g["budget_200_ms"]["candidate"] for g in result["by_rows"]]
+        self.assertEqual(first["prefill_with_queue_saving_ms"]["95%"], 0)
+        self.assertIsNone(second["lost_to_queue"])
+        self.assertEqual(second["prefill_saving_ms"]["95%"], 1.001)
 
     def test_pair_before_median_and_exclude_startup(self):
         a = report([199.999, 201, 200, 300, 420])

@@ -46,7 +46,32 @@ def rows(turn):
     return n - cached
 
 
-def paired(samples):
+def target_budget(samples):
+    """Minimum uniform savings for a strict 200 ms target at the recorded precision."""
+    def micros(ms):
+        # Use the same rounding as paired(), including after adding queue time.
+        return round(round(ms, 3) * 1000)
+
+    def savings(times):
+        ordered = sorted(times)
+        result = {}
+        for percent in (90, 95, 100):
+            rank = (percent * len(ordered) + 99) // 100
+            # Exactly 200.000 ms still misses. The latest passing value is 199.999 ms.
+            result[f"{percent}%"] = max(0, ordered[rank - 1] - 199999) / 1000
+        return result
+
+    active = [micros(t[0]) for t in samples]
+    result = dict(prefill_saving_ms=savings(active), prefill_with_queue_saving_ms=None,
+                  lost_to_queue=None)
+    if all(t[1] is not None for t in samples):
+        queued = [micros(t[1]) for t in samples]
+        result.update(prefill_with_queue_saving_ms=savings(queued),
+                      lost_to_queue=sum(a < 200000 <= q for a, q in zip(active, queued, strict=True)))
+    return result
+
+
+def paired(samples, *, budget=False):
     def distribution(times):
         # Match the loopback summary, including rounding after interpolation.
         return dict(p50_ms=round(float(np.median(times)), 3),
@@ -72,11 +97,15 @@ def paired(samples):
             lost_under_200_ms=sum(a < 200 <= b for a, b in pairs),
         )
 
-    return dict(slides=len(samples), prefill=scope(0), prefill_with_queue=scope(1),
-                prefill_with_preparation=scope(2))
+    result = dict(slides=len(samples), prefill=scope(0), prefill_with_queue=scope(1),
+                  prefill_with_preparation=scope(2))
+    if budget:
+        result["budget_200_ms"] = dict(reference=target_budget([a for a, _ in samples]),
+                                       candidate=target_budget([b for _, b in samples]))
+    return result
 
 
-def compare_prefill(reference, candidate):
+def compare_prefill(reference, candidate, *, budget=False):
     if any("gap_ms" not in report for report in (reference, candidate)):
         raise ValueError("Provide two HTTP loopback reports")
     with redirect_stdout(sys.stderr):
@@ -91,7 +120,7 @@ def compare_prefill(reference, candidate):
         raise ValueError("No slides after the two startup frames")
     by_rows = None
     if all(None not in sizes for sizes in groups):
-        by_rows = [dict(reference_rows=n, candidate_rows=m, **paired(group))
+        by_rows = [dict(reference_rows=n, candidate_rows=m, **paired(group, budget=budget))
                    for (n, m), group in sorted(groups.items())]
 
     def load(report):
@@ -101,13 +130,16 @@ def compare_prefill(reference, candidate):
                     unmatched_clients=gpu.get("unmatched_clients"))
 
     return dict(gap_ms=reference["gap_ms"], reference=load(reference), candidate=load(candidate),
-                **paired(samples), by_rows=by_rows)
+                **paired(samples, budget=budget), by_rows=by_rows)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--budget", action="store_true",
+                        help="Include the uniform saving needed to put 90%%, 95%% and all slides below 200 ms")
     args = parser.parse_args()
     print(json.dumps(compare_prefill(json.loads(args.reference.read_text(encoding="utf-8")),
-                                     json.loads(args.candidate.read_text(encoding="utf-8"))), indent=2))
+                                     json.loads(args.candidate.read_text(encoding="utf-8")),
+                                     budget=args.budget), indent=2))
