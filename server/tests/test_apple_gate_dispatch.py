@@ -43,7 +43,7 @@ def _load(setting):
 
 class GateDispatchTests(unittest.TestCase):
     def test_schedule(self):
-        for setting in (None, "0", "1", "depth32", "rectangular", "unknown"):
+        for setting in (None, "0", "1", "depth32", "rectangular", "strided", "unknown"):
             ops, mlp, calls = _load(setting)
             bf = ops.mx.bfloat16
             lut = SimpleNamespace(shape=(65536,), dtype=bf)
@@ -71,6 +71,8 @@ class GateDispatchTests(unittest.TestCase):
                             template.append(("TILES", tiles))
                         if mode == "depth32":
                             expected, template = "prefill_gate_depth32", []
+                        elif mode == "strided":
+                            expected, template = "prefill_strided_gate", []
                         elif mode == "rectangular":
                             expected, template, groups = "prefill_rectangular_gate", [], 56 * 128
                         self.assertEqual(name, expected)
@@ -86,7 +88,7 @@ class GateDispatchTests(unittest.TestCase):
                         self.assertIs(down["inputs"][1], mlp.down_proj.weight)
 
     def test_invalid_inputs_do_not_launch(self):
-        for setting in ("depth32", "rectangular"):
+        for setting in ("depth32", "rectangular", "strided"):
             ops, mlp, calls = _load(setting)
             x = SimpleNamespace(shape=(1, 895, 4096), dtype=ops.mx.bfloat16, ndim=3)
             lut = SimpleNamespace(shape=(65536,), dtype=x.dtype)

@@ -89,7 +89,7 @@ def _gate_launches(dense):
         return run
 
     with ExitStack() as stack:
-        for name in ("_gate_pipeline", "_rect_gate", "_depth_gate"):
+        for name in ("_gate_pipeline", "_rect_gate", "_depth_gate", "_strided_gate"):
             stack.enter_context(patch.object(dense, name, observe(name, getattr(dense, name))))
         yield calls
 
@@ -104,6 +104,9 @@ class DenseGateRoundingTests(unittest.TestCase):
 
     def test_depth_and_wide_fallback(self):
         self._check_layout("depth32")
+
+    def test_strided_weights_and_wide_fallback(self):
+        self._check_layout("strided")
 
     def _check_layout(self, setting):
         import mlx.core as mx
@@ -159,7 +162,8 @@ class DenseGateRoundingTests(unittest.TestCase):
                         threads = 256 if wide else 64
                         selected = None if wide else setting
                         rectangular = selected == "rectangular"
-                        name = {None: "_gate_pipeline", "rectangular": "_rect_gate", "depth32": "_depth_gate"}[selected]
+                        name = {None: "_gate_pipeline", "rectangular": "_rect_gate",
+                                "depth32": "_depth_gate", "strided": "_strided_gate"}[selected]
                         groups = 56 * 128 if rectangular else 14 * 768
                         self.assertEqual(launches, [(name, (groups * 32, 1, 1), (threads, 1, 1))])
                         self.assertEqual(down.call_args.args[3], threads)

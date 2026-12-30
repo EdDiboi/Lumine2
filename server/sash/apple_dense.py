@@ -297,6 +297,65 @@ struct GateSlice {
 # Read the setting once, before compiling any prefill graphs.
 _prefill_gate = getenv("LUMINE_PREFILL_GATE")
 
+# One SIMD group computes 32 tokens by 32 channels. Read the original
+# gate and up matrices in place and share the packed activation between them.
+_strided_gate = mx.fast.metal_kernel(
+    name="prefill_strided_gate",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source="""
+    using namespace mpp::tensor_ops;
+    constexpr auto shape = matmul2d_descriptor(
+        32, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, metal::execution_simdgroup> op;
+    auto act = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto layout = tensor((device bfloat*)gate, extents<int, 16, 32>(), array<int, 2>{1, 4096});
+    using A = metal::remove_addrspace_t<decltype(act)>;
+    using W = metal::remove_addrspace_t<decltype(layout)>;
+    auto g = op.get_destination_cooperative_tensor<A, W, float>();
+    auto u = op.get_destination_cooperative_tensor<A, W, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < g.get_capacity(); ++i) {
+        g[i] = 0.f;
+        u[i] = 0.f;
+    }
+
+    uint lane = thread_index_in_simdgroup;
+    uint index = thread_position_in_grid.x / 32;
+    uint tile = index % 28, col = index / 28;
+    // Two adjacent 16-row fragments stay inside a single 64-row panel.
+    auto input = (const device BF*)x + (tile/2*1024 + tile%2*2)*32 + lane;
+    #pragma clang loop unroll(disable)
+    for (uint k = 0; k < 4096; k += 16) {
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < act.get_capacity(); i += 8) {
+            auto pos = act.get_multidimensional_index(i);
+            BF block = input[(k/16*4 + pos[1]/16)*32];
+            #pragma clang loop unroll(full)
+            for (ushort j = 0; j < 8; ++j) act[i+j] = block[j];
+        }
+        uint start = col*32*4096 + k;
+        auto w = tensor((device bfloat*)gate + start, extents<int, 16, 32>(), array<int, 2>{1, 4096});
+        auto z = tensor((device bfloat*)up + start, extents<int, 16, 32>(), array<int, 2>{1, 4096});
+        op.run(act, w, g);
+        op.run(act, z, u);
+    }
+
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < g.get_capacity(); i += 8) {
+        auto pos = g.get_multidimensional_index(i);
+        BF result;
+        #pragma clang loop unroll(full)
+        for (ushort j = 0; j < 8; ++j) {
+            bfloat gate_value = bfloat(g[i+j]);
+            bfloat up_value = bfloat(u[i+j]);
+            result[j] = lut[as_type<ushort>(gate_value)] * up_value;
+        }
+        uint slot = (tile/2*768 + col*2 + pos[0]/16)*4 + tile%2*2 + pos[1]/16;
+        ((device BF*)y)[slot*32 + lane] = result;
+    }
+    """,
+)
+
 # Reuse each pair of weight fragments across two 32-row products.
 _depth_gate = mx.fast.metal_kernel(
     name="prefill_gate_depth32",
@@ -867,6 +926,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     if rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14:
         if _prefill_gate == "depth32":
             gate, template = _depth_gate, []
+        elif _prefill_gate == "strided":
+            gate, template = _strided_gate, []
         elif _prefill_gate == "rectangular":
             gate, template = _rect_gate, []
             groups = 56 * (768 // 6)
