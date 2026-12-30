@@ -64,7 +64,7 @@ class QueryDispatchTests(unittest.TestCase):
                     call = ops._joint_mixed.call_args.kwargs
                     self.assertEqual(call["inputs"], args + [attn.q_norm.weight] + rot)
                     self.assertEqual(call["output_shapes"], [qg.shape, k.shape, v.shape, q.shape])
-                    self.assertEqual(call["template"], [("PARTIAL", False)])
+                    self.assertEqual(call["template"], [("PARTIAL", False), ("COMPACT", False)])
                     self.assertEqual(call["threadgroup"], (128, 1, 1))
                     self.assertEqual(call["grid"], (28 * (16 + 4 + 4) * 128, 1, 1))
                 else:
@@ -100,6 +100,79 @@ class QueryDispatchTests(unittest.TestCase):
                     self.assertEqual(call["output_shapes"], [qg.shape, k.shape, v.shape])
                     self.assertIs(ops._kernel.call_args.kwargs["inputs"][0], qg)
                     self.assertEqual(q.shape, (1, 16, n, 256))
+
+    def test_compact_gate_is_internal_and_only_for_short_joint_panels(self):
+        ops = _load_dispatch("compact")
+        self.assertTrue(ops._query_panels)
+        self.assertTrue(ops._compact_gates)
+        for setting in ("", "0", "1", "other"):
+            self.assertFalse(_load_dispatch(setting)._compact_gates)
+        for n in (895, 896, 897, 912):
+            for compact in (False, True):
+                with self.subTest(rows=n, compact=compact):
+                    ops._joint_mixed.reset_mock()
+                    qg, q, k, v = ops.joint_qkv(*_inputs(ops, n), compact=compact)
+                    short = n <= 896
+                    expected = (1, n, 16, 256) if compact and short else (1, n, 8192)
+                    self.assertEqual((qg.shape, q.shape), (expected, (1, 16, n, 256)))
+                    self.assertEqual(k.shape, (1, 4, n, 256))
+                    self.assertEqual(v.shape, k.shape)
+                    if short:
+                        call = ops._joint_mixed.call_args.kwargs
+                        self.assertEqual(call["template"], [("PARTIAL", False), ("COMPACT", compact)])
+                        self.assertEqual(call["output_shapes"][0], expected)
+                    else:
+                        ops._joint_mixed.assert_not_called()
+
+    def test_attention_gate_offsets_and_fallback(self):
+        mx = _load_dispatch().mx
+        mx.compile = lambda fn: fn
+        mx.gpu = object()
+        mx.default_device = lambda: mx.gpu
+
+        class Cache:
+            pass
+
+        modules = {"mlx": ModuleType("mlx"), "mlx.core": mx,
+                   "mlx_vlm.models.cache": SimpleNamespace(KVCache=Cache),
+                   "mlx_vlm.models.qwen3_5": SimpleNamespace(language=SimpleNamespace())}
+        path = Path(__file__).resolve().parents[1] / "sash" / "apple_sdpa.py"
+        with patch.dict(sys.modules, modules):
+            runtime = runpy.run_path(str(path))
+        call = runtime["attention"]
+        prefill = runtime["_prefill_kernel"]()
+        cache = Cache()
+        cache.offset = 3090
+
+        def array(shape):
+            return SimpleNamespace(shape=shape, dtype=mx.bfloat16, ndim=len(shape))
+
+        cache.keys = cache.values = array((1, 4, 3168, 256))
+        k = array((1, 4, cache.offset, 256))
+        for n in (895, 896):
+            q = array((1, 16, n, 256))
+            for compact in (False, True):
+                with self.subTest(rows=n, compact=compact):
+                    gate = array((1, n, 16, 256) if compact else (1, n, 8192))
+                    prefill.reset_mock()
+                    with patch.dict(call.__globals__, _is_supported=lambda: True):
+                        out = call(q, k, k, cache=cache, mask="causal", scale=0.0625, qg=gate, panel=True)
+                    self.assertEqual(out.shape, (14, 256, 4, 32, 8))
+                    opts = prefill.call_args.kwargs
+                    self.assertIs(opts["inputs"][-1], gate)
+                    self.assertEqual(dict(opts["template"])["GATED"], 2 if compact else True)
+
+            # When the long kernel is ineligible, apply the stored gate directly.
+            query = Mock(shape=q.shape)
+            gate = array((1, n, 16, 256))
+            gated = Mock()
+            apply = Mock(return_value=gated)
+            fallback = SimpleNamespace(scaled_dot_product_attention=Mock(return_value=query))
+            with patch.dict(call.__globals__, _is_supported=lambda: False, qwen=fallback, _apply_gate=apply):
+                out = call(q, k, k, cache=cache, mask=None, scale=0.0625, qg=gate)
+            apply.assert_called_once_with(query.transpose.return_value, gate)
+            gated.reshape.assert_called_once_with(1, n, 4096)
+            self.assertIs(out, gated.reshape.return_value)
 
     def test_invalid_panels(self):
         ops = _load_dispatch()

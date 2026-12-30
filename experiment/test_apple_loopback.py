@@ -13,7 +13,13 @@ class PrefillOptionTests(unittest.TestCase):
         for gate, split, label in (("rectangular", "1", "direct"), ("depth32", "shared", "shared")):
             with self.subTest(gate=gate, split=split), patch.dict(
                     os.environ, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
-                self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True))
+                self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True,
+                                                          compact_gate=False))
+
+    def test_compact_gate_requests_joint_projection(self):
+        with patch.dict(os.environ, LUMINE_QUERY_PANELS="compact", clear=True):
+            self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=True,
+                                                      compact_gate=True))
 
     def test_unknown_values_are_omitted(self):
         for value in (None, "", "0", "unrecognized"):
@@ -21,7 +27,8 @@ class PrefillOptionTests(unittest.TestCase):
                 if value is not None:
                     for key in ("LUMINE_PREFILL_GATE", "LUMINE_SPLIT_Z", "LUMINE_QUERY_PANELS"):
                         os.environ[key] = value
-                self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=False))
+                self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=False,
+                                                          compact_gate=False))
 
 
 class GPUAccountingTests(unittest.TestCase):

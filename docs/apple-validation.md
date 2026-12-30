@@ -58,7 +58,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 |---|---|---|
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32` | Process 48 rows at a time, or use 64 rows and load 32 depth terms per step. Both keep the existing packed activation layout. Wide threadgroups use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared` | Divide the recurrent Z projection into two halves. Read the weights directly or share each pair of tiles across four SIMD groups. Requires the BF16 prefill cache and matching packed weights. |
-| `LUMINE_QUERY_PANELS` | `1` | Normalize and rotate queries in the joint attention projection. Longer image panels keep the separate query kernel. |
+| `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
 For example, start a comparison with all three changes enabled.
 
@@ -67,6 +67,8 @@ LUMINE_PACKED_PREFILL=1 LUMINE_PREFILL_GATE=depth32 \
 LUMINE_SPLIT_Z=shared LUMINE_QUERY_PANELS=1 \
 LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
 ```
+
+At 895 and 896 rows, `compact` avoids storing a second, unnormalized copy of the query in seven attention layers. At 896 rows this removes 49 MiB of writes across the seven layers. The final layer keeps the query separate from the cache update. Longer panels use the existing projection. To measure the effect, compare `1` with `compact` on identical frames and check both caches and scores before comparing times.
 
 The HTTP replay report records the recognized settings in `requested_prefill`. This field describes the request. An unsupported input or a missing cache can still select the original kernel. Check `runtime.packed_prefill` for cache availability.
 

@@ -878,7 +878,7 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     return _linear_output(act, mlp.down_proj.weight, residual, down_threads)
 
 
-def dense_qkv(attn, x, split_kv, *, packed=None, positions=None):
+def dense_qkv(attn, x, split_kv, *, packed=None, positions=None, compact=False):
     """Project Q/G, K and V. A joint projection also returns rotated Q and K."""
     if not _prefill(x) or x.shape[2] != 4096:
         return None
@@ -899,7 +899,7 @@ def dense_qkv(attn, x, split_kv, *, packed=None, positions=None):
     if positions is not None and 895 <= rows <= 912:
         from sash.apple_attention import joint_qkv
 
-        return joint_qkv(attn, packed, x, positions)
+        return joint_qkv(attn, packed, x, positions, compact=compact)
     # Native Q is faster for full 64-row tiles on the long window.
     qg = (attn.q_proj(x) if 1776 <= rows <= 1792
           else _linear_output(packed, attn.q_proj.weight, x, threads))

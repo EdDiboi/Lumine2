@@ -151,7 +151,9 @@ _joint = mx.fast.metal_kernel(
 #undef JOINT_QUERY""" + _joint_end,
 )
 
-_query_panels = getenv("LUMINE_QUERY_PANELS") == "1"
+_query_mode = getenv("LUMINE_QUERY_PANELS")
+_query_panels = _query_mode in ("1", "compact")
+_compact_gates = _query_mode == "compact"
 
 # Share each 32-row input across adjacent channel blocks in one SIMD group.
 # Normalize only the rounded queries, using the original reduction and rotary steps.
@@ -173,10 +175,9 @@ _joint_mixed = mx.fast.metal_kernel(
         uint tile = query_index % tiles;
         uint block = query_index / tiles;
         uint head = block;
-        bool gate = false;
         uint start = sg * 64;
         uint first = (tile/2)*256*4 + (tile%2)*2;
-        auto matrix = (device bfloat*)qw + (head*512 + (gate ? 256 : 0) + start)*4096;
+        auto matrix = (device bfloat*)qw + (head*512 + start)*4096;
         auto a = op.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
         auto b = tensor(matrix, extents<int,32,32>(), array<int,2>{1,4096});
         auto acc0 = op.get_destination_cooperative_tensor<
@@ -222,8 +223,10 @@ _joint_mixed = mx.fast.metal_kernel(
             bfloat4 v;
             #pragma clang loop unroll(full)
             for (ushort j=0; j<4; ++j) v[j] = bfloat(acc0[i+j]);
-            if (!gate) *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
-            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+            *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
+            if constexpr (!COMPACT) {
+                if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + ch) = v;
+            }
         }
         #pragma clang loop unroll(full)
         for (ushort i=0; i<acc1.get_capacity(); i+=4) {
@@ -233,8 +236,10 @@ _joint_mixed = mx.fast.metal_kernel(
             bfloat4 v;
             #pragma clang loop unroll(full)
             for (ushort j=0; j<4; ++j) v[j] = bfloat(acc1[i+j]);
-            if (!gate) *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
-            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+            *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
+            if constexpr (!COMPACT) {
+                if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + ch) = v;
+            }
         }
         #pragma clang loop unroll(full)
         for (ushort i=0; i<acc2.get_capacity(); i+=4) {
@@ -244,7 +249,11 @@ _joint_mixed = mx.fast.metal_kernel(
             bfloat4 v;
             #pragma clang loop unroll(full)
             for (ushort j=0; j<4; ++j) v[j] = bfloat(acc2[i+j]);
-            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+            if constexpr (!COMPACT) {
+                if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + ch) = v;
+            } else {
+                if (t<len) *(device bfloat4*)(y + t*4096 + head*256 + (ch-256)) = v;
+            }
         }
         #pragma clang loop unroll(full)
         for (ushort i=0; i<acc3.get_capacity(); i+=4) {
@@ -254,7 +263,11 @@ _joint_mixed = mx.fast.metal_kernel(
             bfloat4 v;
             #pragma clang loop unroll(full)
             for (ushort j=0; j<4; ++j) v[j] = bfloat(acc3[i+j]);
-            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+            if constexpr (!COMPACT) {
+                if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + ch) = v;
+            } else {
+                if (t<len) *(device bfloat4*)(y + t*4096 + head*256 + (ch-256)) = v;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint d = lane*4;
@@ -271,7 +284,7 @@ _joint_mixed = mx.fast.metal_kernel(
 )
 
 
-def joint_qkv(attn, packed, x, positions):
+def joint_qkv(attn, packed, x, positions, *, compact=False):
     """Normalize K during projection. Optionally normalize Q in the same call for 895 or 896 rows."""
     n = x.shape[1]
     shape = (19, 256, 3, 32, 8) if n > 896 else (14, 256, 4, 32, 8)
@@ -283,8 +296,11 @@ def joint_qkv(attn, packed, x, positions):
     inputs = [packed, x, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight]
     shapes = [(1, n, 8192), (1, 4, n, 256), (1, 4, n, 256)]
     if _query_panels and n <= 896:
+        # After normalizing Q in shared memory, only the gate half is needed by attention.
+        if compact:
+            shapes[0] = (1, n, 16, 256)
         qg, k, v, q = _joint_mixed(
-            inputs=[*inputs, attn.q_norm.weight, *args], template=[("PARTIAL", False)],
+            inputs=[*inputs, attn.q_norm.weight, *args], template=[("PARTIAL", False), ("COMPACT", compact)],
             grid=(28 * 8 * 3 * 128, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[*shapes, (1, 16, n, 256)], output_dtypes=[mx.bfloat16] * 4,
         )
@@ -328,7 +344,8 @@ def attention(attn, x, cache, positions, mask, *, residual=None, split_kv=False,
     n = x.shape[1]
     projected = None
     if residual is None:
-        projected = dense_qkv(attn, x, split_kv, packed=packed, positions=positions if joint else None)
+        projected = dense_qkv(attn, x, split_kv, packed=packed, positions=positions if joint else None,
+                              compact=_compact_gates and joint and not split_system)
     if projected is None:
         qg = project_query(attn.q_proj, x)
         if split_kv or split_system:

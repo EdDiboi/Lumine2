@@ -128,12 +128,13 @@ class DenseMergeTests(unittest.TestCase):
         norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
         layer = SimpleNamespace(is_linear=False, input_layernorm=norm, self_attn=attn)
 
-        def run(joint, *, panels=False):
+        def run(joint, *, panels=False, compact=False):
             cache = KVCache()
             if offset:
                 cache.state = prefix
                 cache.prefix_cache_reserve(3328)
             with (patch.object(apple_attention, "_query_panels", panels),
+                  patch.object(apple_attention, "_compact_gates", compact),
                   patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as fused,
                   patch.object(apple_attention, "_joint_mixed", wraps=apple_attention._joint_mixed) as mixed,
                   patch.object(apple_dense, "_kv", wraps=apple_dense._kv) as separate,
@@ -147,7 +148,8 @@ class DenseMergeTests(unittest.TestCase):
             sdpa.assert_called_once()
             q, k, v = sdpa.call_args.args
             qg = sdpa.call_args.kwargs["qg"]
-            self.assertEqual(qg.shape, (1, n, 8192))
+            short = use_joint and panels and compact and n <= 896
+            self.assertEqual(qg.shape, (1, n, 16, 256) if short else (1, n, 8192))
             return qg, q, k, v, out
 
         for n, offset in ((894, 2193), (895, 0), (896, 0), (895, 2193), (896, 1152),
@@ -165,11 +167,16 @@ class DenseMergeTests(unittest.TestCase):
                     pos = mx.repeat(pos, 2, axis=-1)[..., ::2]
                 # The independent final-layer path leaves Q outside the KV cache graph.
                 expected = run(False)
-                for panels in ((False, True) if n in (895, 896) else (True,)):
-                    with self.subTest(panels=panels):
-                        actual = run(True, panels=panels)
+                modes = ((False, False), (True, False), (True, True)) if n in (895, 896) else ((True, True),)
+                for panels, compact in modes:
+                    with self.subTest(panels=panels, compact=compact):
+                        actual = run(True, panels=panels, compact=compact)
+                        reference = expected
+                        if compact and n in (895, 896):
+                            gate = expected[0].reshape(1, n, 16, 512)[..., 256:]
+                            reference = (gate, *expected[1:])
                         labels = ("Q/G", "Q", "cached K", "cached V", "output")
-                        for name, got, ref in zip(labels, actual, expected, strict=True):
+                        for name, got, ref in zip(labels, actual, reference, strict=True):
                             self.assertEqual(got.shape, ref.shape, name)
                             self.assertEqual(got.dtype, mx.bfloat16, name)
                             self.assertEqual(ref.dtype, got.dtype, name)
@@ -276,9 +283,11 @@ class DenseMergeTests(unittest.TestCase):
                       patch.object(apple_dense, "dense_qkv", return_value=None)):
                     expected = run()
                     mx.eval(*expected)
-                for panels in ((False, True) if rows in (895, 896) else (True,)):
-                    with self.subTest(panels=panels):
+                modes = ((False, False), (True, False), (True, True)) if rows in (895, 896) else ((True, True),)
+                for panels, compact in modes:
+                    with self.subTest(panels=panels, compact=compact):
                         with (patch.object(apple_attention, "_query_panels", panels),
+                              patch.object(apple_attention, "_compact_gates", compact),
                               patch.object(apple_gdn, "split_update", wraps=apple_gdn.split_update) as split,
                               patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as joint,
                               patch.object(apple_attention, "_joint_mixed", wraps=apple_attention._joint_mixed) as mixed,

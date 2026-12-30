@@ -29,9 +29,10 @@ def requested_prefill():
     """Record recognized schedule requests independently of runtime eligibility."""
     gate = os.environ.get("LUMINE_PREFILL_GATE")
     split = os.environ.get("LUMINE_SPLIT_Z")
+    query = os.environ.get("LUMINE_QUERY_PANELS")
     return dict(gate=gate if gate in ("rectangular", "depth32") else "default",
                 split_z={"1": "direct", "shared": "shared"}.get(split, "default"),
-                query_panels=os.environ.get("LUMINE_QUERY_PANELS") == "1")
+                query_panels=query in ("1", "compact"), compact_gate=query == "compact")
 
 
 def arguments():

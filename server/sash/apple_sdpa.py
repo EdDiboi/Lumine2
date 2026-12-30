@@ -206,7 +206,7 @@ _BODY = r"""
                 const int row=min(qr+r*8,nq-1);
                 LOOP for(short c=0; c<4; ++c) {
                     bfloat att = bfloat(ot[d][4*r+c]*reciprocal[r]);
-                    bfloat z = qg[row*8192+head*512+256+offset+d*16+c];
+                    bfloat z = qg[(int(GATED)==2 ? row*4096+head*256 : row*8192+head*512+256)+offset+d*16+c];
                     auto u = 1 / (1 + metal::precise::exp(metal::abs(z)));
                     bfloat gate = z < 0 ? u : 1-u;
                     packed[4*r+c] = att * gate;
@@ -223,9 +223,9 @@ _BODY = r"""
             LOOP for(short d=0; d<8; ++d)
                 LOOP for(short c=0; c<4; ++c) {
                     bfloat att = bfloat(ot[d][4*r+c]*reciprocal[r]);
-                    if constexpr (GATED) {
+                    if constexpr (int(GATED) != 0) {
                         // Match MLX's sigmoid, including both BF16 roundings.
-                        bfloat x = qg[row*8192+head*512+256+offset+d*16+c];
+                        bfloat x = qg[(int(GATED)==2 ? row*4096+head*256 : row*8192+head*512+256)+offset+d*16+c];
                         auto u = 1 / (1 + metal::precise::exp(metal::abs(x)));
                         bfloat gate = x < 0 ? u : 1-u;
                         att = att * gate;
@@ -288,9 +288,11 @@ def _long(q, keys, values, valid, qg=None, *, panel=False):
     tail = _tail_kernel()(
         inputs=[keys, values, valid], grid=(4 * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(4, 32, 256)], output_dtypes=[mx.bfloat16])[0]
+    # GATED is false without a gate, true for the full Q/G pair and 2 for the gate alone.
+    compact = qg is not None and qg.shape == (1, n, 16, 256)
     output = _prefill_kernel()(
         inputs=[q, keys, values, valid, tail, q if qg is None else qg],
-        template=[("WM", 2), ("GATED", qg is not None), ("PANEL", 3 if partial else panel),
+        template=[("WM", 2), ("GATED", 2 if compact else qg is not None), ("PANEL", 3 if partial else panel),
                   ("FRAGMENTS", fragments)],
         grid=grid, threadgroup=(128, 1, 1),
         output_shapes=[(19, 256, 3, 32, 8) if partial else
@@ -449,9 +451,12 @@ def _apply_gate(attention, gate):
 
 
 def gated_output(attention, qg):
-    """Accept SDPA in BHLD order and the original unsplit BLD projection."""
+    """Apply a gate stored separately in BLHD order or in the original BLD projection."""
     batch, heads, length, width = attention.shape
-    gate = qg.reshape(batch, length, heads, 2 * width)[..., width:]
+    if qg.shape == (batch, length, heads, width):
+        gate = qg
+    else:
+        gate = qg.reshape(batch, length, heads, 2 * width)[..., width:]
     # Keeping the head dimension separate avoids copying the strided gate.
     output = _apply_gate(attention.transpose(0, 2, 1, 3), gate)
     return output.reshape(batch, length, heads * width)
@@ -480,7 +485,7 @@ def attention(q, k, v, *, mask, cache, scale, qg=None, panel=False):
                 # bound their own accesses to the valid prefix.
                 return _draft(q, keys if n < 16 else k, values, m)
             if (512 <= n <= 1024 or 1776 <= n <= 1900) and capacity >= ((m + 31) // 32) * 32:
-                if qg is None or (qg.dtype == mx.bfloat16 and qg.shape == (1, n, 8192)):
+                if qg is None or (qg.dtype == mx.bfloat16 and qg.shape in ((1, n, 8192), (1, n, 16, 256))):
                     return _long(q, keys, values, m, qg, panel=panel)
     out = qwen.scaled_dot_product_attention(q, k, v, mask=mask, cache=cache, scale=scale)
     return gated_output(out, qg) if qg is not None else out
