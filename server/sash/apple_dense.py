@@ -219,33 +219,16 @@ _gate = mx.fast.metal_kernel(
 
 # Split a 64-row panel into two 32-row multiplies. Partial windows use
 # 19 or 38 tiles of 48 rows, keeping the same order along K.
-_gate_pipeline = mx.fast.metal_kernel(
-    name="prefill_panel_dense_gate_pipeline",
-    input_names=["x", "gate", "up", "lut"], output_names=["y"],
-    header=_header + """
+_gate_slice = """
 // Keep the next K slice ready while multiplying the current slice.
 // Each fragment covers 16 rows of inputs or 16 projection channels.
 template <uint M, uint N, uint Stride>
 struct GateSlice {
     BF act[M], weights[N];
 
-    void read(const device BF* a, const device bfloat* gate, const device bfloat* up,
-              uint k) thread {
-        #pragma clang loop unroll(full)
-        for (uint m = 0; m < M; ++m)
-            act[m] = a[(k/16*Stride + m)*32];
-        #pragma clang loop unroll(full)
-        for (uint n = 0; n < N; ++n) {
-            auto p = (n & 1 ? up : gate) + (n/2)*16*4096 + k;
-            #pragma clang loop unroll(full)
-            for (uint h = 0; h < 2; ++h) {
-                auto v = *(const device bfloat4*)(p + h*8*4096);
-                #pragma clang loop unroll(full)
-                for (uint i = 0; i < 4; ++i) weights[n][4*h+i] = v[i];
-            }
-        }
-    }
+"""
 
+_gate_multiply = """\
     void multiply(thread Acc (&out)[M][N]) const thread {
         #pragma clang loop unroll(full)
         for (uint m = 0; m < M; ++m) {
@@ -255,8 +238,9 @@ struct GateSlice {
         }
     }
 };
-""",
-    source=_layout + """
+"""
+
+_gate_indices = """
     constexpr uint pairs = TM == 2 ? 2 : 1;
     constexpr uint packed_tm = TM == 2 ? 4 : 3, subtiles = packed_tm / TM;
     using Slice = GateSlice<TM, 2*pairs, packed_tm>;
@@ -278,6 +262,31 @@ struct GateSlice {
     auto left = gate + offset;
     auto right = up + offset;
     Acc total[TM][2*pairs] = {};
+"""
+
+_gate_pipeline = mx.fast.metal_kernel(
+    name="prefill_panel_dense_gate_pipeline",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_header + _gate_slice + """\
+    void read(const device BF* a, const device bfloat* gate, const device bfloat* up,
+              uint k) thread {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < M; ++m)
+            act[m] = a[(k/16*Stride + m)*32];
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < N; ++n) {
+            auto p = (n & 1 ? up : gate) + (n/2)*16*4096 + k;
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; ++h) {
+                auto v = *(const device bfloat4*)(p + h*8*4096);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i) weights[n][4*h+i] = v[i];
+            }
+        }
+    }
+
+""" + _gate_multiply,
+    source=_layout + _gate_indices + """\
     Slice current;
     current.read(a, left, right, 0);
     #pragma clang loop unroll(disable)
@@ -290,6 +299,142 @@ struct GateSlice {
     current.multiply(total);
     """ + _gate_store,
 )
+
+# Each column group stores 256 fallback masks followed by 256 pairs
+# of 16 by 16 blocks. Each 96-word block holds 256 sign and fraction
+# bytes and 128 packed exponent bytes. The original weights remain live.
+_window_pack = mx.fast.metal_kernel(
+    name="prefill_gate_pack_exact_gate_extend",
+    input_names=["gate", "up"], output_names=["y"],
+    source="""
+    uint lane = thread_index_in_simdgroup;
+    uint r = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    uint c = (((lane >> 2) & 2) | (lane & 1)) * 4;
+    uint panel = thread_position_in_grid.x / 32;
+    uint col = panel / 256, j = panel % 256;
+    uint reject = 0;
+    auto dst = y + col * 49408;
+    #pragma clang loop unroll(full)
+    for (uint s = 0; s < 2; ++s) {
+        uint n = s == 0 ? 0u : 2u;
+        auto src = (n & 1 ? up : gate) + (32 * col + 16 * (n/2) + r) * 4096 + 16*j + c;
+        ushort4 lo = *(const device ushort4*)src;
+        ushort4 hi = *(const device ushort4*)(src + 8*4096);
+        ushort4 exp0 = (lo >> 7) & ushort(255);
+        ushort4 exp1 = (hi >> 7) & ushort(255);
+        bool outside = any(exp0 < ushort(107)) || any(exp0 > ushort(122))
+                    || any(exp1 < ushort(107)) || any(exp1 > ushort(122));
+        if (simd_any(outside)) reject |= 1u << s;
+        uchar4 a = uchar4((lo & ushort(127)) | ((lo >> 8) & ushort(128)));
+        uchar4 b = uchar4((hi & ushort(127)) | ((hi >> 8) & ushort(128)));
+        uchar4 head = uchar4(((exp0 - ushort(107)) & ushort(15)) | (((exp1 - ushort(107)) & ushort(15)) << 4));
+        auto block = dst + 256 + (2*j+s)*96;
+        ((device uint2*)block)[lane] = uint2(as_type<uint>(a),as_type<uint>(b));
+        block[64 + lane] = as_type<uint>(head);
+    }
+    if (lane == 0) dst[j] = reject;
+""",
+)
+
+_window_gate = mx.fast.metal_kernel(
+    name="prefill_panel_gate_exact_gate_extend",
+    input_names=["x", "gate", "up", "lut", "window"], output_names=["y"],
+    header=_header + _gate_slice + """\
+    void read(const device BF* a, const device bfloat* gate, const device bfloat* up,
+              const device uint* stream, uint lane, uint k) thread {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < M; ++m)
+            act[m] = a[(k/16*Stride + m)*32];
+        uint reject = stream[k/16];
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < N; ++n) {
+            uint part = n == 0 ? 0u : (n == 2 ? 1u : 2u);
+            if (part < 2 && (reject & (1u << part)) == 0) {
+                auto block = stream + 256 + (k/16*2 + part)*96;
+                uint2 body = ((const device uint2*)block)[lane];
+                uint head = block[64 + lane];
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; ++h) {
+                    uchar4 bytes = as_type<uchar4>(body[h]);
+                    ushort4 exp = ushort4(as_type<uchar4>(head >> (4*h))) & ushort(15);
+                    short4 signed_bytes = short4(as_type<char4>(bytes));
+                    ushort4 word = (as_type<ushort4>(signed_bytes) & ushort(0x807f)) | ((exp + ushort(107)) << 7);
+                    auto value_bf = as_type<bfloat4>(word);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 4; ++i) weights[n][4*h+i] = value_bf[i];
+                }
+            } else {
+                auto ptr = (n & 1 ? up : gate) + (n/2)*16*4096 + k;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; ++h) {
+                    auto val = *(const device bfloat4*)(ptr + h*8*4096);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 4; ++i) weights[n][4*h+i] = val[i];
+                }
+            }
+        }
+    }
+
+""" + _gate_multiply,
+    source=_layout + _gate_indices + """\
+    auto stream = window + col*49408;
+    Slice current;
+    current.read(a, left, right, stream, lane, 0);
+    #pragma clang loop unroll(disable)
+    for (uint k = 16; k < 4096; k += 16) {
+        Slice next;
+        next.read(a, left, right, stream, lane, k);
+        current.multiply(total);
+        current = next;
+    }
+    current.multiply(total);
+    """ + _gate_store,
+)
+
+
+def clear_gate_window(mlp):
+    """Release the optional weight cache before editing frozen weights in place."""
+    vars(mlp).pop("_prefill_gate_window", None)
+
+
+def _gate_window(mlp):
+    record = vars(mlp).get("_prefill_gate_window")
+    if (not getattr(mlp, "training", True) and isinstance(record, tuple) and len(record) == 4
+            and record[0] == "exact_gate_extend" and record[1] is mlp.gate_proj.weight
+            and record[2] is mlp.up_proj.weight and isinstance(record[3], mx.array)
+            and record[3].dtype == mx.uint32 and record[3].shape == (384, 49408)):
+        return record[3]
+    return None
+
+
+def prepare_gate_window(mlp):
+    """Cache one frozen MLP on request. Each prepared layer adds 72.375 MiB.
+
+    Blocks outside the exponent window use the original BF16 weights.
+    Replacing either weight invalidates the cached reference. Clear the
+    cache before changing the contents of a weight in place.
+    """
+    if (getattr(mlp, "training", True) or not _dense(mlp.gate_proj, 4096, 12288)
+            or not _dense(mlp.up_proj, 4096, 12288)):
+        clear_gate_window(mlp)
+        return False
+    if _gate_window(mlp) is not None:
+        return True
+    clear_gate_window(mlp)
+    left, right = mlp.gate_proj.weight, mlp.up_proj.weight
+    try:
+        data = _window_pack(
+            inputs=[left, right], template=[], grid=(3145728, 1, 1),
+            threadgroup=(128, 1, 1), output_shapes=[(384, 49408)], output_dtypes=[mx.uint32],
+        )[0]
+        mx.eval(data)
+    except (RuntimeError, MemoryError, ValueError):
+        return False
+    if (getattr(mlp, "training", True) or mlp.gate_proj.weight is not left
+            or mlp.up_proj.weight is not right):
+        return False
+    object.__setattr__(mlp, "_prefill_gate_window", ("exact_gate_extend", left, right, data))
+    return True
 
 
 # Only the MLP down projection adds a residual here. Attention already
@@ -661,6 +806,16 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
             output_shapes=[x.shape, (tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
+    if (rows in (895, 896) and gate_threads == 64 and tm == 4 and gate_tm == 2
+            and tiles == 14 and packed.shape == (14, 256, 4, 32, 8)):
+        window = _gate_window(mlp)
+        if window is not None:
+            act = _window_gate(
+                inputs=[packed, mlp.gate_proj.weight, mlp.up_proj.weight, lut, window],
+                template=[("TM", 2), ("TILES", 14)], grid=(14 * 768 * 32, 1, 1), threadgroup=(64, 1, 1),
+                output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
+            )[0]
+            return _linear_output(act, mlp.down_proj.weight, residual, down_threads)
     pipeline = rows in (895, 896) or partial_gate
     gate = _gate_pipeline if pipeline else _gate
     template = [("TM", gate_tm)]
