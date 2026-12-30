@@ -40,6 +40,53 @@ class GDNProjectionTests(unittest.TestCase):
                     output_shapes=[expected.shape], output_dtypes=[mx.bfloat16])
                 self.assertTrue(mx.array_equal(panel.view(mx.uint16), expected.view(mx.uint16)).item())
 
+    def test_rolling_convolution(self):
+        import mlx.core as mx
+
+        from sash import apple_gdn
+
+        # Use the four-row kernel as an independent reference. Its last tile
+        # loads replicated padding, while the rolling kernel stops at the end.
+        stats = mx.fast.metal_kernel(
+            name="reference_gdn_left_stats",
+            input_names=["prev", "src", "weight", "lut", "y_left"],
+            output_names=["q", "k", "v", "row_rstd"],
+            source="#define LEFT_STATS\n" + apple_gdn._head_conv_source,
+        )
+        lut = apple_gdn.silu_table()
+        key = mx.random.key(372)
+
+        def draw(*shape):
+            nonlocal key
+            key, sample = mx.random.split(key)
+            return mx.random.uniform(-1, 1, shape, dtype=mx.bfloat16, key=sample)
+
+        prev, weight = draw(1, 3, 8192), draw(4, 8192)
+        for rows in (895, 896):
+            x, y = draw(1, rows, 4096), draw(1, rows, 2048)
+
+            def apply(kernel, first, tile):
+                shapes = [(1, rows, h, 128) for h in (8, 8, 16)]
+                return kernel(
+                    inputs=[prev, x, weight, lut] + ([y] if first else []),
+                    template=[("FIRST", first), ("H", 16), ("D", tile)],
+                    grid=(((rows + tile - 1) // tile) * 16 * 32, 1, 1),
+                    threadgroup=(128, 1, 1),
+                    output_shapes=shapes + ([(1, rows, 16)] if first else []),
+                    output_dtypes=[mx.bfloat16] * 3 + ([mx.float32] if first else []),
+                )
+
+            for first, original, rolling in (
+                (0, apple_gdn._head_conv, apple_gdn._ring_head_conv),
+                (16, stats, apple_gdn._left_stats_conv),
+            ):
+                with self.subTest(rows=rows, first=first):
+                    reference = apply(original, first, 4)
+                    actual = apply(rolling, first, 32)
+                    for index, (a, b) in enumerate(zip(reference, actual, strict=True)):
+                        bits = mx.uint32 if index == 3 else mx.uint16
+                        self.assertTrue(mx.array_equal(a.view(bits), b.view(bits)).item(), index)
+
     def test_split_projection_bitwise(self):
         import mlx.core as mx
         import mlx.nn as nn
@@ -101,17 +148,24 @@ class GDNProjectionTests(unittest.TestCase):
         for rows in (895, 896):
             with (self.subTest(rows=rows),
                   patch.object(apple_dense, "_linear_output", wraps=apple_dense._linear_output) as full,
+                  patch.object(apple_gdn, "_ring_head_conv", wraps=apple_gdn._ring_head_conv) as head,
                   patch.object(apple_gdn, "_left_stats_conv", wraps=apple_gdn._left_stats_conv) as conv,
                   patch.object(apple_dense, "_linear_halves", wraps=apple_dense._linear_halves) as halves):
                 # The first layer always uses the separate convolution and gated projection.
                 expected = run(rows, 0)
                 full.assert_called_once()
+                head.assert_not_called()
                 conv.assert_not_called()
                 halves.assert_not_called()
                 packed = full.call_args.args[0]
 
                 actual = run(rows, 1)
-                conv.assert_called_once()
+                for start, op in ((0, head), (16, conv)):
+                    op.assert_called_once()
+                    options = op.call_args.kwargs
+                    self.assertEqual(dict(options["template"]), {"FIRST": start, "H": 16, "D": 32})
+                    self.assertEqual(options["grid"], (28 * 16 * 32, 1, 1))
+                    self.assertEqual(options["threadgroup"], (128, 1, 1))
                 halves.assert_called_once()
                 full.assert_called_once()
                 left, right = halves.call_args.kwargs["inputs"][:2]
@@ -125,10 +179,20 @@ class GDNProjectionTests(unittest.TestCase):
                     tail = panels[-1, :, -1, 16:, 4:].reshape(256, 2, 4, 2, 4)
                     check("padded row", tail[:, :, 3], tail[:, :, 2])
 
-                    # A later layer without tiled Z weights must use separate packing.
+                    # Tiling belongs to each projection independently. Removing
+                    # the Z tiles keeps the first convolution and separates packing.
                     with patch.dict(vars(gdn.in_proj_z), _mixed_prefill_tiles=None):
                         fallback = run(rows, 1)
                     self.assertEqual(full.call_count, 2)
+                    self.assertEqual(head.call_count, 2)
                     conv.assert_called_once()
                     halves.assert_called_once()
+                    check_result(fallback, expected)
+
+                    with patch.dict(vars(gdn.in_proj_qkv), _mixed_prefill_tiles=None):
+                        fallback = run(rows, 1)
+                    self.assertEqual(head.call_count, 2)
+                    self.assertEqual(conv.call_count, 2)
+                    self.assertEqual(halves.call_count, 2)
+                    self.assertEqual(full.call_count, 2)
                     check_result(fallback, expected)

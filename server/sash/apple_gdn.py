@@ -106,7 +106,7 @@ _head_conv_source = """
         uint t = t0 + dt;
         if (t >= T) return;
 #ifdef LEFT_STATS
-        // This group owns the same local Y0 head for all four rows.
+        // This group owns one local Y0 head across the convolution tile.
         uint index = t * 2048 + head * 128 + lane * 4;
         float acc_y = 0.0f;
         float value[4];
@@ -156,11 +156,107 @@ _head_conv = mx.fast.metal_kernel(
     source=_head_conv_source,
 )
 
+# Each lane starts with the three rows preceding its tile. Eight unrolled
+# steps rotate the four slots twice, leaving the oldest row in slot zero.
+# The first tile reads its history from the previous recurrent state.
+_ring_source = """
+    uint lane = thread_index_in_simdgroup;
+    uint row = thread_position_in_grid.x / 32;
+    uint T = src_shape[1];
+
+    uint t0 = (row / H) * D;
+    uint head = row % H;
+    bool qk = head < H / 2;
+    uint local0 = (qk ? head : head * 2) * 32 + lane;
+    uint full0 = local0 + (qk ? FIRST * 16 : (32 - H + FIRST) * 32);
+    auto w = reinterpret_cast<const device bfloat4*>(weight);
+    auto x = reinterpret_cast<const device bfloat4*>(src);
+    auto history = reinterpret_cast<const device bfloat4*>(prev);
+    constexpr uint block = 8;
+    bfloat4 input[2][4];
+    float4 wt[2][4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 2; ++j) {
+        uint d = local0 + j * (qk ? H * 16 : 32);
+        uint full = full0 + j * (qk ? 512 : 32);
+
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i)
+            wt[j][i] = float4(w[i * 2048 + full]);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 3; ++i) {
+            uint tx = t0 + i;
+            input[j][i] = (tx < 3) ? history[tx * 2048 + full] : x[(tx - 3) * (64 * H) + d];
+        }
+    }
+    #pragma clang loop unroll(disable)
+    for (uint start = 0; start < D; start += block) {
+        #pragma clang loop unroll(full)
+        for (uint dt = 0; dt < block; ++dt) {
+            uint t = t0 + start + dt;
+            if (t >= T) return;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint d = local0 + j * (qk ? H * 16 : 32);
+                input[j][(dt + 3) & 3] = x[t * (64 * H) + d];
+            }
+    #ifdef LEFT_STATS
+            // This group owns one local Y0 head across the convolution tile.
+            uint index = t * 2048 + head * 128 + lane * 4;
+            float acc_y = 0.0f;
+            float value[4];
+            for (uint j = 0; j < 4; ++j) {
+                value[j] = float(y_left[index + j]);
+                acc_y += value[j] * value[j];
+            }
+            float inv = metal::precise::rsqrt(simd_sum(acc_y) / 128.0f + 1.e-6f);
+            if (lane == 0) row_rstd[t * 16 + head] = inv;
+    #endif
+            bfloat4 y[2];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                float4 acc = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i)
+                    acc += float4(input[j][(dt + i) & 3]) * wt[j][i];
+                float sum = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i) {
+                    y[j][i] = lut[as_type<ushort>(bfloat(acc[i]))];
+                    sum += float(y[j][i]) * float(y[j][i]);
+                }
+                if (qk) {
+                    float rstd = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1.e-6f / 128.0f);
+                    bfloat scale = j ? bfloat(0.08838834764831845f) : bfloat(1.0f/128.0f);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 4; ++i)
+                        y[j][i] = bfloat(float(y[j][i]) * rstd) * scale;
+                }
+            }
+            if (qk) {
+                reinterpret_cast<device bfloat4*>(q)[t * (16 * H) + local0] = y[0];
+                reinterpret_cast<device bfloat4*>(k)[t * (16 * H) + local0] = y[1];
+            } else {
+                uint offset = t * (32 * H) + local0 - 32 * H;
+                reinterpret_cast<device bfloat4*>(v)[offset] = y[0];
+                reinterpret_cast<device bfloat4*>(v)[offset + 32] = y[1];
+            }
+        }
+    }
+    """
+
+_ring_head_conv = mx.fast.metal_kernel(
+    name="prefill_ring_head_conv_8",
+    input_names=["prev", "src", "weight", "lut"],
+    output_names=["q", "k", "v"],
+    source=_ring_source,
+)
+
 _left_stats_conv = mx.fast.metal_kernel(
-    name="lumine_gdn_left_stats_conv",
+    name="prefill_ring_stats_conv_8",
     input_names=["prev", "src", "weight", "lut", "y_left"],
     output_names=["q", "k", "v", "row_rstd"],
-    source="#define LEFT_STATS\n" + _head_conv_source,
+    source="#define LEFT_STATS\n" + _ring_source,
 )
 
 _image_conv = mx.fast.metal_kernel(
@@ -720,6 +816,22 @@ _mixed_source = _z_coordinates + """
 
 #ifdef FUSE_LEFT
     if (tc < 32) {
+        // Reuse four gain vectors across rows and each row scale across columns.
+        bfloat4 gains[4];
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 4; ++n) {
+            uint channel = (tc * 64 + n * 16 + c) % 128;
+            gains[n] = *(const device bfloat4*)(norm_weight + channel);
+        }
+        float scale[2][2];
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; ++h) {
+                uint t = min(tr * 32 + m * 16 + h * 8 + r, T - 1);
+                scale[m][h] = row_rstd[t * 16 + tc / 2];
+            }
+        }
         #pragma clang loop unroll(full)
         for (uint m = 0; m < 2; ++m) {
             #pragma clang loop unroll(full)
@@ -739,9 +851,9 @@ _mixed_source = _z_coordinates + """
                         uint2 previous = simd_shuffle_xor(as_type<uint2>(gates), 2);
                         if (row == 895) gates = as_type<bfloat4>(previous);
                     }
-                    float rstd = row_rstd[token * 16 + tc / 2];
+                    float rstd = scale[m][h];
                     for (uint j = 0; j < 4; ++j) {
-                        bfloat norm = norm_weight[ch % 128 + j] * bfloat(float(y_left[index + j]) * rstd);
+                        bfloat norm = gains[n][j] * bfloat(float(y_left[index + j]) * rstd);
                         float gate = float(gates[j]);
                         float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
                         float silu = gate * (gate < 0.0f ? tail : 1.0f - tail);
@@ -791,7 +903,7 @@ def _left_z_kernel():
     from sash.apple_affine import _header
 
     return mx.fast.metal_kernel(
-        name="prefill_mixed_z_left_conv",
+        name="prefill_mixed_z_gain_2",
         input_names=["x", "w", "q", "k", "v", "g", "beta", "initial",
                      "state_left", "raw_left", "raw_right", "y_left", "norm_weight", "row_rstd"],
         output_names=["y", "final", "z", "history", "packed_left"],
@@ -903,8 +1015,8 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None, *, p
         if cached and project and length in (895, 896):
             q, k, v, norms = _left_stats_conv(
                 inputs=[prev, rows, weight, lut, left_y],
-                template=[("FIRST", 16), ("H", 16), ("D", 4)],
-                grid=(((length + 3) // 4) * 16 * 32, 1, 1), threadgroup=(128, 1, 1),
+                template=[("FIRST", 16), ("H", 16), ("D", 32)],
+                grid=(((length + 31) // 32) * 16 * 32, 1, 1), threadgroup=(128, 1, 1),
                 output_shapes=[(1, length, h, 128) for h in (8, 8, 16)] + [(1, length, 16)],
                 output_dtypes=[mx.bfloat16] * 3 + [mx.float32],
             )
@@ -918,7 +1030,18 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None, *, p
                                (14, 128, 4, 32, 8)],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16, mx.bfloat16],
             )
-        q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
+        if (which == 1 and row_tiles and activate and image is None and project
+                and length in (895, 896) and rows.shape == (1, length, 4096)
+                and rows.dtype == mx.bfloat16):
+            q, k, v = _ring_head_conv(
+                inputs=[prev, rows, weight, lut],
+                template=[("FIRST", 0), ("H", 16), ("D", 32)],
+                grid=(((length + 31) // 32) * 16 * 32, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(1, length, h, 128) for h in (8, 8, 16)],
+                output_dtypes=[mx.bfloat16] * 3,
+            )
+        else:
+            q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
         if cached:
             return _cached_z_kernel()(
                 inputs=[panel, coeff, q, k, v, g, beta, initial, left_state, src, rows],
