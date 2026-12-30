@@ -87,6 +87,54 @@ class GateFixtureTests(unittest.TestCase):
             rounded = words[:, 0] + _even(sums - 2**23, 2**16)
             self.assertEqual(np.count_nonzero(rounded != self.gate), changed)
 
+    def test_depth_fragments(self):
+        # Give every element a unique integer. Check all 128 depth steps
+        # against the inverse packing map used by the full gate fixture.
+        slots = _addresses().reshape(64, -1)[:16, :16]
+        lane = np.arange(32)[:, None]
+        word = np.arange(8)
+        row = (((lane >> 2) & 4) | ((lane >> 1) & 3)) + 8 * (word // 4)
+        col = (((lane >> 2) & 2) | (lane & 1)) * 4 + word % 4
+        np.testing.assert_array_equal(slots[row, col], lane * 8 + word)
+
+        x = np.arange(64 * 4096, dtype=np.int32).reshape(64, 4096)
+        w = np.arange(32 * 4096, dtype=np.int32).reshape(32, 4096)
+        packed = x.reshape(4, 16, 256, 16).transpose(2, 0, 1, 3)
+        packed = packed[:, :, row, col].reshape(1024, 256)
+        step = np.arange(128)[:, None, None]
+        coeff = np.empty((128, 2, 2, 256), dtype=np.int32)
+        for d in range(2):
+            for n in range(2):
+                block = w[n * 16 + row, step * 32 + d * 16 + col]
+                coeff[:, d, n] = block.reshape(128, 256)
+        # The same two weight fragments serve both 32-row halves.
+        decoded = coeff[..., slots].transpose(2, 3, 0, 1, 4).reshape(32, 4096)
+        np.testing.assert_array_equal(decoded, w)
+        for half in range(2):
+            act = np.empty_like(coeff)
+            for m in range(2):
+                for d in range(2):
+                    act[:, m, d] = packed[np.arange(128) * 8 + d * 4 + 2 * half + m]
+            decoded = act[..., slots].transpose(1, 3, 0, 2, 4).reshape(32, 4096)
+            np.testing.assert_array_equal(decoded, x[32 * half:32 * (half + 1)])
+
+    def test_rectangle_coverage(self):
+        # Mark the complete 896 by 12288 plane in its native 16 by 16
+        # fragments. Each stripe ends with two transposed groups.
+        packed = np.zeros((14, 768, 4), dtype=np.int32)
+        for index in range(56 * 128):
+            stripe, part = divmod(index, 56)
+            if part < 54:
+                row, col = part % 18 * 3, stripe * 6 + part // 18 * 2
+                height, width = 3, 2
+            else:
+                row, col = 54, stripe * 6 + (part - 54) * 3
+                height, width = 2, 3
+            for m in range(row, row + height):
+                for n in range(col, col + width):
+                    packed[m // 4, n, m % 4] += 1
+        np.testing.assert_array_equal(packed, 1)
+
     def test_projection_groups(self):
         # Inspect one production-sized synthetic matrix at a time.
         for up in (False, True):

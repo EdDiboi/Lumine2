@@ -5,7 +5,23 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from experiment.benchmark_apple_loopback import check, gpu_interval, gpu_sample, summarize
+from experiment.benchmark_apple_loopback import check, gpu_interval, gpu_sample, requested_prefill, summarize
+
+
+class PrefillOptionTests(unittest.TestCase):
+    def test_requested_schedules(self):
+        for gate, split, label in (("rectangular", "1", "direct"), ("depth32", "shared", "shared")):
+            with self.subTest(gate=gate, split=split), patch.dict(
+                    os.environ, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
+                self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True))
+
+    def test_unknown_values_are_omitted(self):
+        for value in (None, "", "0", "unrecognized"):
+            with self.subTest(value=value), patch.dict(os.environ, clear=True):
+                if value is not None:
+                    for key in ("LUMINE_PREFILL_GATE", "LUMINE_SPLIT_Z", "LUMINE_QUERY_PANELS"):
+                        os.environ[key] = value
+                self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=False))
 
 
 class GPUAccountingTests(unittest.TestCase):

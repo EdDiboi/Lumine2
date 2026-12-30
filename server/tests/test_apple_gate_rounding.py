@@ -82,22 +82,30 @@ def _gate_launches(dense):
     """Observe the actual gate dispatch without retaining any input tensors."""
     calls = []
 
-    def observe(kernel):
+    def observe(name, kernel):
         def run(**kwargs):
-            calls.append((kwargs["grid"], kwargs["threadgroup"]))
+            calls.append((name, kwargs["grid"], kwargs["threadgroup"]))
             return kernel(**kwargs)
         return run
 
     with ExitStack() as stack:
-        for name in ("_gate_pipeline", "_grouped_gate"):
-            if hasattr(dense, name):
-                stack.enter_context(patch.object(dense, name, observe(getattr(dense, name))))
+        for name in ("_gate_pipeline", "_rect_gate", "_depth_gate"):
+            stack.enter_context(patch.object(dense, name, observe(name, getattr(dense, name))))
         yield calls
 
 
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
 class DenseGateRoundingTests(unittest.TestCase):
     def test_pair_boundaries_before_down(self):
+        self._check_layout(None)
+
+    def test_rectangles_and_wide_fallback(self):
+        self._check_layout("rectangular")
+
+    def test_depth_and_wide_fallback(self):
+        self._check_layout("depth32")
+
+    def _check_layout(self, setting):
         import mlx.core as mx
         import mlx.nn as nn
 
@@ -106,6 +114,10 @@ class DenseGateRoundingTests(unittest.TestCase):
             self.skipTest("requires the M5 matrix layout")
         from sash import apple_dense
         from sash.apple_gdn import silu_table
+
+        setting_patch = patch.object(apple_dense, "_prefill_gate", setting)
+        setting_patch.start()
+        self.addCleanup(setting_patch.stop)
 
         x, w, gate, scale = _case()
 
@@ -145,7 +157,11 @@ class DenseGateRoundingTests(unittest.TestCase):
                             mx.eval(result)
                         down.assert_called_once()
                         threads = 256 if wide else 64
-                        self.assertEqual(launches, [((14 * 768 * 32, 1, 1), (threads, 1, 1))])
+                        selected = None if wide else setting
+                        rectangular = selected == "rectangular"
+                        name = {None: "_gate_pipeline", "rectangular": "_rect_gate", "depth32": "_depth_gate"}[selected]
+                        groups = 56 * 128 if rectangular else 14 * 768
+                        self.assertEqual(launches, [(name, (groups * 32, 1, 1), (threads, 1, 1))])
                         self.assertEqual(down.call_args.args[3], threads)
                         self.assertEqual(result.shape, (14, 768, 4, 32, 8))
                         self.assertEqual(result.dtype, mx.bfloat16)

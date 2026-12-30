@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from os import getenv
 from time import perf_counter
 
 import mlx.core as mx
@@ -289,6 +290,202 @@ struct GateSlice {
     }
     current.multiply(total);
     """ + _gate_store,
+)
+
+
+# These optional M5 layouts keep the packed output consumed by the down projection.
+# Read the setting once, before compiling any prefill graphs.
+_prefill_gate = getenv("LUMINE_PREFILL_GATE")
+
+# Reuse each pair of weight fragments across two 32-row products.
+_depth_gate = mx.fast.metal_kernel(
+    name="prefill_gate_depth32",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_layout + """
+    constexpr uint TM = 4, packed_tm = 4, subtiles = 1, pairs = 1;
+    uint idx = thread_position_in_grid.x / 32;
+    uint tile = idx % 14, col = idx / 14;
+    auto a = (const device BF*)x + tile*1024*32 + lane;
+    uint offset = (col*16 + r)*4096 + c;
+    auto left = gate + offset;
+    auto right = up + offset;
+    Acc total[TM][2];
+    using namespace mpp::tensor_ops;
+    constexpr auto shape = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, metal::execution_simdgroup> op;
+    auto acts0 = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto acts1 = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto coeff = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    using L = metal::remove_addrspace_t<decltype(acts0)>;
+    using R = metal::remove_addrspace_t<decltype(coeff)>;
+    auto out0 = op.get_destination_cooperative_tensor<L, R, float>();
+    auto out1 = op.get_destination_cooperative_tensor<L, R, float>();
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        out0[i] = 0.0f;
+        out1[i] = 0.0f;
+    }
+    #pragma clang loop unroll(disable)
+    for (uint step = 0; step < 128; ++step) {
+        // Four consecutive 16-row fragments make one packed input panel.
+        // Read its top and bottom halves with the same 32-channel weights.
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d) {
+                BF word = a[(step*8+d*4+m)*32];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j)
+                    acts0[m*16+d*8+j] = word[j];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 2; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 2; ++n) {
+                auto w = (n ? right : left) + step*32+d*16;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; ++h) {
+                    bfloat4 word = *(const device bfloat4*)(w + h*8*4096);
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; ++j)
+                        coeff[d*16+n*8+h*4+j] = word[j];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d) {
+                BF word = a[(step*8+d*4+2+m)*32];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j)
+                    acts1[m*16+d*8+j] = word[j];
+            }
+        }
+        // Gate and up each own 16 columns in both products.
+        op.run(acts0, coeff, out0);
+        op.run(acts1, coeff, out1);
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < 2; ++m) {
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 2; ++n) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j) {
+                total[m][n][j] = out0[m*16+n*8+j];
+                total[m+2][n][j] = out1[m*16+n*8+j];
+            }
+        }
+    }
+    """ + _gate_store,
+)
+
+
+# Each group covers six 16-row or 16-column fragments in the same reduction order.
+_rect_gate = mx.fast.metal_kernel(
+    name="prefill_rectangular_gate",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_header + """
+struct GatePair {
+    BF g, u;
+
+    void load(const device bfloat* left, const device bfloat* right, uint k) thread {
+        #pragma clang loop unroll(full)
+        for (uint h = 0; h < 2; ++h) {
+            auto a = *(const device bfloat4*)(left + h*8*4096 + k);
+            auto b = *(const device bfloat4*)(right + h*8*4096 + k);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i) {
+                g[4*h + i] = a[i];
+                u[4*h + i] = b[i];
+            }
+        }
+    }
+};
+
+template <uint R, uint C>
+struct GateInput {
+    BF a[R];
+    GatePair w[C];
+
+    void load(const device BF* x, thread const uint (&start)[R], const device bfloat* g,
+              const device bfloat* u, uint s) thread {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < R; ++i)
+            a[i] = x[start[i] + s*128];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < C; ++j)
+            w[j].load(g + j*16*4096, u + j*16*4096, s*16);
+    }
+
+    void step(thread Acc (&sum)[6][2]) const thread {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < R; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < C; ++j) {
+                uint k = i*C + j;
+                accumulate(sum[k][0], sum[k][1], a[i], w[j].g, w[j].u);
+            }
+        }
+    }
+};
+
+template <uint R, uint C>
+inline void rect_gate(const device BF* x, const device bfloat* g, const device bfloat* u,
+                      uint row, uint col, uint lane, uint r, uint c,
+                      thread Acc (&sum)[6][2], thread uint (&slot)[6]) {
+    static_assert(R*C == 6, "six output fragments");
+    // Inputs and outputs both keep the original four-fragment row tiles.
+    // A 48-row group can cross a tile boundary.
+    uint start[R];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < R; ++i) {
+        uint m = row + i;
+        start[i] = (m/4*1024 + m%4)*32 + lane;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < C; ++j)
+            slot[i*C + j] = (m/4*768 + col + j)*4 + m%4;
+    }
+    uint offset = (col*16 + r)*4096 + c;
+    auto left = g + offset;
+    auto right = u + offset;
+    #pragma clang loop unroll(disable)
+    for (uint s = 0; s < 256; ++s) {
+        GateInput<R, C> current;
+        current.load(x, start, left, right, s);
+        current.step(sum);
+    }
+}
+""",
+    source=_layout + """
+    // Each stripe spans 56 row fragments and six output fragments.
+    // Split rows 0..53 into 18 groups of three. The final two rows use
+    // three columns per group to do the same amount of work.
+    uint index = thread_position_in_grid.x / 32;
+    uint part = index % 56;
+    uint col = index / 56 * 6;
+    auto inp = (const device BF*)x;
+    Acc total[6][2] = {};
+    uint slot[6];
+    if (part < 54) {
+        rect_gate<3, 2>(inp, gate, up, part % 18 * 3, col + part / 18 * 2, lane, r, c, total, slot);
+    } else {
+        rect_gate<2, 3>(inp, gate, up, 54, col + (part - 54) * 3, lane, r, c, total, slot);
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < 6; ++m) {
+        BF out;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; ++i) {
+            bfloat g = bfloat(total[m][0][i]);
+            bfloat u = bfloat(total[m][1][i]);
+            out[i] = lut[as_type<ushort>(g)] * u;
+        }
+        ((device BF*)y)[slot[m]*32 + lane] = out;
+    }
+""",
 )
 
 
@@ -666,9 +863,16 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     template = [("TM", gate_tm)]
     if pipeline:
         template.append(("TILES", tiles))
+    groups = tiles * 768
+    if rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14:
+        if _prefill_gate == "depth32":
+            gate, template = _depth_gate, []
+        elif _prefill_gate == "rectangular":
+            gate, template = _rect_gate, []
+            groups = 56 * (768 // 6)
     act = gate(
         inputs=[packed, mlp.gate_proj.weight, mlp.up_proj.weight, lut], template=template,
-        grid=(tiles * 768 * 32, 1, 1), threadgroup=(gate_threads, 1, 1),
+        grid=(groups * 32, 1, 1), threadgroup=(gate_threads, 1, 1),
         output_shapes=[(tiles, 768, tm, 32, 8)], output_dtypes=[mx.bfloat16],
     )[0]
     return _linear_output(act, mlp.down_proj.weight, residual, down_threads)

@@ -50,6 +50,28 @@ The prefill cache uses **1,472 MiB** of extra unified memory. It holds the secon
 
 Use a frozen checkpoint. The cache preserves every BF16 coefficient and the original accumulation order. Replacing a weight object causes fallback on its next eligible call. Restart the service after editing weights in place. To disable the cache, omit the variable or set it to `0`. It does not apply to affine checkpoints.
 
+### Compare BF16 prefill schedules
+
+On the M5 Max, these settings select alternate Metal kernels for eligible 895- and 896-row image panels. Set them before starting the server. An unset or unrecognized value keeps the original schedule for that operation. The options can be tested independently.
+
+| Variable | Values | Effect |
+|---|---|---|
+| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32` | Process 48 rows at a time, or use 64 rows and load 32 depth terms per step. Both keep the existing packed activation layout. Wide threadgroups use the original gate. |
+| `LUMINE_SPLIT_Z` | `1`, `shared` | Divide the recurrent Z projection into two halves. Read the weights directly or share each pair of tiles across four SIMD groups. Requires the BF16 prefill cache and matching packed weights. |
+| `LUMINE_QUERY_PANELS` | `1` | Normalize and rotate queries in the joint attention projection. Longer image panels keep the separate query kernel. |
+
+For example, start a comparison with all three changes enabled.
+
+```bash
+LUMINE_PACKED_PREFILL=1 LUMINE_PREFILL_GATE=depth32 \
+LUMINE_SPLIT_Z=shared LUMINE_QUERY_PANELS=1 \
+LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
+```
+
+The HTTP replay report records the recognized settings in `requested_prefill`. This field describes the request. An unsupported input or a missing cache can still select the original kernel. Check `runtime.packed_prefill` for cache availability.
+
+For a control run, keep `LUMINE_PACKED_PREFILL=1` and omit the other three schedule settings. Use the same frozen checkpoint, recorded inputs, cache settings and warmup for each run. Compare the output scores and cache contents before comparing latency. Measure both panel lengths and report the median and 95th percentile separately. Concurrent GPU workloads can change the ranking.
+
 ### When preparation helps
 
 In a two-frame Instant session, the next prompt reuses the current image and the reply just generated. A history slide changes the context of that image, so recurrent state has to be recomputed. With `--prepare-next-frame`, the model can do this after the reply is sent, while the client is waiting. A rapid follow-up request can cancel pending work. Once work has started, the next request waits on the same model thread. An immediate capture loop may leave too little time to benefit. There is no automatic delay in the client.

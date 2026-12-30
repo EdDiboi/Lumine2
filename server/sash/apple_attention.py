@@ -1,4 +1,6 @@
 """RMSNorm and partial multimodal RoPE for Qwen3.5 prefill."""
+from os import getenv
+
 import mlx.core as mx
 
 from sash import apple_sdpa
@@ -69,27 +71,17 @@ def prepare_qk(attn, qg, k, positions):
     return apply(qg, attn.q_norm, 16, 512), apply(k, attn.k_norm, 4, 256)
 
 
-# Each set of four query groups shares a launch with one K or V group.
+# Each K or V group shares its launch with two full or four partial query groups.
 # Use 48-row tiles for both projections on partial panels.
 # One K threadgroup owns a complete 256-channel head. Publish
 # the rounded projection in shared memory for the original RMS reduction.
-_joint = mx.fast.metal_kernel(
-    name="prefill_joint_rotary", header=_header,
-    input_names=["x", "src", "qw", "kw", "vw", "w", "positions", "freq", "selector"],
-    output_names=["y", "key", "value"],
-    source="""
-    uint group = threadgroup_position_in_grid.x;
-    constexpr uint stride = 5, rows = PARTIAL ? 48 : 32;
+_joint_start = """
     constexpr uint groups = PARTIAL ? 8 : 4, tiles = PARTIAL ? 19 : 28;
     uint kv = group / stride;
     threadgroup bfloat shared[rows*256];
     if (group % stride != stride - 1) {
-        uint query_index = group - kv;
-        constexpr uint TM = PARTIAL ? 3 : 4, N = 8192, K = 4096;
-        auto w = qw;
-#define JOINT_QUERY
-    """ + _linear_source + """
-#undef JOINT_QUERY
+        uint query_index = group - kv;"""
+_joint_end = """
         return;
     }
     """ + _layout + """
@@ -143,12 +135,144 @@ _joint = mx.fast.metal_kernel(
         device bfloat* out = key + (head*len + t)*256;
     """ + _rotary + """
     }
-    """,
+    """
+
+_joint = mx.fast.metal_kernel(
+    name="prefill_joint_rotary", header=_header,
+    input_names=["x", "src", "qw", "kw", "vw", "w", "positions", "freq", "selector"],
+    output_names=["y", "key", "value"],
+    source="""
+    uint group = threadgroup_position_in_grid.x;
+    constexpr uint stride = 5, rows = PARTIAL ? 48 : 32;""" + _joint_start + """
+        constexpr uint TM = PARTIAL ? 3 : 4, N = 8192, K = 4096;
+        auto w = qw;
+#define JOINT_QUERY
+    """ + _linear_source + """
+#undef JOINT_QUERY""" + _joint_end,
+)
+
+_query_panels = getenv("LUMINE_QUERY_PANELS") == "1"
+
+# Share each 32-row input across adjacent channel blocks in one SIMD group.
+# Normalize only the rounded queries, using the original reduction and rotary steps.
+_joint_mixed = mx.fast.metal_kernel(
+    name="prefill_joint_qk_4_1_32", header=_header,
+    input_names=["x", "src", "qw", "kw", "vw", "w", "qn", "positions", "freq", "selector"],
+    output_names=["y", "key", "value", "query"],
+    source="""
+    uint group = threadgroup_position_in_grid.x;
+    constexpr uint stride = PARTIAL ? 5 : 3, rows = PARTIAL ? 48 : 32;""" + _joint_start + """
+
+        using namespace mpp::tensor_ops;
+        constexpr auto desc = matmul2d_descriptor(
+            32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, metal::execution_simdgroup> op;
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint len = src_shape[1];
+        uint tile = query_index % tiles;
+        uint block = query_index / tiles;
+        uint head = block;
+        bool gate = false;
+        uint start = sg * 64;
+        uint first = (tile/2)*256*4 + (tile%2)*2;
+        auto matrix = (device bfloat*)qw + (head*512 + (gate ? 256 : 0) + start)*4096;
+        auto a = op.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
+        auto b = tensor(matrix, extents<int,32,32>(), array<int,2>{1,4096});
+        auto acc0 = op.get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,float>();
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc0.get_capacity(); ++i) acc0[i] = 0.0f;
+        auto acc1 = op.get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,float>();
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc1.get_capacity(); ++i) acc1[i] = 0.0f;
+        auto acc2 = op.get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,float>();
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc2.get_capacity(); ++i) acc2[i] = 0.0f;
+        auto acc3 = op.get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,float>();
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc3.get_capacity(); ++i) acc3[i] = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint k=0; k<4096; k+=32) {
+            #pragma clang loop unroll(full)
+            for (ushort i=0; i<a.get_capacity(); i+=8) {
+                auto loc = a.get_multidimensional_index(i);
+                uint slot = first + (k+loc[0])/16*4 + loc[1]/16;
+                BF v = ((const device BF*)x)[slot*32 + lane];
+                #pragma clang loop unroll(full)
+                for (ushort j=0; j<8; ++j) a[i+j] = v[j];
+            }
+            auto w0 = tensor(matrix+k+0*4096, extents<int,32,32>(), array<int,2>{1,4096});
+            op.run(a, w0, acc0);
+            auto w1 = tensor(matrix+k+32*4096, extents<int,32,32>(), array<int,2>{1,4096});
+            op.run(a, w1, acc1);
+            auto w2 = tensor(matrix+k+256*4096, extents<int,32,32>(), array<int,2>{1,4096});
+            op.run(a, w2, acc2);
+            auto w3 = tensor(matrix+k+288*4096, extents<int,32,32>(), array<int,2>{1,4096});
+            op.run(a, w3, acc3);
+        }
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc0.get_capacity(); i+=4) {
+            auto loc = acc0.get_multidimensional_index(i);
+            uint yr = loc[1], ch = start + 0 + loc[0];
+            uint t = tile*rows + yr;
+            bfloat4 v;
+            #pragma clang loop unroll(full)
+            for (ushort j=0; j<4; ++j) v[j] = bfloat(acc0[i+j]);
+            if (!gate) *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
+            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+        }
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc1.get_capacity(); i+=4) {
+            auto loc = acc1.get_multidimensional_index(i);
+            uint yr = loc[1], ch = start + 32 + loc[0];
+            uint t = tile*rows + yr;
+            bfloat4 v;
+            #pragma clang loop unroll(full)
+            for (ushort j=0; j<4; ++j) v[j] = bfloat(acc1[i+j]);
+            if (!gate) *(threadgroup bfloat4*)(shared + yr*256 + ch) = v;
+            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+        }
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc2.get_capacity(); i+=4) {
+            auto loc = acc2.get_multidimensional_index(i);
+            uint yr = loc[1], ch = start + 256 + loc[0];
+            uint t = tile*rows + yr;
+            bfloat4 v;
+            #pragma clang loop unroll(full)
+            for (ushort j=0; j<4; ++j) v[j] = bfloat(acc2[i+j]);
+            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+        }
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<acc3.get_capacity(); i+=4) {
+            auto loc = acc3.get_multidimensional_index(i);
+            uint yr = loc[1], ch = start + 288 + loc[0];
+            uint t = tile*rows + yr;
+            bfloat4 v;
+            #pragma clang loop unroll(full)
+            for (ushort j=0; j<4; ++j) v[j] = bfloat(acc3[i+j]);
+            if (t<len) *(device bfloat4*)(y + t*8192 + head*512 + (gate ? 256 : 0) + ch) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint d = lane*4;
+        #pragma clang loop unroll(disable)
+        for (uint yr=sg; yr<rows; yr+=groups) {
+            uint t = tile*rows + yr;
+            if (t>=len) break;
+            const threadgroup bfloat* x = shared + yr*256;
+            device bfloat* out = query + (head*len + t)*256;
+            const device bfloat* w = qn;
+    """ + _rotary + """
+        }
+    """ + _joint_end,
 )
 
 
 def joint_qkv(attn, packed, x, positions):
-    """Project one full image panel and normalize K in the same dispatch."""
+    """Normalize K during projection. Optionally normalize Q in the same call for 895 or 896 rows."""
     n = x.shape[1]
     shape = (19, 256, 3, 32, 8) if n > 896 else (14, 256, 4, 32, 8)
     if (not 895 <= n <= 912 or packed.shape != shape or packed.dtype != mx.bfloat16
@@ -156,13 +280,20 @@ def joint_qkv(attn, packed, x, positions):
         raise ValueError("Joint attention requires a BF16 image panel and matching rotary positions")
     rot = attn.rotary_emb
     args = [positions, rot.inv_freq, rot.position_selector]
+    inputs = [packed, x, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight]
+    shapes = [(1, n, 8192), (1, 4, n, 256), (1, 4, n, 256)]
+    if _query_panels and n <= 896:
+        qg, k, v, q = _joint_mixed(
+            inputs=[*inputs, attn.q_norm.weight, *args], template=[("PARTIAL", False)],
+            grid=(28 * 8 * 3 * 128, 1, 1), threadgroup=(128, 1, 1),
+            output_shapes=[*shapes, (1, 16, n, 256)], output_dtypes=[mx.bfloat16] * 4,
+        )
+        return qg, q, k, v
     tiles, threads = (19, 256) if n > 896 else (28, 128)
     qg, k, v = _joint(
-        inputs=[packed, x, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight, *args],
-        template=[("PARTIAL", n > 896)],
+        inputs=[*inputs, *args], template=[("PARTIAL", n > 896)],
         grid=(tiles * 8 * 5 * threads, 1, 1), threadgroup=(threads, 1, 1),
-        output_shapes=[(1, n, 8192), (1, 4, n, 256), (1, 4, n, 256)],
-        output_dtypes=[mx.bfloat16] * 3,
+        output_shapes=shapes, output_dtypes=[mx.bfloat16] * 3,
     )
     q = _kernel(
         inputs=[qg, attn.q_norm.weight, *args], template=[("HEADS", 16), ("PITCH", 512)],

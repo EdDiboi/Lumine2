@@ -128,17 +128,21 @@ class DenseMergeTests(unittest.TestCase):
         norm.weight = mx.random.normal((4096,), dtype=mx.bfloat16)
         layer = SimpleNamespace(is_linear=False, input_layernorm=norm, self_attn=attn)
 
-        def run(joint):
+        def run(joint, *, panels=False):
             cache = KVCache()
             if offset:
                 cache.state = prefix
                 cache.prefix_cache_reserve(3328)
-            with (patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as fused,
+            with (patch.object(apple_attention, "_query_panels", panels),
+                  patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as fused,
+                  patch.object(apple_attention, "_joint_mixed", wraps=apple_attention._joint_mixed) as mixed,
                   patch.object(apple_dense, "_kv", wraps=apple_dense._kv) as separate,
                   patch.object(apple_sdpa, "attention", wraps=apple_sdpa.attention) as sdpa):
                 out = apple_attention.attention(attn, x, cache, pos, "causal", packed=panel, joint=joint)
             use_joint = joint and 895 <= n <= 912
-            self.assertEqual((fused.call_count, separate.call_count), (int(use_joint), int(n <= 912 and not use_joint)))
+            self.assertEqual(mixed.call_count, int(use_joint and panels and n <= 896))
+            self.assertEqual(fused.call_count, int(use_joint and (not panels or n > 896)))
+            self.assertEqual(separate.call_count, int(n <= 912 and not use_joint))
             self.assertEqual(cache.offset, offset + n)
             sdpa.assert_called_once()
             q, k, v = sdpa.call_args.args
@@ -161,13 +165,15 @@ class DenseMergeTests(unittest.TestCase):
                     pos = mx.repeat(pos, 2, axis=-1)[..., ::2]
                 # The independent final-layer path leaves Q outside the KV cache graph.
                 expected = run(False)
-                actual = run(True)
-                labels = ("Q/G", "Q", "cached K", "cached V", "output")
-                for name, got, ref in zip(labels, actual, expected, strict=True):
-                    self.assertEqual(got.shape, ref.shape, name)
-                    self.assertEqual(got.dtype, mx.bfloat16, name)
-                    self.assertEqual(ref.dtype, got.dtype, name)
-                    self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item(), name)
+                for panels in ((False, True) if n in (895, 896) else (True,)):
+                    with self.subTest(panels=panels):
+                        actual = run(True, panels=panels)
+                        labels = ("Q/G", "Q", "cached K", "cached V", "output")
+                        for name, got, ref in zip(labels, actual, expected, strict=True):
+                            self.assertEqual(got.shape, ref.shape, name)
+                            self.assertEqual(got.dtype, mx.bfloat16, name)
+                            self.assertEqual(ref.dtype, got.dtype, name)
+                            self.assertTrue(mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item(), name)
 
     def test_affine_system_preserves_short_attention_and_kv_reductions(self):
         import mlx.core as mx
@@ -270,25 +276,30 @@ class DenseMergeTests(unittest.TestCase):
                       patch.object(apple_dense, "dense_qkv", return_value=None)):
                     expected = run()
                     mx.eval(*expected)
-                with (patch.object(apple_gdn, "split_update", wraps=apple_gdn.split_update) as split,
-                      patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as joint,
-                      patch.object(apple_sdpa, "_long", wraps=apple_sdpa._long) as sdpa):
-                    actual = run()
-                eligible = rows <= 912
-                self.assertEqual(split.call_count, 2 if eligible else 0)
-                self.assertEqual(joint.call_count, int(eligible))
-                if rows + offset >= 2048:
-                    sdpa.assert_called_once()
-                    self.assertEqual(sdpa.call_args.args[3], rows + offset)
-                    self.assertEqual(sdpa.call_args.kwargs["panel"], eligible)
-                else:
-                    sdpa.assert_not_called()
-                labels = ("hidden", "conv", "state", "K", "V", "next conv", "next state")
-                for name, got, ref in zip(labels, actual, expected, strict=True):
-                    self.assertEqual(got.shape, ref.shape, name)
-                    self.assertEqual(got.dtype, ref.dtype, name)
-                    bits = mx.uint32 if ref.dtype == mx.float32 else mx.uint16
-                    self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
+                for panels in ((False, True) if rows in (895, 896) else (True,)):
+                    with self.subTest(panels=panels):
+                        with (patch.object(apple_attention, "_query_panels", panels),
+                              patch.object(apple_gdn, "split_update", wraps=apple_gdn.split_update) as split,
+                              patch.object(apple_attention, "_joint", wraps=apple_attention._joint) as joint,
+                              patch.object(apple_attention, "_joint_mixed", wraps=apple_attention._joint_mixed) as mixed,
+                              patch.object(apple_sdpa, "_long", wraps=apple_sdpa._long) as sdpa):
+                            actual = run()
+                        eligible = rows <= 912
+                        self.assertEqual(split.call_count, 2 if eligible else 0)
+                        self.assertEqual(mixed.call_count, int(eligible and panels and rows <= 896))
+                        self.assertEqual(joint.call_count, int(eligible and (not panels or rows > 896)))
+                        if rows + offset >= 2048:
+                            sdpa.assert_called_once()
+                            self.assertEqual(sdpa.call_args.args[3], rows + offset)
+                            self.assertEqual(sdpa.call_args.kwargs["panel"], eligible)
+                        else:
+                            sdpa.assert_not_called()
+                        labels = ("hidden", "conv", "state", "K", "V", "next conv", "next state")
+                        for name, got, ref in zip(labels, actual, expected, strict=True):
+                            self.assertEqual(got.shape, ref.shape, name)
+                            self.assertEqual(got.dtype, ref.dtype, name)
+                            bits = mx.uint32 if ref.dtype == mx.float32 else mx.uint16
+                            self.assertTrue(mx.array_equal(got.view(bits), ref.view(bits)).item(), name)
 
     def test_merged_hidden_and_cache_bits(self):
         import mlx.core as mx

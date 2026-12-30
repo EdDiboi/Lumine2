@@ -25,6 +25,15 @@ from unittest.mock import patch
 from xml.parsers.expat import ExpatError
 
 
+def requested_prefill():
+    """Record recognized schedule requests independently of runtime eligibility."""
+    gate = os.environ.get("LUMINE_PREFILL_GATE")
+    split = os.environ.get("LUMINE_SPLIT_Z")
+    return dict(gate=gate if gate in ("rectangular", "depth32") else "default",
+                split_z={"1": "direct", "shared": "shared"}.get(split, "default"),
+                query_panels=os.environ.get("LUMINE_QUERY_PANELS") == "1")
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
@@ -251,6 +260,7 @@ def run_session(args, settings, prompt, images, backend_module, create_app, serv
 
 def replay(args):
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    requested = requested_prefill()
     root = args.root.resolve()
     sys.path[:0] = [str(root / path) for path in ("server", "client", "tests/lan")]
     sys.path.append(str(Path(__file__).resolve().parent))
@@ -298,7 +308,8 @@ def replay(args):
         summary["gpu_accounting"] = accounting
     return dict(settings=settings, prompt=sha256(prompt.encode()).hexdigest(), mlx=mx.__version__,
                 mlx_vlm=version("mlx-vlm"), model_config=sha256((args.model_path / "config.json").read_bytes()).hexdigest(),
-                runtime=runtime, gap_ms=args.gap_ms, prepare_next_frame=args.prepare_next_frame,
+                runtime=runtime, requested_prefill=requested, gap_ms=args.gap_ms,
+                prepare_next_frame=args.prepare_next_frame,
                 summary=summary, turns=turns)
 
 
