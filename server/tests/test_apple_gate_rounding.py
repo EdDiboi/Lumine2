@@ -1,4 +1,5 @@
 """Check both 895/896-row dense gate schedules on M5 using generated BF16 inputs."""
+from contextlib import ExitStack, contextmanager
 import importlib.util
 from types import SimpleNamespace
 import unittest
@@ -76,6 +77,24 @@ def _expected(gate, tags, scale, lut):
     return panel.transpose(4, 0, 2, 5, 3, 6, 1, 7).reshape(768, 4, 32, 8)
 
 
+@contextmanager
+def _gate_launches(dense):
+    """Observe the actual gate dispatch without retaining any input tensors."""
+    calls = []
+
+    def observe(kernel):
+        def run(**kwargs):
+            calls.append((kwargs["grid"], kwargs["threadgroup"]))
+            return kernel(**kwargs)
+        return run
+
+    with ExitStack() as stack:
+        for name in ("_gate_pipeline", "_grouped_gate"):
+            if hasattr(dense, name):
+                stack.enter_context(patch.object(dense, name, observe(getattr(dense, name))))
+        yield calls
+
+
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
 class DenseGateRoundingTests(unittest.TestCase):
     def test_pair_boundaries_before_down(self):
@@ -119,13 +138,15 @@ class DenseGateRoundingTests(unittest.TestCase):
                     with self.subTest(rows=rows, wide=wide, kind=kind):
                         schedule = apple_dense.PanelSchedule()
                         schedule.wide = wide
-                        with schedule.measure(rows), patch.object(
+                        with _gate_launches(apple_dense) as launches, schedule.measure(rows), patch.object(
                                 apple_dense, "_linear_output", side_effect=lambda panel, *_: panel) as down:
                             result = apple_dense.dense_mlp(mlp, src, lut, src)
                             self.assertIsNotNone(result)
                             mx.eval(result)
                         down.assert_called_once()
-                        self.assertEqual(down.call_args.args[3], 256 if wide else 64)
+                        threads = 256 if wide else 64
+                        self.assertEqual(launches, [((14 * 768 * 32, 1, 1), (threads, 1, 1))])
+                        self.assertEqual(down.call_args.args[3], threads)
                         self.assertEqual(result.shape, (14, 768, 4, 32, 8))
                         self.assertEqual(result.dtype, mx.bfloat16)
                         words = np.asarray(lut.view(mx.uint16))
