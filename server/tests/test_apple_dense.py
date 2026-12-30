@@ -180,10 +180,10 @@ class DensePrefillTests(unittest.TestCase):
         table = mx.array(np.arange(65536, dtype=np.uint16) ^ 0x8041).view(mx.bfloat16)
         indices = np.array([0x3F80, 0x3F82, 0x4980, 0xAF80], dtype=np.uint16)
         expected = mx.array(np.tile(indices ^ 0x8041, 2))
-        for threads in (64, 256):
-            with self.subTest(threads=threads):
+        for tm, threads in ((2, 64), (2, 256), (4, 64)):
+            with self.subTest(tm=tm, threads=threads):
                 actual = _gate_pipeline(
-                    inputs=[panel, gate, up, table], template=[("TM", 2), ("TILES", 14)],
+                    inputs=[panel, gate, up, table], template=[("TM", tm), ("TILES", 14)],
                     grid=(14 * 768 * 32, 1, 1), threadgroup=(threads, 1, 1),
                     output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
                 )[0]
@@ -216,13 +216,14 @@ class DensePrefillTests(unittest.TestCase):
         unit[:, 4095] = 1
         identity = mx.array(np.arange(65536, dtype=np.uint16)).view(mx.bfloat16)
         for name, gate, up in (("gate", projection, unit), ("up", unit, projection)):
-            with self.subTest(projection=name):
-                actual = _gate_pipeline(
-                    inputs=[panel, gate, up, identity], template=[("TM", 2), ("TILES", 14)],
-                    grid=(14 * 768 * 32, 1, 1), threadgroup=(64, 1, 1),
-                    output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
-                )[0]
-                self.assertTrue(mx.all(actual.view(mx.uint16) == expected).item())
+            for tm in (2, 4):
+                with self.subTest(projection=name, tm=tm):
+                    actual = _gate_pipeline(
+                        inputs=[panel, gate, up, identity], template=[("TM", tm), ("TILES", 14)],
+                        grid=(14 * 768 * 32, 1, 1), threadgroup=(64, 1, 1),
+                        output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
+                    )[0]
+                    self.assertTrue(mx.all(actual.view(mx.uint16) == expected).item())
 
     def test_mlp_matches_native(self):
         import mlx.core as mx

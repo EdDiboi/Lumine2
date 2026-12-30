@@ -84,7 +84,7 @@ def _gate_launches(dense):
 
     def observe(kernel):
         def run(**kwargs):
-            calls.append((kwargs["grid"], kwargs["threadgroup"]))
+            calls.append((kwargs["grid"], kwargs["threadgroup"], kwargs["template"]))
             return kernel(**kwargs)
         return run
 
@@ -145,7 +145,8 @@ class DenseGateRoundingTests(unittest.TestCase):
                             mx.eval(result)
                         down.assert_called_once()
                         threads = 256 if wide else 64
-                        self.assertEqual(launches, [((14 * 768 * 32, 1, 1), (threads, 1, 1))])
+                        template = [("TM", 2 if wide else 4), ("TILES", 14)]
+                        self.assertEqual(launches, [((14 * 768 * 32, 1, 1), (threads, 1, 1), template)])
                         self.assertEqual(down.call_args.args[3], threads)
                         self.assertEqual(result.shape, (14, 768, 4, 32, 8))
                         self.assertEqual(result.dtype, mx.bfloat16)

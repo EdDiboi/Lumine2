@@ -217,10 +217,10 @@ _gate = mx.fast.metal_kernel(
     """ + _project + _gate_store,
 )
 
-# Split a 64-row panel into two 32-row multiplies. Partial windows use
-# 19 or 38 tiles of 48 rows, keeping the same order along K.
+# A full panel can use one 64-row multiply or two 32-row multiplies.
+# Partial windows use 19 or 38 tiles of 48 rows. All keep the same K order.
 _gate_pipeline = mx.fast.metal_kernel(
-    name="prefill_panel_dense_gate_pipeline",
+    name="prefill_panel_dense_gate_12_3",
     input_names=["x", "gate", "up", "lut"], output_names=["y"],
     header=_header + """
 // Keep the next K slice ready while multiplying the current slice.
@@ -258,13 +258,25 @@ struct GateSlice {
 """,
     source=_layout + """
     constexpr uint pairs = TM == 2 ? 2 : 1;
-    constexpr uint packed_tm = TM == 2 ? 4 : 3, subtiles = packed_tm / TM;
+    constexpr uint packed_tm = TM == 3 ? 3 : 4, subtiles = packed_tm / TM;
     using Slice = GateSlice<TM, 2*pairs, packed_tm>;
     uint idx = thread_position_in_grid.x / 32;
     uint tile, col;
     if constexpr (TM == 2) {
         tile = idx % (2*TILES);
         col = idx / (2*TILES);
+    } else if constexpr (TM == 4) {
+        // Both SIMD groups share one 16-channel gate and up block.
+        constexpr uint width = 12;
+        uint block = idx / (2 * width);
+        uint band = block / 7;
+        uint row_pair = block % 7;
+        uint column = (idx / 2) % width;
+        // Finish each pass next to the first column of the next pass.
+        if (row_pair & 1u) column = width - 1 - column;
+        if (band & 1u) row_pair = 6 - row_pair;
+        tile = row_pair * 2 + (idx & 1u);
+        col = band * width + column;
     } else if constexpr (TILES == 19) {
         tile = idx % 19;
         col = idx / 19;
@@ -661,6 +673,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
             output_shapes=[x.shape, (tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
+    if rows in (895, 896) and gate_threads == 64:
+        gate_tm = 4
     pipeline = rows in (895, 896) or partial_gate
     gate = _gate_pipeline if pipeline else _gate
     template = [("TM", gate_tm)]
