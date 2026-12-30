@@ -712,10 +712,7 @@ def dense_qkv(attn, x, split_kv, *, packed=None, positions=None):
 # Write gated RMSNorm straight to the left operand of the dense GDN output
 # projection. Match apple_gdn.gated_norm's four values per lane, two BF16
 # RMSNorm roundings, and FP32 gate. Repeat the last input for padded rows.
-_gated_pack = mx.fast.metal_kernel(
-    name="prefill_dense_gdn_pack_paired",
-    input_names=["x", "right", "z", "weight"], output_names=["out"],
-    source="""
+_gated_pack_source = """
     using Fragment = vec<bfloat, 8>;
     uint lane = thread_index_in_simdgroup;
     uint gid = threadgroup_position_in_grid.x;
@@ -753,7 +750,18 @@ _gated_pack = mx.fast.metal_kernel(
     uint k = head * 8 + lane / 4;
     uint slot = ((row & 4) << 2) | ((row & 3) << 1) | ((lane & 2) << 2) | (lane & 1);
     ((device Fragment*)out)[((tile * 256 + k) * TM + m) * 32 + slot] = values;
-""",
+"""
+
+_gated_pack = mx.fast.metal_kernel(
+    name="prefill_dense_gdn_pack_paired",
+    input_names=["x", "right", "z", "weight"], output_names=["out"],
+    source=_gated_pack_source,
+)
+
+_halves_pack = mx.fast.metal_kernel(
+    name="prefill_dense_gdn_pack_halves",
+    input_names=["x", "right", "z", "second_z", "weight"], output_names=["out"],
+    source=_gated_pack_source.replace("float(z[base + j])", "float((head < 16 ? z : second_z)[index + j])"),
 )
 
 
@@ -766,8 +774,16 @@ def dense_gated_project(proj, x, z, weight, *, right=None):
         return None
     tm = _row_blocks(rows)
     tiles = (rows + 16 * tm - 1) // (16 * tm)
-    packed = _gated_pack(
-        inputs=[x, x if right is None else right, z, weight],
+    if isinstance(z, tuple):
+        if (rows not in (895, 896) or right is None or len(z) != 2
+                or not all(t.shape == x.shape == (1, rows, 16, 128)
+                           and t.dtype == x.dtype == mx.bfloat16 for t in (*z, right))):
+            return None
+        pack, args = _halves_pack, [x, right, *z, weight]
+    else:
+        pack, args = _gated_pack, [x, x if right is None else right, z, weight]
+    packed = pack(
+        inputs=args,
         template=[("TM", tm), ("SPLIT", right is not None)],
         grid=(tiles * tm * 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16],

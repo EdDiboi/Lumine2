@@ -1,6 +1,7 @@
 """Single-sequence BF16 Qwen3.5 convolution, SiLU and head normalization."""
 
 from functools import lru_cache
+from os import getenv
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -760,6 +761,129 @@ def split_tail(src, other):
     return mx.concatenate([t for pair in zip(left, right, strict=True) for t in pair], axis=-1)
 
 
+# Split the Z projection across both recurrent updates. The first update
+# reads a 32-row input tile once for 64 QKV and 32 Z channels. The second
+# computes the remaining 2,048 Z channels in parallel with the cache writes.
+_split_z = getenv("LUMINE_SPLIT_Z")
+_split_z_source = _z_coordinates + """
+    uint gid = threadgroup_position_in_grid.x;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint T = q_shape[1];
+#ifdef STORE_CACHE
+    if (gid - 128u < 64u) {
+        uint id = (gid - 128u) * 128 + thread_position_in_threadgroup.x;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; ++j) {
+            uint i = id + j * 8192;
+            ((device uint4*)final)[i] = ((const device uint4*)state_left)[i];
+        }
+        if (id < 1536) {
+            uint col = id % 512;
+            uint origin = (T - 3) * 512 + id;
+            // Each half has 128 Q, 128 K and 256 V vectors per row.
+            uint dest = id / 512 * 1024 + col + min(col / 128, 2u) * 128;
+            auto out = (device uint4*)history;
+            out[dest] = ((const device uint4*)raw_left)[origin];
+            out[dest + (col < 256 ? 128 : 256)] = ((const device uint4*)raw_right)[origin];
+        }
+        return;
+    }
+    if (gid >= 192u) gid -= 64u;
+    // Compact 352 groups to 288 after removing 64 cache groups.
+    gid = gid < 128u ? gid + 160u : gid - 128u;
+    constexpr uint first = 16, heads = 16, cols = 4;
+#else
+    gid = gid < 128u ? gid + 384u : gid - 128u;
+    constexpr uint first = 0, heads = 16, cols = 6;
+#endif
+    if (gid < 64u) {
+        uint h = (gid * 4 + sg) / 16;
+        uint group = (gid * 4 + sg) % 16;
+    """ + _split_body + """
+        return;
+    }
+    // Each 64-row activation tile holds four 16-row fragments per step.
+    uint tile = (gid - 64u) * 4u + sg;
+    uint tr = tile % 28u, tc = tile / 28u;
+    auto ap = (const device BF*)x + (tr / 2 * 1024 + tr % 2 * 2) * 32 + lane;
+#ifdef STORE_CACHE
+    auto wp = (const device BF*)w + (tc + 32) * 1024 * 32 + lane;
+#else
+    auto wp = (const device BF*)w + tc * 1024 * 32 + lane;
+    auto zp = (const device BF*)second + (tc / 2 * 1024 + tc % 2 * 2) * 32 + lane;
+#endif
+    Acc acc[2][cols] = {};
+    #pragma clang loop unroll(disable)
+    for (uint p = 0; p < 256; ++p) {
+        BF a[2], b[cols];
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m)
+            a[m] = ap[(p * 4 + m) * 32];
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 4; ++n)
+            b[n] = wp[(p * 4 + n) * 32];
+#ifndef STORE_CACHE
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 2; ++n)
+            b[n+4] = zp[(p * 4 + n) * 32];
+#endif
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < cols; n += 2) {
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < 2; ++m)
+                accumulate(acc[m][n], acc[m][n+1], a[m], b[n], b[n+1]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < 2; ++m) {
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < cols; ++n) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                uint row = tr * 32 + m * 16 + i * 8 + r;
+                if (row >= T) continue;
+                bfloat4 word;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4; ++j)
+                    word[j] = bfloat(acc[m][n][i*4+j]);
+#ifdef STORE_CACHE
+                *(device bfloat4*)(z + row*2048 + tc*64 + n*16 + c) = word;
+#else
+                if (n < 4) {
+                    *(device bfloat4*)(other + row*4096 + tc*64 + n*16 + c) = word;
+                } else {
+                    *(device bfloat4*)(z + row*2048 + tc*32 + (n-4)*16 + c) = word;
+                }
+#endif
+            }
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _coupled_projection():
+    from sash.apple_affine import _header
+
+    return mx.fast.metal_kernel(
+        name="prefill_split_z_front",
+        input_names=["x", "w", "second", "q", "k", "v", "g", "beta", "initial"],
+        output_names=["y", "final", "other", "z"], header=_header, source=_split_z_source,
+    )
+
+
+@lru_cache(maxsize=1)
+def _finish_recurrence():
+    from sash.apple_affine import _header
+
+    return mx.fast.metal_kernel(
+        name="prefill_split_z_tail",
+        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial", "state_left", "raw_left", "raw_right"],
+        output_names=["y", "final", "history", "z"], header=_header,
+        source="#define STORE_CACHE\n" + _split_z_source,
+    )
+
+
 def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     """Project QKV in two independent head groups and overlap both updates."""
     length = x.shape[1]
@@ -804,6 +928,32 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     tiles = max(256, 64 * groups)
 
     panel_layout = 3 if packed and panel.shape[2] == 3 else packed
+
+    if (_split_z == "1" and dense and activate and image is None and not start
+            and packed and panel_layout == 1
+            and length in (895, 896) and panel.shape == (14, 256, 4, 32, 8)
+            and src.shape == (1, length, 4096) and src.dtype == panel.dtype == mx.bfloat16):
+        a = vars(gdn.in_proj_qkv).get("_mixed_prefill_tiles")
+        b = vars(gdn.in_proj_z).get("_mixed_prefill_tiles")
+        if (isinstance(a, tuple) and isinstance(b, tuple) and len(a) == len(b) == 2
+                and a[0] is gdn.in_proj_qkv.weight and b[0] is gdn.in_proj_z.weight
+                and a[1].shape == b[1].shape == (4096, 4096)
+                and a[1].dtype == b[1].dtype == mx.bfloat16):
+            q, k, v = _conv_heads(prev, src, weight, lut, 0, 16)
+            y0, f0, other, z0 = _coupled_projection()(
+                inputs=[panel, a[1], b[1], q, k, v, g, beta, initial], template=[],
+                grid=(65536, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[v.shape, (1, 16, 128, 128), src.shape, v.shape],
+                output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
+            )
+            q, k, v = _conv_heads(prev, other, weight, lut, 16, 16)
+            y1, final, tail, z1 = _finish_recurrence()(
+                inputs=[panel, b[1], q, k, v, g, beta, initial, f0, src, other], template=[],
+                grid=(45056, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[v.shape, (1, 32, 128, 128), (1, 3, 8192), v.shape],
+                output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
+            )
+            return (y0, y1), final, (z0, z1), tail
 
     def stage(which, rows, projection, left_state=None):
         if start:

@@ -357,17 +357,21 @@ def _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, dense,
     if hasattr(cache, "advance"):
         cache.advance(S)
         qwen._qwen3_5_advance_lengths_info(cache, S)
+    split_z = isinstance(z, tuple)
     fast = (lut is not None and type(gdn.norm) is qwen.Qwen3_5RMSNormGated
             and gdn.norm.eps == 1e-6 and gdn.norm.weight.shape == (128,)
-            and out.dtype == z.dtype == gdn.norm.weight.dtype == mx.bfloat16
+            and out.dtype == gdn.norm.weight.dtype == mx.bfloat16
             and out.shape == (1, S, 32 if right is None else 16, 128)
-            and z.shape == (1, S, 32, 128))
+            and (split_z or z.dtype == mx.bfloat16 and z.shape == (1, S, 32, 128)))
     if fast and dense and combined and residual is None:
         from sash.apple_dense import dense_gated_project
 
         projected = dense_gated_project(gdn.out_proj, out, z, gdn.norm.weight, right=right)
         if projected is not None:
             return projected
+    if split_z:
+        z = mx.concatenate(z, axis=2)
+        fast = fast and z.shape == (1, S, 32, 128) and z.dtype == mx.bfloat16
     if fast:
         from sash.apple_gdn import gated_norm
 
