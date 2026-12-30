@@ -87,6 +87,23 @@ class GateFixtureTests(unittest.TestCase):
             rounded = words[:, 0] + _even(sums - 2**23, 2**16)
             self.assertEqual(np.count_nonzero(rounded != self.gate), changed)
 
+    def test_rectangle_coverage(self):
+        # Mark the complete 896 by 12288 plane in its native 16 by 16
+        # fragments. Each stripe ends with two transposed groups.
+        packed = np.zeros((14, 768, 4), dtype=np.int32)
+        for index in range(56 * 128):
+            stripe, part = divmod(index, 56)
+            if part < 54:
+                row, col = part % 18 * 3, stripe * 6 + part // 18 * 2
+                height, width = 3, 2
+            else:
+                row, col = 54, stripe * 6 + (part - 54) * 3
+                height, width = 2, 3
+            for m in range(row, row + height):
+                for n in range(col, col + width):
+                    packed[m // 4, n, m % 4] += 1
+        np.testing.assert_array_equal(packed, 1)
+
     def test_projection_groups(self):
         # Inspect one production-sized synthetic matrix at a time.
         for up in (False, True):
