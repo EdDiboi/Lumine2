@@ -296,41 +296,45 @@ class PairedZTests(unittest.TestCase):
                             check("tiled state", state_out, final)
                             check("tiled Z", raw_z, z)
                             if all(fresh) and rows in (895, 896, 897):
-                                with (patch.dict(vars(qkv), _mixed_prefill_tiles=(qkv.weight, tiles[0])),
-                                      patch.dict(vars(gate), _mixed_prefill_tiles=(gate.weight, tiles[1])),
-                                      patch.object(apple_gdn, "_split_z", "1"),
-                                      patch.object(apple_gdn, "_coupled_projection",
-                                                   wraps=apple_gdn._coupled_projection) as front,
-                                      patch.object(apple_gdn, "_finish_recurrence",
-                                                   wraps=apple_gdn._finish_recurrence) as tail):
-                                    parts, next_state, gates, next_history = split_update(
-                                        gdn, inputs, panel, initial, prev, lut)
-                                self.assertEqual(front.call_count, int(rows != 897))
-                                self.assertEqual(tail.call_count, front.call_count)
-                                check("projection state", next_state, final)
-                                check("projection history", next_history, src[:, -3:])
-                                check("projection recurrence", mx.concatenate(parts, axis=2), y)
-                                if rows == 897:
-                                    check("partial panel Z", gates, z)
-                                else:
-                                    self.assertIsInstance(gates, tuple)
-                                    check("first Z", gates[0], z[:, :, :16])
-                                    check("second Z", gates[1], z[:, :, 16:])
+                                for mode in ("1", "shared"):
+                                    with (patch.dict(vars(qkv), _mixed_prefill_tiles=(qkv.weight, tiles[0])),
+                                          patch.dict(vars(gate), _mixed_prefill_tiles=(gate.weight, tiles[1])),
+                                          patch.object(apple_gdn, "_split_z", mode),
+                                          patch.object(apple_gdn, "_coupled_projection",
+                                                       wraps=apple_gdn._coupled_projection) as front,
+                                          patch.object(apple_gdn, "_finish_recurrence",
+                                                       wraps=apple_gdn._finish_recurrence) as tail):
+                                        parts, next_state, gates, next_history = split_update(
+                                            gdn, inputs, panel, initial, prev, lut)
+                                    self.assertEqual(front.call_count, int(rows != 897))
+                                    self.assertEqual(tail.call_count, front.call_count)
+                                    if rows != 897:
+                                        front.assert_called_once_with(mode == "shared")
+                                        tail.assert_called_once_with(mode == "shared")
+                                    check("projection state", next_state, final)
+                                    check("projection history", next_history, src[:, -3:])
+                                    check("projection recurrence", mx.concatenate(parts, axis=2), y)
+                                    if rows == 897:
+                                        check("partial panel Z", gates, z)
+                                    else:
+                                        self.assertIsInstance(gates, tuple)
+                                        check("first Z", gates[0], z[:, :, :16])
+                                        check("second Z", gates[1], z[:, :, 16:])
 
-                                    def finish():
-                                        cache = [next_history, None]
-                                        result = apple_replay._finish_linear_attention(
-                                            gdn, rows, cache, lut, parts[0], next_state, gates,
-                                            None, True, True, right=parts[1])
-                                        self.assertIs(cache[1], next_state)
-                                        return result
+                                        def finish():
+                                            cache = [next_history, None]
+                                            result = apple_replay._finish_linear_attention(
+                                                gdn, rows, cache, lut, parts[0], next_state, gates,
+                                                None, True, True, right=parts[1])
+                                            self.assertIs(cache[1], next_state)
+                                            return result
 
-                                    with patch.object(apple_dense, "_halves_pack",
-                                                      wraps=apple_dense._halves_pack) as pack:
-                                        check("split Z output", finish(), ref)
-                                        pack.assert_called_once()
-                                    with patch.object(apple_dense, "dense_gated_project", return_value=None):
-                                        check("split Z fallback", finish(), ref)
+                                        with patch.object(apple_dense, "_halves_pack",
+                                                          wraps=apple_dense._halves_pack) as pack:
+                                            check("split Z output", finish(), ref)
+                                            pack.assert_called_once()
+                                        with patch.object(apple_dense, "dense_gated_project", return_value=None):
+                                            check("split Z fallback", finish(), ref)
 
         if affine:
             # The packed right half depends on all three quantized arrays.
@@ -378,6 +382,22 @@ class SplitProjectionLayoutTests(unittest.TestCase):
             self.assertEqual(sorted(steps), list(range(64)))
             cols = 64 if count == 512 else 32
             self.assertCountEqual(outputs, [(i, j) for i in range(28) for j in range(cols)])
+
+    def test_shared_weight_tiles(self):
+        # Four consecutive SIMD groups read the same column. Each group
+        # contributes different fragments to the current buffer.
+        for columns, width in ((6, 64), (4, 32)):
+            for first in range(0, 28 * width, 4):
+                self.assertEqual(first // 28, (first + 3) // 28)
+            writes = []
+            for group in range(4):
+                writes.extend((depth, group) for depth in range(2))
+                if columns == 6:
+                    writes.append((group // 2, 4 + group % 2))
+            self.assertCountEqual(writes, [(d, c) for d in range(2) for c in range(columns)])
+            slots = [(step // 2) & 1 for step in range(0, 256, 2)]
+            self.assertTrue(all(a != b for a, b in zip(slots, slots[1:])))
+            self.assertEqual(2 * 2 * columns * 32 * 16, 12288 if columns == 6 else 8192)
 
     def test_second_weight_panel(self):
         # Adjacent 32-channel projections share one 64-channel weight tile.
