@@ -53,16 +53,29 @@ _panel = """
     // For a half projection read Q0, K0 and V0 directly from the unmodified matrix.
     if constexpr (N == 4096) wc += min(col / (1024 / channels), 2u) * (1024 / channels);
 #endif
+#ifndef GATED_HALVES
     auto left = left_base + wc * channels * K;
     auto right = right_base + wc * channels * K;
     uint offset = (tile/subtiles)*(K/16)*packed_tm + (tile%subtiles)*TM;
     auto a = (const device BF*)x + offset*32 + lane;
+#endif
 """
 
 _multiply = """
         Acc partial[TM][2*pairs] = {};
+#ifdef GATED_HALVES
+        // The accumulator lives across both 2048-channel panels.
+        #pragma clang loop unroll(full)
+        for (uint bank = 0; bank < 2; ++bank) {
+        auto left = left_base + wc * channels * K + bank * 2048;
+        auto right = right_base + wc * channels * K + bank * 2048;
+        auto a = (const device BF*)(bank ? second : x) + tile * 128 * 4 * 32 + lane;
+        #pragma clang loop unroll(disable)
+        for (uint k = 0; k < 2048; k += 32) {
+#else
         #pragma clang loop unroll(disable)
         for (uint k = base; k < base+part; k += 32) {
+#endif
             BF act[2][TM], weights[2][2*pairs];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 2; ++j) {
@@ -106,6 +119,9 @@ _multiply = """
             }
 #endif
         }
+#ifdef GATED_HALVES
+        }
+#endif
 """
 
 # The native dense down projection uses three separate FP32 sums of 4096
@@ -609,40 +625,83 @@ def _linear_output(packed, weight, src, threads):
 # One group reads two rows eight apart. They share an eight-value output
 # fragment in _pack's layout. Keep the same two SIMD sums as residual_norm.
 _norm_source = """
-    uint lane = thread_index_in_simdgroup;
-    uint col = thread_position_in_threadgroup.x;
-    uint gid = threadgroup_position_in_grid.x;
-    uint row = (gid / 8) * 16 + gid % 8;
-    uint rows = uint(x_shape[1]);
-    threadgroup float sums[2][32];
-    bfloat4 v[2];
-    for (uint h = 0; h < 2; ++h) {
-        uint rr = row + 8*h;
-        uint idx = min(rr, rows - 1) * 1024 + col;
-        v[h] = ((const device bfloat4*)x)[idx];
-#ifdef ADD_RESIDUAL
-        v[h] += ((const device bfloat4*)dx)[idx];
-        if (rr < rows) ((device bfloat4*)hidden)[idx] = v[h];
-#endif
-        float acc = 0.0f;
-        for (uint i = 0; i < 4; ++i) acc += float(v[h][i]) * float(v[h][i]);
-        float part = simd_sum(acc);
-        if (lane == 0) sums[h][col / 32] = part;
+    threadgroup float sums[ARRIVAL ? 4 : 2][32];
+    if constexpr (ARRIVAL) {
+        uint lane = thread_index_in_simdgroup;
+        uint col = thread_position_in_threadgroup.x;
+        uint gid = threadgroup_position_in_grid.x;
+        uint row = (gid / 4) * 16 + (gid % 4) * 2;
+        uint rows = uint(x_shape[1]);
+        bfloat4 v[4], y[4];
+        #pragma clang loop unroll(full)
+        for (uint h = 0; h < 4; ++h) {
+            uint rr = row + h/2 + 8*(h & 1);
+            uint idx = min(rr, rows - 1) * 1024 + col;
+            v[h] = ((const device bfloat4*)x)[idx];
+    #ifdef ADD_RESIDUAL
+            v[h] += ((const device bfloat4*)dx)[idx];
+            if (rr < rows) ((device bfloat4*)hidden)[idx] = v[h];
+    #endif
+            float acc = 0.0f;
+            for (uint i = 0; i < 4; ++i) acc += float(v[h][i]) * float(v[h][i]);
+            float part = simd_sum(acc);
+            if (lane == 0) sums[h][col / 32] = part;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bfloat4 w = ((const device bfloat4*)weight)[col];
+        #pragma clang loop unroll(full)
+        for (uint h = 0; h < 4; ++h) {
+            float inv = metal::precise::rsqrt(simd_sum(sums[h][lane]) / 4096.0f + 1.e-6f);
+            y[h] = w * bfloat4(float4(v[h]) * inv);
+    #ifdef WRITE_NORMALIZED
+            uint rr = row + h/2 + 8*(h & 1);
+            if (rr < rows) ((device bfloat4*)hidden)[rr*1024+col] = y[h];
+    #endif
+        }
+        // Interleave the pairs for two sets of four contiguous 16-byte stores.
+        uint4 lo = uint4(as_type<uint2>(y[0]), as_type<uint2>(y[1]));
+        uint4 hi = uint4(as_type<uint2>(y[2]), as_type<uint2>(y[3]));
+        bool upper = (lane & 2) != 0;
+        uint4 peer = simd_shuffle_xor(upper ? lo : hi, ushort(2));
+        uint slot = ((row / (16*TM)) * 256 + col / 4) * TM + row / 16 % TM;
+        uint dest = ((row & 4) << 2) | ((row & 3) << 1) | (col & 3);
+        ((device uint4*)packed)[slot * 32 + dest] = upper ? peer : lo;
+        ((device uint4*)packed)[slot * 32 + dest + 8] = upper ? hi : peer;
+    } else {
+        uint lane = thread_index_in_simdgroup;
+        uint col = thread_position_in_threadgroup.x;
+        uint gid = threadgroup_position_in_grid.x;
+        uint row = (gid / 8) * 16 + gid % 8;
+        uint rows = uint(x_shape[1]);
+        bfloat4 v[2];
+        for (uint h = 0; h < 2; ++h) {
+            uint rr = row + 8*h;
+            uint idx = min(rr, rows - 1) * 1024 + col;
+            v[h] = ((const device bfloat4*)x)[idx];
+    #ifdef ADD_RESIDUAL
+            v[h] += ((const device bfloat4*)dx)[idx];
+            if (rr < rows) ((device bfloat4*)hidden)[idx] = v[h];
+    #endif
+            float acc = 0.0f;
+            for (uint i = 0; i < 4; ++i) acc += float(v[h][i]) * float(v[h][i]);
+            float part = simd_sum(acc);
+            if (lane == 0) sums[h][col / 32] = part;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bfloat4 w = ((const device bfloat4*)weight)[col];
+        BF result;
+        for (uint h = 0; h < 2; ++h) {
+            float inv = metal::precise::rsqrt(simd_sum(sums[h][lane]) / 4096.0f + 1.e-6f);
+            bfloat4 y = w * bfloat4(float4(v[h]) * inv);
+    #ifdef WRITE_NORMALIZED
+            if (row+8*h < rows) ((device bfloat4*)hidden)[(row+8*h)*1024+col] = y;
+    #endif
+            for (uint i = 0; i < 4; ++i) result[4*h+i] = y[i];
+        }
+        uint slot = ((row / (16*TM)) * 256 + col / 4) * TM + row / 16 % TM;
+        uint dest = ((row & 4) << 2) | ((row & 3) << 1) | ((col & 2) << 2) | (col & 1);
+        ((device BF*)packed)[slot * 32 + dest] = result;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    bfloat4 w = ((const device bfloat4*)weight)[col];
-    BF result;
-    for (uint h = 0; h < 2; ++h) {
-        float inv = metal::precise::rsqrt(simd_sum(sums[h][lane]) / 4096.0f + 1.e-6f);
-        bfloat4 y = w * bfloat4(float4(v[h]) * inv);
-#ifdef WRITE_NORMALIZED
-        if (row+8*h < rows) ((device bfloat4*)hidden)[(row+8*h)*1024+col] = y;
-#endif
-        for (uint i = 0; i < 4; ++i) result[4*h+i] = y[i];
-    }
-    uint slot = ((row / (16*TM)) * 256 + col / 4) * TM + row / 16 % TM;
-    uint dest = ((row & 4) << 2) | ((row & 3) << 1) | ((col & 2) << 2) | (col & 1);
-    ((device BF*)packed)[slot * 32 + dest] = result;
     """
 
 _residual_pack = mx.fast.metal_kernel(
@@ -685,17 +744,18 @@ def dense_input(layer, x, *, keep_rows=False):
     elif not _projection_layout(layer.self_attn.q_proj, rows, 8192):
         return norm(x), None
     tm = _row_blocks(rows)
+    arrival = rows in (895, 896) and tm == 4
     tiles = (rows + 16 * tm - 1) // (16 * tm)
     if not keep_rows and (895 <= rows <= 912 or (split_long and rows >= 1791)):
         panel = _input_panel(
-            inputs=[x, norm.weight], template=[("TM", tm)],
-            grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
+            inputs=[x, norm.weight], template=[("TM", tm), ("ARRIVAL", arrival)],
+            grid=(224 * 1024 if arrival else tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
             output_shapes=[(tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16],
         )[0]
         return norm(x), panel
     return _input_pack(
-        inputs=[x, norm.weight], template=[("TM", tm)],
-        grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
+        inputs=[x, norm.weight], template=[("TM", tm), ("ARRIVAL", arrival)],
+        grid=(224 * 1024 if arrival else tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
         output_shapes=[x.shape, (tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16, mx.bfloat16],
     )
 
@@ -718,6 +778,7 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         return None
     rows = x.shape[1]
     tm = _row_blocks(rows)
+    arrival = rows in (895, 896) and tm == 4
     tiles = (rows + 16 * tm - 1) // (16 * tm)
     gate_tm = 2 if tm == 4 and (880 <= rows <= 896 or 1280 <= rows < 1536) else tm
     partial_gate = 897 <= rows <= 912 or 1793 <= rows <= 1808
@@ -730,8 +791,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         if norm.weight.shape != (4096,) or norm.weight.dtype != mx.bfloat16 or norm.eps != 1.e-6:
             return None
         residual, packed = _residual_pack(
-            inputs=[residual, x, norm.weight], template=[("TM", tm)],
-            grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
+            inputs=[residual, x, norm.weight], template=[("TM", tm), ("ARRIVAL", arrival)],
+            grid=(224 * 1024 if arrival else tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
             output_shapes=[x.shape, (tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
     pipeline = rows in (895, 896) or partial_gate
@@ -785,15 +846,17 @@ def dense_qkv(attn, x, split_kv, *, packed=None, positions=None):
 # Write gated RMSNorm straight to the left operand of the dense GDN output
 # projection. Match apple_gdn.gated_norm's four values per lane, two BF16
 # RMSNorm roundings, and FP32 gate. Repeat the last input for padded rows.
-_gated_pack = mx.fast.metal_kernel(
-    name="prefill_dense_gdn_pack_paired",
-    input_names=["x", "right", "z", "weight"], output_names=["out"],
-    source="""
+_gated_pack_source = """
     using Fragment = vec<bfloat, 8>;
     uint lane = thread_index_in_simdgroup;
     uint gid = threadgroup_position_in_grid.x;
-    uint row = (gid / 32) * 16 + simdgroup_index_in_threadgroup;
-    uint head = gid % 32;
+#ifdef RIGHT_HALF
+    constexpr uint heads = 16;
+#else
+    constexpr uint heads = 32;
+#endif
+    uint row = (gid / heads) * 16 + simdgroup_index_in_threadgroup;
+    uint head = gid % heads;
     Fragment values;
     #pragma clang loop unroll(full)
     for (uint h = 0; h < 2; ++h) {
@@ -801,7 +864,7 @@ _gated_pack = mx.fast.metal_kernel(
 
     // For split recurrence read the two compact 16-head arrays in place.
     uint token = min(t, uint(x_shape[1]-1));
-    uint base = token * 4096 + head * 128 + lane * 4;
+    uint base = token * (heads * 128) + head * 128 + lane * 4;
     uint index = SPLIT ? token * 2048 + (head % 16) * 128 + lane * 4 : base;
     auto source = SPLIT && head >= 16 ? right : x;
     bfloat4 result;
@@ -825,9 +888,41 @@ _gated_pack = mx.fast.metal_kernel(
     uint tile = row / (16 * TM), m = (row / 16) % TM;
     uint k = head * 8 + lane / 4;
     uint slot = ((row & 4) << 2) | ((row & 3) << 1) | ((lane & 2) << 2) | (lane & 1);
-    ((device Fragment*)out)[((tile * 256 + k) * TM + m) * 32 + slot] = values;
-""",
+    ((device Fragment*)out)[((tile * (heads * 8) + k) * TM + m) * 32 + slot] = values;
+"""
+
+_gated_pack = mx.fast.metal_kernel(
+    name="prefill_dense_gdn_pack_paired",
+    input_names=["x", "right", "z", "weight"], output_names=["out"],
+    source=_gated_pack_source,
 )
+
+_gated_right = mx.fast.metal_kernel(
+    name="prefill_dense_gdn_right",
+    input_names=["x", "right", "z", "weight"], output_names=["out"],
+    source="#define RIGHT_HALF\n" + _gated_pack_source,
+)
+
+_linear_halves = mx.fast.metal_kernel(
+    name="prefill_panel_dense_halves",
+    input_names=["x", "second", "w", "src"], output_names=["y"], header=_header,
+    source="#define GATED_HALVES\n" + _linear_source,
+)
+
+
+def project_gated_halves(proj, left, y, z, weight):
+    """Finish the right 16 heads and consume both panels in original K order."""
+    rows = y.shape[1]
+    right = _gated_right(
+        inputs=[y, y, z, weight], template=[("TM", 4), ("SPLIT", False)],
+        grid=(14 * 4 * 16 * 256, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[left.shape], output_dtypes=[mx.bfloat16],
+    )[0]
+    return _linear_halves(
+        inputs=[left, right, proj.weight, y], template=[("K", 4096), ("N", 4096), ("TM", 4)],
+        grid=(14 * 4096, 1, 1), threadgroup=(_panel_threads(rows, 64), 1, 1),
+        output_shapes=[(1, rows, 4096)], output_dtypes=[mx.bfloat16],
+    )[0]
 
 
 def dense_gated_project(proj, x, z, weight, *, right=None):

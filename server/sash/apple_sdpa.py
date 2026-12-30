@@ -177,7 +177,9 @@ _BODY = r"""
             LOOP for(short b=0; b<2; ++b)
                 LOOP for(short r=0; r<2; ++r)
                     mass[r]=reduce_row<false>(mass[r],s[b],r*4);
-            LOOP for(short d=0; d<8; ++d)
+            // Keep the numerator rescale 1 value product ahead on full panels.
+            constexpr short ahead = FRAGMENTS == 56 ? 2 : 8;
+            LOOP for(short d=0; d<ahead; ++d)
                 LOOP for(short r=0; r<2; ++r)
                     LOOP for(short c=0; c<4; ++c)
                         ot[d][4*r+c]*=scale[r];
@@ -188,6 +190,11 @@ _BODY = r"""
             next[0]=next[1]=FloatTile(0.f);
             LOOP for(short d=0; d<8; d+=2) {
                 if(d<6) values[d/2+1]=fetch<false>(rows_v+16*(d+2));
+                if(d+ahead<8)
+                    LOOP for(short h=0; h<2; ++h)
+                        LOOP for(short r=0; r<2; ++r)
+                            LOOP for(short c=0; c<4; ++c)
+                                ot[d+ahead+h][4*r+c]*=scale[r];
                 multiply<false>(ot[d],ot[d+1],s[0],s[1],values[d/2]);
                 if(!last && d>=4)
                     multiply<true>(next[0],next[1],qt[d-4],qt[d-3],fetch<true>(k+16*(d-4)));

@@ -342,8 +342,14 @@ def _linear_attention(layer, inputs, cache, record, index, lut, split_gates, *,
         from sash.apple_gdn import split_update
 
         if _dense(gdn.in_proj_z, 4096, 4096):
+            # Only the cached second stage can emit a gated panel. The
+            # original split path still handles a missing or stale weight tile.
+            project = (index != 0 and S in (895, 896) and residual is None
+                       and type(gdn.norm) is qwen.Qwen3_5RMSNormGated
+                       and gdn.norm.eps == 1e-6 and gdn.norm.weight.shape == (128,)
+                       and gdn.norm.weight.dtype == mx.bfloat16 and _dense(gdn.out_proj, 4096, 4096))
             (out, right), final, z, cache[0] = split_update(
-                gdn, inputs, panel, cache[1], cache[0], lut, None, image)
+                gdn, inputs, panel, cache[1], cache[0], lut, None, image, project=project)
             return _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, True, True, right=right)
     if (residual is not None and panel is None and record is None and lut is not None
             and input_projections is None and not gdn.training
@@ -455,6 +461,9 @@ def _finish_linear_attention(gdn, S, cache, lut, out, final, z, residual, dense,
     if hasattr(cache, "advance"):
         cache.advance(S)
         qwen._qwen3_5_advance_lengths_info(cache, S)
+    if z is None:
+        # split_update completed the projection while consuming the split panels.
+        return out
     fast = (lut is not None and type(gdn.norm) is qwen.Qwen3_5RMSNormGated
             and gdn.norm.eps == 1e-6 and gdn.norm.weight.shape == (128,)
             and out.dtype == z.dtype == gdn.norm.weight.dtype == mx.bfloat16

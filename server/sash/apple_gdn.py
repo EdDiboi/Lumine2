@@ -105,6 +105,18 @@ _head_conv_source = """
     for (uint dt = 0; dt < D; ++dt) {
         uint t = t0 + dt;
         if (t >= T) return;
+#ifdef LEFT_STATS
+        // This group owns the same local Y0 head for all four rows.
+        uint index = t * 2048 + head * 128 + lane * 4;
+        float acc_y = 0.0f;
+        float value[4];
+        for (uint j = 0; j < 4; ++j) {
+            value[j] = float(y_left[index + j]);
+            acc_y += value[j] * value[j];
+        }
+        float inv = metal::precise::rsqrt(simd_sum(acc_y) / 128.0f + 1.e-6f);
+        if (lane == 0) row_rstd[t * 16 + head] = inv;
+#endif
         bfloat4 y[2];
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 2; ++j) {
@@ -142,6 +154,13 @@ _head_conv = mx.fast.metal_kernel(
     input_names=["prev", "src", "weight", "lut"],
     output_names=["q", "k", "v"],
     source=_head_conv_source,
+)
+
+_left_stats_conv = mx.fast.metal_kernel(
+    name="lumine_gdn_left_stats_conv",
+    input_names=["prev", "src", "weight", "lut", "y_left"],
+    output_names=["q", "k", "v", "row_rstd"],
+    source="#define LEFT_STATS\n" + _head_conv_source,
 )
 
 _image_conv = mx.fast.metal_kernel(
@@ -561,15 +580,7 @@ def _cached_z_kernel():
     return _make_z_kernel(store_cache=True)
 
 
-def _make_z_kernel(*, store_cache):
-    from sash.apple_affine import _header
-
-    return mx.fast.metal_kernel(
-        name="prefill_mixed_z_cache" if store_cache else "prefill_mixed_z",
-        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial"]
-                    + (["state_left", "raw_left", "raw_right"] if store_cache else []),
-        output_names=["y", "final", "z"] + (["history"] if store_cache else []), header=_header,
-        source=("#define STORE_CACHE\n" if store_cache else "") + _z_coordinates + """
+_mixed_source = _z_coordinates + """
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint T = q_shape[1];
@@ -706,6 +717,43 @@ def _make_z_kernel(*, store_cache):
                 for (uint m = 0; m < 2; ++m)
                     accumulate(acc[m][n], acc[m][n+1], act[j][m], wt[j][n], wt[j][n+1]);
     }
+
+#ifdef FUSE_LEFT
+    if (tc < 32) {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 4; ++n) {
+                uint k = tc * 4 + n;
+                uint ch = k * 16 + c;
+                BF values;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; ++h) {
+                    uint row = tr * 32 + m * 16 + h * 8 + r;
+                    uint token = min(row, T - 1);
+                    uint index = token * 2048 + ch;
+                    bfloat4 gates;
+                    for (uint i = 0; i < 4; ++i) gates[i] = bfloat(acc[m][n][4 * h + i]);
+                    // Row 895 repeats row 894 even if the padded operand was dirty.
+                    if (T == 895 && tr == 27 && m == 1 && h == 1) {
+                        uint2 previous = simd_shuffle_xor(as_type<uint2>(gates), 2);
+                        if (row == 895) gates = as_type<bfloat4>(previous);
+                    }
+                    float rstd = row_rstd[token * 16 + tc / 2];
+                    for (uint j = 0; j < 4; ++j) {
+                        bfloat norm = norm_weight[ch % 128 + j] * bfloat(float(y_left[index + j]) * rstd);
+                        float gate = float(gates[j]);
+                        float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
+                        float silu = gate * (gate < 0.0f ? tail : 1.0f - tail);
+                        values[4 * h + j] = bfloat(silu * float(norm));
+                    }
+                }
+                ((device BF*)packed_left)[((tr / 2 * 128 + k) * 4 + (tr % 2) * 2 + m) * 32 + lane] = values;
+            }
+        }
+        return;
+    }
+#endif
     #pragma clang loop unroll(full)
     for (uint m = 0; m < 2; ++m)
         #pragma clang loop unroll(full)
@@ -717,9 +765,38 @@ def _make_z_kernel(*, store_cache):
                 bfloat4 v4;
                 #pragma clang loop unroll(full)
                 for (uint i = 0; i < 4; ++i) v4[i] = bfloat(acc[m][n][4 * h + i]);
+#ifdef FUSE_LEFT
+                *(device bfloat4*)(z + row * 2048 + (tc - 32) * 64 + n * 16 + c) = v4;
+#else
                 *(device bfloat4*)(z + row * 4096 + tc * 64 + n * 16 + c) = v4;
+#endif
             }
-    """,
+    """
+
+
+def _make_z_kernel(*, store_cache):
+    from sash.apple_affine import _header
+
+    return mx.fast.metal_kernel(
+        name="prefill_mixed_z_cache" if store_cache else "prefill_mixed_z",
+        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial"]
+                    + (["state_left", "raw_left", "raw_right"] if store_cache else []),
+        output_names=["y", "final", "z"] + (["history"] if store_cache else []), header=_header,
+        source=("#define STORE_CACHE\n" if store_cache else "") + _mixed_source,
+    )
+
+
+@lru_cache(maxsize=1)
+def _left_z_kernel():
+    from sash.apple_affine import _header
+
+    return mx.fast.metal_kernel(
+        name="prefill_mixed_z_left_conv",
+        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial",
+                     "state_left", "raw_left", "raw_right", "y_left", "norm_weight", "row_rstd"],
+        output_names=["y", "final", "z", "history", "packed_left"],
+        header=_header,
+        source="#define STORE_CACHE\n#define FUSE_LEFT\n" + _mixed_source,
     )
 
 
@@ -760,7 +837,7 @@ def split_tail(src, other):
     return mx.concatenate([t for pair in zip(left, right, strict=True) for t in pair], axis=-1)
 
 
-def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
+def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None, *, project=False):
     """Project QKV in two independent head groups and overlap both updates."""
     length = x.shape[1]
     dense = panel is not None
@@ -805,10 +882,9 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
 
     panel_layout = 3 if packed and panel.shape[2] == 3 else packed
 
-    def stage(which, rows, projection, left_state=None):
+    def stage(which, rows, projection, left_state=None, left_y=None):
         if start:
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
-        q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
         coeff = projection.weight if dense else _packed_z(projection)
         row_tiles = 0
         if packed:
@@ -820,10 +896,30 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                     del projection._mixed_prefill_tiles
         # Keep the separate state and history path for retained images,
         # non-tiled weights, system prompts and full two-image windows.
-        if (which == 2 and row_tiles and activate and image is None
-                and 895 <= length <= 912
-                and src.shape == rows.shape == (1, length, 4096)
-                and src.dtype == rows.dtype == mx.bfloat16):
+        cached = (which == 2 and row_tiles and activate and image is None
+                  and 895 <= length <= 912
+                  and src.shape == rows.shape == (1, length, 4096)
+                  and src.dtype == rows.dtype == mx.bfloat16)
+        if cached and project and length in (895, 896):
+            q, k, v, norms = _left_stats_conv(
+                inputs=[prev, rows, weight, lut, left_y],
+                template=[("FIRST", 16), ("H", 16), ("D", 4)],
+                grid=(((length + 3) // 4) * 16 * 32, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(1, length, h, 128) for h in (8, 8, 16)] + [(1, length, 16)],
+                output_dtypes=[mx.bfloat16] * 3 + [mx.float32],
+            )
+            return _left_z_kernel()(
+                inputs=[panel, coeff, q, k, v, g, beta, initial, left_state, src, rows,
+                        left_y, gdn.norm.weight, norms],
+                template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2),
+                          ("PANEL", panel_layout), ("ROW_TILES", row_tiles)],
+                grid=((256 + tiles) * 32 + 64 * 128, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[v.shape, (1, 32, 128, 128), v.shape, (1, 3, 8192),
+                               (14, 128, 4, 32, 8)],
+                output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16, mx.bfloat16],
+            )
+        q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
+        if cached:
             return _cached_z_kernel()(
                 inputs=[panel, coeff, q, k, v, g, beta, initial, left_state, src, rows],
                 template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2),
@@ -843,7 +939,13 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
         )
 
     y0, f0, other = stage(1, src, gdn.in_proj_qkv)
-    second = stage(2, other, gdn.in_proj_z, f0)
+    second = stage(2, other, gdn.in_proj_z, f0, y0)
+    if len(second) == 5:
+        from sash.apple_dense import project_gated_halves
+
+        y1, final, z1, tail, left = second
+        projected = project_gated_halves(gdn.out_proj, left, y1, z1, gdn.norm.weight)
+        return (projected, None), final, None, tail
     if len(second) == 4:
         y1, final, z, tail = second
         return (y0, y1), final, z.reshape(1, length, 32, 128), tail

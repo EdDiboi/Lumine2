@@ -215,8 +215,8 @@ class PairedZTests(unittest.TestCase):
                     y, final = gated_delta_update(q, k, v, a, b, gdn.A_log, gdn.dt_bias,
                                                   state=initial, use_kernel=True)
 
-                    def inspect(*args):
-                        result = split_update(*args)
+                    def inspect(*args, **kwargs):
+                        result = split_update(*args, **kwargs)
                         (y0, y1), _, gate, _ = result
                         check("recurrence", mx.concatenate((y0, y1), axis=2), y)
                         check("Z", gate, z)
