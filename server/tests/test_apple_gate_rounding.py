@@ -82,22 +82,27 @@ def _gate_launches(dense):
     """Observe the actual gate dispatch without retaining any input tensors."""
     calls = []
 
-    def observe(kernel):
+    def observe(name, kernel):
         def run(**kwargs):
-            calls.append((kwargs["grid"], kwargs["threadgroup"]))
+            calls.append((name, kwargs["grid"], kwargs["threadgroup"]))
             return kernel(**kwargs)
         return run
 
     with ExitStack() as stack:
-        for name in ("_gate_pipeline", "_grouped_gate"):
-            if hasattr(dense, name):
-                stack.enter_context(patch.object(dense, name, observe(getattr(dense, name))))
+        for name in ("_gate_pipeline", "_depth_gate"):
+            stack.enter_context(patch.object(dense, name, observe(name, getattr(dense, name))))
         yield calls
 
 
 @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
 class DenseGateRoundingTests(unittest.TestCase):
     def test_pair_boundaries_before_down(self):
+        self._check_depth(None)
+
+    def test_depth_and_wide_fallback(self):
+        self._check_depth("1")
+
+    def _check_depth(self, setting):
         import mlx.core as mx
         import mlx.nn as nn
 
@@ -106,6 +111,10 @@ class DenseGateRoundingTests(unittest.TestCase):
             self.skipTest("requires the M5 matrix layout")
         from sash import apple_dense
         from sash.apple_gdn import silu_table
+
+        setting_patch = patch.object(apple_dense, "_gate_depth32", setting)
+        setting_patch.start()
+        self.addCleanup(setting_patch.stop)
 
         x, w, gate, scale = _case()
 
@@ -145,7 +154,8 @@ class DenseGateRoundingTests(unittest.TestCase):
                             mx.eval(result)
                         down.assert_called_once()
                         threads = 256 if wide else 64
-                        self.assertEqual(launches, [((14 * 768 * 32, 1, 1), (threads, 1, 1))])
+                        name = "_depth_gate" if setting == "1" and not wide else "_gate_pipeline"
+                        self.assertEqual(launches, [(name, (14 * 768 * 32, 1, 1), (threads, 1, 1))])
                         self.assertEqual(down.call_args.args[3], threads)
                         self.assertEqual(result.shape, (14, 768, 4, 32, 8))
                         self.assertEqual(result.dtype, mx.bfloat16)
