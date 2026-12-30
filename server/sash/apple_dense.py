@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from os import getenv
 from time import perf_counter
 
 import mlx.core as mx
@@ -188,11 +189,21 @@ _kv = mx.fast.metal_kernel(
 )
 
 
-_gate_store = """
+_gate_begin = """
     #pragma clang loop unroll(full)
     for (uint m = 0; m < TM; ++m) {
         #pragma clang loop unroll(full)
         for (uint p = 0; p < pairs; ++p) {
+"""
+
+_gate_end = """\
+            uint slot = (tile/subtiles * 768 + col*pairs + p)*packed_tm + (tile%subtiles)*TM + m;
+            ((device BF*)y)[slot*32+lane] = v;
+        }
+    }
+    """
+
+_gate_store = _gate_begin + """\
             BF v;
             #pragma clang loop unroll(full)
             for (uint i = 0; i < 8; ++i) {
@@ -200,11 +211,22 @@ _gate_store = """
                 bfloat u = bfloat(total[m][2*p+1][i]);
                 v[i] = lut[as_type<ushort>(g)] * u;
             }
-            uint slot = (tile/subtiles * 768 + col*pairs + p)*packed_tm + (tile%subtiles)*TM + m;
-            ((device BF*)y)[slot*32+lane] = v;
-        }
-    }
-    """
+""" + _gate_end
+
+# Round each gate before forming its table index. The up projection also
+# rounds to BF16 before multiplication, just as in the scalar path.
+_paired_store = _gate_begin + """\
+            BF v;
+            #pragma clang loop unroll(full)
+            for (uint base = 0; base < 8; base += 2) {
+                ushort2 bits = as_type<ushort2>(bfloat2(float2(total[m][2*p][base+0], total[m][2*p][base+1])));
+                bfloat2 table = bfloat2(lut[bits[0]], lut[bits[1]]);
+                bfloat2 result = table * bfloat2(float2(total[m][2*p+1][base+0], total[m][2*p+1][base+1]));
+                v[base+0] = result[0];
+                v[base+1] = result[1];
+            }
+""" + _gate_end
+
 
 _gate = mx.fast.metal_kernel(
     name="prefill_panel_dense_gate",
@@ -219,10 +241,7 @@ _gate = mx.fast.metal_kernel(
 
 # Split a 64-row panel into two 32-row multiplies. Partial windows use
 # 19 or 38 tiles of 48 rows, keeping the same order along K.
-_gate_pipeline = mx.fast.metal_kernel(
-    name="prefill_panel_dense_gate_pipeline",
-    input_names=["x", "gate", "up", "lut"], output_names=["y"],
-    header=_header + """
+_gate_header = _header + """
 // Keep the next K slice ready while multiplying the current slice.
 // Each fragment covers 16 rows of inputs or 16 projection channels.
 template <uint M, uint N, uint Stride>
@@ -255,8 +274,9 @@ struct GateSlice {
         }
     }
 };
-""",
-    source=_layout + """
+"""
+
+_gate_body = _layout + """
     constexpr uint pairs = TM == 2 ? 2 : 1;
     constexpr uint packed_tm = TM == 2 ? 4 : 3, subtiles = packed_tm / TM;
     using Slice = GateSlice<TM, 2*pairs, packed_tm>;
@@ -288,7 +308,21 @@ struct GateSlice {
         current = next;
     }
     current.multiply(total);
-    """ + _gate_store,
+    """
+
+_gate_pipeline = mx.fast.metal_kernel(
+    name="prefill_panel_dense_gate_pipeline",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_gate_header, source=_gate_body + _gate_store,
+)
+
+# Set LUMINE_PAIRED_GATE_READS=1 before starting the service to try the
+# paired lookup on the 64-thread image path. Other schedules stay unchanged.
+_paired_gate_reads = getenv("LUMINE_PAIRED_GATE_READS")
+_paired_gate = mx.fast.metal_kernel(
+    name="prefill_panel_gate_lookup_round_2",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_gate_header, source=_gate_body + _paired_store,
 )
 
 
@@ -663,6 +697,9 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         )
     pipeline = rows in (895, 896) or partial_gate
     gate = _gate_pipeline if pipeline else _gate
+    if (_paired_gate_reads == "1" and rows in (895, 896) and tiles == 14
+            and gate_tm == 2 and gate_threads == 64):
+        gate = _paired_gate
     template = [("TM", gate_tm)]
     if pipeline:
         template.append(("TILES", tiles))
