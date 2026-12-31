@@ -23,7 +23,7 @@ class _Linear(dict):
         self._mixed_prefill_tiles = self.weight, _Array((4096, 4096))
 
 
-def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None, warm=(), full=""):
+def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None, warm=(), full="", right=""):
     calls = []
 
     def kernel(*, name, **spec):
@@ -44,6 +44,7 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
     modules = {"mlx": ModuleType("mlx"), "mlx.core": mx, "mlx.nn": nn,
                "mlx_vlm.models.qwen3_5.gated_delta": delta}
     with patch.dict(sys.modules, modules), patch.dict(os.environ, LUMINE_SPLIT_Z=split, LUMINE_GDN_FULL_K32=full):
+        os.environ["LUMINE_GDN_RIGHT_V"] = right
         os.environ.pop("LUMINE_GDN_RAW_V", None)
         if setting is not None:
             os.environ["LUMINE_GDN_RAW_V"] = setting
@@ -110,6 +111,40 @@ class FullProjectionTests(unittest.TestCase):
                         self.assertIs(history, calls[4].outputs[3])
                         self.assertEqual(z.shape, (1, rows, 32, 128))
 
+    def test_right_convolution_reads_the_second_projection(self):
+        for rows in (895, 896):
+            for raw in (None, "1"):
+                for full, side in (("", "original"), ("1", "depth")):
+                    base, _ = _run(rows, setting=raw, full=full)
+                    for mode in ("1", "quartet", "quartet16"):
+                        with self.subTest(rows=rows, raw=raw, full=full, mode=mode):
+                            calls, (y, state, z, tail) = _run(rows, setting=raw, full=full, right=mode)
+                            self.assertEqual([c.spec for c in calls[:3]], [c.spec for c in base[:3]])
+                            front, _, left, qk, cache = calls
+                            kind = "right" if mode == "1" else mode
+                            self.assertEqual(cache.name, f"prefill_full_z_{side}_{kind}")
+                            self.assertEqual(qk.name, "lumine_gdn_left_qk")
+                            self.assertEqual(dict(qk.template), {"FIRST": 16, "H": 16, "D": 4})
+                            self.assertEqual(qk.output_shapes, [(1, rows, 8, 128)] * 2)
+                            prev, other, weight, lut = qk.inputs
+                            self.assertIs(other, left.outputs[2])
+                            self.assertEqual(cache.inputs[2:7], [*qk.outputs, prev, weight, lut])
+                            self.assertEqual(cache.inputs[-3:], [left.outputs[1], front.outputs[0], other])
+                            self.assertEqual(cache.output_shapes, base[4].output_shapes)
+                            self.assertEqual(cache.output_dtypes, base[4].output_dtypes)
+                            self.assertEqual(cache.template, base[4].template)
+                            self.assertEqual(cache.grid, base[4].grid)
+                            self.assertIs(y[1], cache.outputs[0])
+                            self.assertIs(state, cache.outputs[1])
+                            self.assertIs(tail, cache.outputs[3])
+                            self.assertEqual(z.shape, (1, rows, 32, 128))
+
+    def test_unknown_right_mode_preserves_both_products(self):
+        for full in ("", "1"):
+            before, _ = _run(895, full=full)
+            after, _ = _run(895, full=full, right="unknown")
+            self.assertEqual([op.spec for op in before], [op.spec for op in after])
+
     def test_full_products_require_both_tiles_and_no_split(self):
         settings = [{}, {"stale": True}, {"stale_z": True}, {"bias": "in_proj_qkv"}, {"bias": "in_proj_z"}]
         settings.extend({"split": mode} for mode in ("1", "k32", "k32_both", "k32_quartet16", "unknown"))
@@ -119,9 +154,10 @@ class FullProjectionTests(unittest.TestCase):
                     continue
                 with self.subTest(n=n, options=options):
                     before, _ = _run(n, **options)
-                    after, _ = _run(n, full="1", **options)
-                    self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in before],
-                                     [(c.name, c.spec, c.template, c.grid) for c in after])
+                    for full, right in (("1", ""), ("", "1"), ("1", "quartet"), ("1", "quartet16")):
+                        after, _ = _run(n, full=full, right=right, **options)
+                        self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in before],
+                                         [(c.name, c.spec, c.template, c.grid) for c in after])
 
 
 class InlineVTests(unittest.TestCase):

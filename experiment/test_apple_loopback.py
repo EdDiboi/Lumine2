@@ -32,6 +32,12 @@ class PrefillOptionTests(unittest.TestCase):
                 self.assertEqual(requested_prefill(), dict(gate=gate, output="default", split_z=label, query_panels=True,
                                                           compact_gate=False, inline_v=False))
 
+    def test_right_v_request(self):
+        for mode in ("1", "quartet", "quartet16", "", "0", "unknown"):
+            with self.subTest(mode=mode), patch.dict(os.environ, clear=True, LUMINE_GDN_RIGHT_V=mode):
+                expected = {"1": "right", "quartet": "quartet", "quartet16": "quartet16"}.get(mode)
+                self.assertEqual(requested_prefill().get("right_v"), expected)
+
     def test_full_k32_request(self):
         for setting in ("0", "1", "true"):
             with self.subTest(setting=setting), patch.dict(os.environ, clear=True, LUMINE_GDN_FULL_K32=setting):
@@ -163,6 +169,30 @@ class PrefillTraceTests(unittest.TestCase):
             backend._prefill_chunks(*self.args)
             self.assertEqual(backend.prefill_calls[1]["full_k32"], {})
             self.assertIs(self.gdn._full_z_kernel, build)
+
+    def test_right_v_counts_only_calls_and_reports_depth(self):
+        def build(mode, depth):
+            return lambda **kwargs: kwargs
+
+        def run(*args):
+            self.gdn._right_z_kernel("right", False)
+            return self.gdn._right_z_kernel("quartet", depth)(inputs=[42])
+
+        for depth in (True, False):
+            with patch.object(self.gdn, "_FULL_K32", depth, create=True), \
+                    patch.object(self.gdn, "_full_z_kernel", self.gdn._finish_recurrence, create=True), \
+                    patch.object(self.gdn, "_RIGHT_V", "quartet", create=True), \
+                    patch.object(self.gdn, "_right_z_kernel", build, create=True):
+                self.work = run
+                backend = trace_prefill(self.base, self.dense, self.gdn)()
+                backend.prefill_calls = []
+                self.assertEqual(backend._prefill_chunks(*self.args), {"inputs": [42]})
+                self.assertEqual(backend.prefill_calls[0]["right_v"], {"quartet": 1})
+                self.assertEqual(backend.prefill_calls[0].get("full_k32"), {"right": 1} if depth else None)
+                self.work = lambda *args: None
+                backend._prefill_chunks(*self.args)
+                self.assertEqual(backend.prefill_calls[1]["right_v"], {})
+                self.assertIs(self.gdn._right_z_kernel, build)
 
     def test_down_trace_distinguishes_selected_kernel_and_fallback(self):
         def run(*args):

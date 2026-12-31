@@ -11,6 +11,7 @@ from mlx_vlm.models.qwen3_5.gated_delta import _compute_g_beta, gated_delta_upda
 # Reconstruct the first 16 value heads in the recurrent kernel on packed frames.
 _RAW_LEFT_V = getenv("LUMINE_GDN_RAW_V") == "1"
 _FULL_K32 = getenv("LUMINE_GDN_FULL_K32") == "1"
+_RIGHT_V = {"1": "right", "quartet": "quartet", "quartet16": "quartet16"}.get(getenv("LUMINE_GDN_RIGHT_V"))
 
 
 @lru_cache(maxsize=1)
@@ -690,10 +691,24 @@ def _full_z_kernel(stage):
     return _make_z_kernel(store_cache=stage == "right", raw_v=stage == "inline", full_stage=stage)
 
 
-def _make_z_kernel(*, store_cache, raw_v=False, full_stage=None):
+@lru_cache(maxsize=6)
+def _right_z_kernel(mode, depth):
+    """Convolve the second half of V from raw_right while preserving the history copy."""
+    if mode not in ("right", "quartet", "quartet16"):
+        raise ValueError("Unknown right convolution")
+    return _make_z_kernel(store_cache=True, full_stage="right" if depth else None, right_mode=mode)
+
+
+def _make_z_kernel(*, store_cache, raw_v=False, full_stage=None, right_mode=None):
     from sash.apple_affine import _header
 
-    if raw_v:
+    if right_mode:
+        side = "depth" if full_stage else "original"
+        name = f"prefill_full_z_{side}_{right_mode}"
+        values = ["vprev", "vweight", "vlut"]
+        body = _raw_right_body if right_mode == "right" else _quartet_body(right_mode == "quartet16")
+        recurrence = "    " + body + "\n"
+    elif raw_v:
         if store_cache:
             raise ValueError("Raw V is only valid for stage 1")
         name = "prefill_mixed_z_raw_left_v"
@@ -709,7 +724,7 @@ def _make_z_kernel(*, store_cache, raw_v=False, full_stage=None):
     """ + _paired_body + """
         }
 """
-    if full_stage:
+    if full_stage and not right_mode:
         name = f"prefill_full32_{full_stage}_direct"
     return mx.fast.metal_kernel(
         name=name,
@@ -1281,7 +1296,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
 
     # Only full, freshly projected panels can replace a materialized V.
     raw_tile = None
-    request_full = _FULL_K32 and not _split_z
+    request_full = (_FULL_K32 or _RIGHT_V) and not _split_z
     if ((_RAW_LEFT_V or _split_z in _right_modes or request_full)
             and dense and packed and activate and image is None and not start
             and length in (895, 896) and groups == 28 and panel.shape == (14, 256, 4, 32, 8)
@@ -1377,7 +1392,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
         if raw_left is not None and which == 1:
             q, k = half_qk(src, 0)
-            kernel = _full_z_kernel("inline") if full_right is not None else _raw_left_z_kernel()
+            kernel = _full_z_kernel("inline") if _FULL_K32 and full_right is not None else _raw_left_z_kernel()
             return kernel(
                 inputs=[panel, raw_left, q, k, rows, prev, weight, lut, g, beta, initial],
                 template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 1),
@@ -1386,35 +1401,44 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 output_shapes=[(1, length, 16, 128), (1, 16, 128, 128), src.shape],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
             )
-        q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
-        coeff = projection.weight if dense else _packed_z(projection)
-        row_tiles = 0
-        if packed:
-            tiled = vars(projection).get("_mixed_prefill_tiles")
-            if tiled is not None:
-                if tiled[0] is coeff:
-                    row_tiles, coeff = groups, tiled[1]
-                else:
-                    del projection._mixed_prefill_tiles
+        inline = (which == 2 and _RIGHT_V and full_right is not None
+                  and rows.shape == src.shape and rows.dtype == src.dtype)
+        if inline:
+            q, k = half_qk(rows, 16)
+            row_tiles, coeff = groups, full_right
+        else:
+            q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
+            coeff = projection.weight if dense else _packed_z(projection)
+            row_tiles = 0
+            if packed:
+                tiled = vars(projection).get("_mixed_prefill_tiles")
+                if tiled is not None:
+                    if tiled[0] is coeff:
+                        row_tiles, coeff = groups, tiled[1]
+                    else:
+                        del projection._mixed_prefill_tiles
         # Keep the separate state and history path for retained images,
         # non-tiled weights, system prompts and full two-image windows.
         if (which == 2 and row_tiles and activate and image is None
                 and 895 <= length <= 912
                 and src.shape == rows.shape == (1, length, 4096)
                 and src.dtype == rows.dtype == mx.bfloat16):
-            if full_right is not None and coeff is full_right:
-                kernel = _full_z_kernel("right")
+            if inline:
+                kernel = _right_z_kernel(_RIGHT_V, _FULL_K32)
+                values = [prev, weight, lut]
             else:
-                kernel = _cached_z_kernel()
+                kernel = (_full_z_kernel("right") if _FULL_K32 and full_right is not None and coeff is full_right
+                          else _cached_z_kernel())
+                values = [v]
             return kernel(
-                inputs=[panel, coeff, q, k, v, g, beta, initial, left_state, src, rows],
+                inputs=[panel, coeff, q, k, *values, g, beta, initial, left_state, src, rows],
                 template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2),
                           ("PANEL", panel_layout), ("ROW_TILES", row_tiles)],
                 grid=((256 + tiles) * 32 + 64 * 128, 1, 1), threadgroup=(128, 1, 1),
-                output_shapes=[v.shape, (1, 32, 128, 128), src.shape, (1, 3, 8192)],
+                output_shapes=[(1, length, 16, 128), (1, 32, 128, 128), src.shape, (1, 3, 8192)],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
             )
-        if full_right is not None and which == 1 and coeff is raw_tile:
+        if _FULL_K32 and full_right is not None and which == 1 and coeff is raw_tile:
             kernel = _full_z_kernel("left")
         else:
             kernel = _paired_z_kernel()
