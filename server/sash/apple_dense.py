@@ -296,22 +296,31 @@ struct GateSlice {
 # These optional M5 layouts keep the packed output consumed by the down projection.
 # Read the setting once, before compiling any prefill graphs.
 _prefill_gate = getenv("LUMINE_PREFILL_GATE")
-_depth_layouts = {"depth32": (1, 1), "paired": (1, 2), "square": (2, 2)}
+_depth_layouts = {
+    "depth32": (1, 1), "paired": (1, 2), "square": (2, 2),
+    "depth32_rolling": (1, 1), "rolling_square": (2, 2),
+}
+_depth_panel = _layout + """
+    constexpr uint TM = 4, packed_tm = 4, subtiles = 1, pairs = 1;
+    uint idx = thread_position_in_grid.x / 32;
+    // Group adjacent 64-row panels and 16-channel blocks without changing
+    // the packed output addresses or the order of its 4096 terms.
+    constexpr uint row_blocks = 14 / BLOCK_ROWS;
+    uint block = idx / (BLOCK_ROWS * BLOCK_COLS);
+    uint tile = block % row_blocks * BLOCK_ROWS + idx % BLOCK_ROWS;
+    uint col = block / row_blocks * BLOCK_COLS + idx / BLOCK_ROWS % BLOCK_COLS;
+    auto a = (const device BF*)x + tile*1024*32 + lane;
+    uint offset = (col*16 + r)*4096 + c;
+    auto left = gate + offset;
+    auto right = up + offset;
+"""
 
 # Reuse each K32 weight tile across two 32-row products. Start reading
 # the next activation tile between the two products.
 _rolling_depth32 = mx.fast.metal_kernel(
     name="prefill_refill_depth32",
     input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
-    source=_layout + """
-    static_assert(TM == 4 && TILES == 14, "64-row panels");
-    constexpr uint pairs = 1, packed_tm = 4, subtiles = 1;
-    uint idx = thread_position_in_grid.x / 32;
-    uint tile = idx % TILES, col = idx / TILES;
-    auto a = (const device BF*)x + tile*1024*32 + lane;
-    uint offset = (col*16 + r)*4096 + c;
-    auto left = gate + offset;
-    auto right = up + offset;
+    source=_depth_panel + """
     Acc total[TM][2] = {};
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
@@ -558,19 +567,7 @@ _strided_gate = mx.fast.metal_kernel(
 _depth_gate = mx.fast.metal_kernel(
     name="prefill_gate_depth32",
     input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
-    source=_layout + """
-    constexpr uint TM = 4, packed_tm = 4, subtiles = 1, pairs = 1;
-    uint idx = thread_position_in_grid.x / 32;
-    // Group adjacent 64-row panels and 16-channel blocks without changing
-    // the packed output addresses or the order of its 4096 terms.
-    constexpr uint row_blocks = 14 / BLOCK_ROWS;
-    uint block = idx / (BLOCK_ROWS * BLOCK_COLS);
-    uint tile = block % row_blocks * BLOCK_ROWS + idx % BLOCK_ROWS;
-    uint col = block / row_blocks * BLOCK_COLS + idx / BLOCK_ROWS % BLOCK_COLS;
-    auto a = (const device BF*)x + tile*1024*32 + lane;
-    uint offset = (col*16 + r)*4096 + c;
-    auto left = gate + offset;
-    auto right = up + offset;
+    source=_depth_panel + """
     Acc total[TM][2];
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
@@ -1127,14 +1124,11 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         template.append(("TILES", tiles))
     groups = tiles * 768
     if rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14:
-        if _prefill_gate in _depth_layouts:
+        if _prefill_gate in _depth_layouts and tm == 4:
             height, width = _depth_layouts[_prefill_gate]
-            gate = _depth_gate
+            gate = _rolling_depth32 if _prefill_gate in ("depth32_rolling", "rolling_square") else _depth_gate
             template = [("BLOCK_ROWS", height), ("BLOCK_COLS", width)]
             gate_threads = max(64, 32 * height * width)
-        elif _prefill_gate == "depth32_rolling" and tm == 4:
-            gate = _rolling_depth32
-            template = [("TM", tm), ("TILES", tiles)]
         elif _prefill_gate == "depth64_shared" and tm == 4:
             gate = _shared_depth64
             template = [("TM", tm), ("TILES", tiles)]

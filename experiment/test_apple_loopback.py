@@ -16,7 +16,8 @@ class PrefillOptionTests(unittest.TestCase):
                                    ("depth32", "k32", "k32"), ("depth32_rolling", "k32", "k32"),
                                    ("depth32_rolling", "k32_front", "k32_front"),
                                    ("depth32_rolling", "k32_both", "k32_both"),
-                                   ("depth32_rolling", "k32_right", "k32_right")):
+                                   ("depth32_rolling", "k32_right", "k32_right"),
+                                   ("rolling_square", "k32_right", "k32_right")):
             with self.subTest(gate=gate, split=split), patch.dict(
                     os.environ, clear=True, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
                 self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True,

@@ -118,6 +118,9 @@ class DenseGateRoundingTests(unittest.TestCase):
     def test_rolling_activations_and_wide_fallback(self):
         self._check_layout("depth32_rolling")
 
+    def test_rolling_square_and_wide_fallback(self):
+        self._check_layout("rolling_square")
+
     def test_shared_weights_and_wide_fallback(self):
         self._check_layout("depth64_shared")
 
@@ -178,10 +181,10 @@ class DenseGateRoundingTests(unittest.TestCase):
                         name = {None: "_gate_pipeline", "rectangular": "_rect_gate",
                                 "depth32": "_depth_gate", "strided": "_strided_gate",
                                 "paired": "_depth_gate", "square": "_depth_gate",
-                                "depth32_rolling": "_rolling_depth32",
+                                "depth32_rolling": "_rolling_depth32", "rolling_square": "_rolling_depth32",
                                 "depth64_shared": "_shared_depth64"}[selected]
                         groups = 56 * 128 if rectangular else 14 * 768
-                        gate_threads = 128 if selected == "square" else threads
+                        gate_threads = 128 if selected in ("square", "rolling_square") else threads
                         self.assertEqual(launches, [(name, (groups * 32, 1, 1), (gate_threads, 1, 1))])
                         self.assertEqual(down.call_args.args[3], threads)
                         self.assertEqual(result.shape, (14, 768, 4, 32, 8))
