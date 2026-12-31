@@ -107,6 +107,10 @@ At 895 and 896 rows, `compact` avoids storing a second, unnormalized copy of the
 
 The HTTP replay report records the recognized settings in `requested_prefill`. This field describes the request. An unsupported input or a missing cache can still select the original kernel. Check `runtime.packed_prefill` for cache availability.
 
+For a diagnostic replay, add `--trace-prefill` to the loopback command. Each turn lists the synchronous language calls under `prefill_calls`. Each entry gives the number of rows, MLP gate and threadgroup size, split-Z front and split-Z tail. For example, `rolling_square/128` identifies a 128-thread rolling square. A `pipeline/256` entry instead identifies the wide fallback. A `k32` tail can appear when the requested inline value convolution is ineligible. Empty counts mean the corresponding graph calls were absent.
+
+These counts cover successful lazy graph construction. They can include work skipped during evaluation, such as the last feed-forward layer. They exclude background preparation. The wrappers affect timing, so use a separate run without tracing to measure latency. The comparison script rejects traced reports. You can still use `--reference` on the diagnostic run to check output agreement.
+
 For a control run, keep `LUMINE_PACKED_PREFILL=1` and omit the other schedule settings. Use the same frozen checkpoint, recorded inputs, cache settings and warmup for each run. Compare the output scores and cache contents before comparing latency. Measure both panel lengths and report the median and 95th percentile separately. Concurrent GPU workloads can change the ranking.
 
 ### When preparation helps

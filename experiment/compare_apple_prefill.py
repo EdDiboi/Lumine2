@@ -129,6 +129,9 @@ def paired(samples, *, budget=False):
 def compare_prefill(reference, candidate, *, budget=False):
     if any("gap_ms" not in report for report in (reference, candidate)):
         raise ValueError("Provide two HTTP loopback reports")
+    if any(report.get("summary", {}).get("trace_prefill") or any("prefill_calls" in t for t in report["turns"])
+           for report in (reference, candidate)):
+        raise ValueError("Use untraced loopback reports for timing comparisons")
     with redirect_stdout(sys.stderr):
         check(candidate, reference)
     samples = []

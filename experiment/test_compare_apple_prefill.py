@@ -22,6 +22,17 @@ class PrefillComparisonTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             return compare_prefill(a, b, **kwargs)
 
+    def test_excludes_diagnostic_runs_in_either_order(self):
+        a = report([190, 191])
+        b = report([189, 188])
+        b["summary"] = {"trace_prefill": True}
+        with self.assertRaisesRegex(ValueError, "untraced"):
+            self.compare(a, b)
+        del b["summary"]
+        b["turns"][2]["prefill_calls"] = []
+        with self.assertRaisesRegex(ValueError, "untraced"):
+            self.compare(b, a)
+
     def test_optional_budget_uses_frame_counts(self):
         a = report([190] * 131 + [204.268] + [210] * 6)
         b = report([199.999] * 138)

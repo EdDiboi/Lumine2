@@ -3,9 +3,12 @@ import os
 import plistlib
 import subprocess
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from experiment.benchmark_apple_loopback import check, gpu_interval, gpu_sample, requested_prefill, summarize
+from experiment.benchmark_apple_loopback import (
+    check, gpu_interval, gpu_sample, requested_prefill, summarize, trace_prefill,
+)
 
 
 class PrefillOptionTests(unittest.TestCase):
@@ -45,6 +48,78 @@ class PrefillOptionTests(unittest.TestCase):
                         os.environ[key] = value
                 self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=False,
                                                           compact_gate=False, inline_v=False))
+
+
+class PrefillTraceTests(unittest.TestCase):
+    def setUp(self):
+        def kernel(**kwargs):
+            return kwargs
+
+        def build(*args, **kwargs):
+            return kernel
+
+        self.dense = SimpleNamespace(_gate=kernel, _gate_pipeline=kernel, _depth_gate=kernel,
+                                     _rolling_depth32=kernel, _shared_depth64=kernel,
+                                     _strided_gate=kernel, _rect_gate=kernel)
+        self.gdn = SimpleNamespace(_coupled_projection=build, _coupled_projection_k32=build,
+                                   _finish_recurrence=build)
+        self.original = vars(self.dense).copy(), vars(self.gdn).copy()
+
+        class Base:
+            def _prefill_chunks(inner, ids, embeddings, positions, cache, start, stop, need_hidden, image):
+                return self.work(ids, embeddings, positions, cache, start, stop, need_hidden, image)
+
+        self.backend = trace_prefill(Base, self.dense, self.gdn)()
+        self.args = (object(), object(), object(), object(), 1, 896, False, object())
+
+    def tearDown(self):
+        self.assertEqual((vars(self.dense), vars(self.gdn)), self.original)
+
+    def test_count_chosen_kernels_and_restore_factories(self):
+        def run(*args):
+            self.assertEqual(args, self.args)
+            for _ in range(2):
+                self.dense._rolling_depth32(template=[("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
+                                            threadgroup=(128, 1, 1))
+            self.dense._gate_pipeline(template=[], threadgroup=(256, 1, 1))
+            self.gdn._coupled_projection(False, raw_v=True)(inputs=[])
+            self.gdn._coupled_projection_k32()(inputs=[])
+            self.gdn._finish_recurrence("1")(inputs=[])
+            self.gdn._finish_recurrence("k32_quartet16")(inputs=[])
+            self.gdn._finish_recurrence("k32")
+            return self.dense._depth_gate(template=[("BLOCK_ROWS", 1), ("BLOCK_COLS", 2)],
+                                          threadgroup=(64, 1, 1))
+
+        self.work = run
+        self.backend.prefill_calls = []
+        result = self.backend._prefill_chunks(*self.args)
+        self.assertEqual(result["threadgroup"], (64, 1, 1))
+        self.assertEqual(self.backend.prefill_calls, [
+            dict(rows=895, gate={"rolling_square/128": 2, "pipeline/256": 1, "paired/64": 1},
+                 split_front={"direct_raw_v": 1, "k32": 1}, split_tail={"direct": 1, "k32_quartet16": 1})])
+        self.work = lambda *args: None
+        self.backend._prefill_chunks(*self.args)
+        self.assertEqual(self.backend.prefill_calls[1], dict(rows=895, gate={}, split_front={}, split_tail={}))
+
+    def test_no_wrappers_outside_generation(self):
+        def run(*args):
+            self.assertEqual((vars(self.dense), vars(self.gdn)), self.original)
+            return args[0]
+
+        self.work = run
+        self.assertIs(self.backend._prefill_chunks(*self.args), self.args[0])
+        self.assertIsNone(self.backend.prefill_calls)
+
+    def test_restore_after_interruption(self):
+        def interrupt(*args):
+            self.dense._gate_pipeline(threadgroup=(256, 1, 1))
+            raise RuntimeError("interrupted")
+
+        self.work = interrupt
+        self.backend.prefill_calls = []
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.backend._prefill_chunks(*self.args)
+        self.assertEqual(self.backend.prefill_calls, [])
 
 
 class GPUAccountingTests(unittest.TestCase):

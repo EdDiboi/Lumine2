@@ -9,7 +9,7 @@ action batch before observing again. No game, capture, or input devices.
 """
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from hashlib import sha256
 from importlib.metadata import version
 import io
@@ -51,6 +51,8 @@ def arguments():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--gap-ms", type=int, default=0, help="Delay after each parsed reply, in ms")
     parser.add_argument("--prepare-next-frame", action="store_true")
+    parser.add_argument("--trace-prefill", action="store_true",
+                        help="Count gate and split-Z graph calls per prefill. Diagnostic runs affect timings.")
     parser.add_argument("--gpu-accounting", action="store_true",
                         help="Report GPU time for this process and other clients during the replay")
     parser.add_argument("--output", type=Path, required=True, help="New JSON report")
@@ -225,6 +227,69 @@ def summarize(turns):
                     t["wall_ms"] - t["encode_ms"] - t["server"]["server_total_ms"] for t in warm]))
 
 
+def trace_prefill(backend, dense, gdn):
+    """Observe lazy gate and split-Z calls only inside synchronous language prefill."""
+    def counted(kernel, counts, label):
+        def call(*args, **kwargs):
+            result = kernel(*args, **kwargs)
+            key = label(kwargs)
+            counts[key] = counts.get(key, 0) + 1
+            return result
+        return call
+
+    def gate(name):
+        def label(kwargs):
+            threads = kwargs["threadgroup"][0]
+            layout = name
+            if name in ("depth", "rolling"):
+                template = dict(kwargs["template"])
+                shape = template["BLOCK_ROWS"], template["BLOCK_COLS"]
+                layout = ({"depth": {(1, 1): "depth32", (1, 2): "paired", (2, 2): "square"},
+                           "rolling": {(1, 1): "depth32_rolling", (2, 2): "rolling_square"}}[name][shape])
+            return f"{layout}/{threads}"
+        return label
+
+    def factory(build, counts, name):
+        def create(*args, **kwargs):
+            kernel = build(*args, **kwargs)
+            key = name(*args, **kwargs)
+            return counted(kernel, counts, lambda _: key)
+        return create
+
+    def front(shared=False, *, raw_v=False):
+        return ("shared" if shared else "direct") + ("_raw_v" if raw_v else "")
+
+    class TracedBackend(backend):
+        prefill_calls = None
+
+        def _prefill_chunks(self, ids, embeddings, positions, cache, start, stop, need_hidden, image):
+            args = ids, embeddings, positions, cache, start, stop, need_hidden, image
+            if self.prefill_calls is None:
+                return super()._prefill_chunks(*args)
+            gates, fronts, tails = {}, {}, {}
+            # The service serializes model work on a dedicated thread. Restore
+            # the original callables before decoding or background preparation.
+            with ExitStack() as stack:
+                for attr, name in (("_gate", "normal"), ("_gate_pipeline", "pipeline"),
+                                   ("_depth_gate", "depth"), ("_rolling_depth32", "rolling"),
+                                   ("_shared_depth64", "depth64_shared"), ("_strided_gate", "strided"),
+                                   ("_rect_gate", "rectangular")):
+                    wrapped = counted(getattr(dense, attr), gates, gate(name))
+                    stack.enter_context(patch.object(dense, attr, wrapped))
+                for attr, counts, name in (
+                    ("_coupled_projection", fronts, front),
+                    ("_coupled_projection_k32", fronts, lambda *, raw_v=False: "k32_raw_v" if raw_v else "k32"),
+                    ("_finish_recurrence", tails, lambda mode: "direct" if mode == "1" else mode),
+                ):
+                    wrapped = factory(getattr(gdn, attr), counts, name)
+                    stack.enter_context(patch.object(gdn, attr, wrapped))
+                result = super()._prefill_chunks(*args)
+            self.prefill_calls.append(dict(rows=stop - start, gate=gates, split_front=fronts, split_tail=tails))
+            return result
+
+    return TracedBackend
+
+
 def run_session(args, settings, prompt, images, backend_module, create_app, serve):
     """Keep the model on the server's dedicated worker. Only CPU data escapes."""
     from lumine2_client.model.client import ModelClient
@@ -236,17 +301,32 @@ def run_session(args, settings, prompt, images, backend_module, create_app, serv
         blocks.append(rows)
         return verify(rows, *pos, **kw)
 
+    trace = getattr(args, "trace_prefill", False)
+
     class RecordingBackend(backend_module.AppleBackend):
         def generate(self, *pos, **kw):
             blocks.clear()
-            reply = super().generate(*pos, **kw)
-            captures.append((tuple(self._recent_replies[-1]), tuple(blocks)))
+            if trace:
+                self.prefill_calls = []
+                try:
+                    reply = super().generate(*pos, **kw)
+                    calls = self.prefill_calls
+                finally:
+                    self.prefill_calls = None
+            else:
+                reply = super().generate(*pos, **kw)
+                calls = None
+            captures.append((tuple(self._recent_replies[-1]), tuple(blocks), calls))
             return reply
 
     def factory():
         import mlx.core as mx
 
         mx.set_cache_limit(4 << 30)
+        if trace:
+            from sash import apple_dense, apple_gdn
+            traced = trace_prefill(RecordingBackend, apple_dense, apple_gdn)
+            return traced(args.model_path, **settings)
         return RecordingBackend(args.model_path, **settings)
 
     options = {"prepare_next_frame": True} if args.prepare_next_frame else {}
@@ -301,7 +381,7 @@ def replay(args):
     turns = []
     for index, (sample, capture) in enumerate(zip(samples, captures, strict=True), args.offset):
         jpeg, reply, slices, timing = sample
-        tokens, blocks = capture
+        tokens, blocks, calls = capture
         server = timing["server"]
         turns.append(dict(index=index, jpeg=sha256(jpeg).hexdigest(), reply=sha256(reply.encode()).hexdigest(),
                           tokens=sha256(np.asarray(tokens, dtype="<i4").tobytes()).hexdigest(),
@@ -309,7 +389,11 @@ def replay(args):
                           logits=score_digest(blocks), scores=sum(r.size for r in blocks),
                           prepared_tokens=server.get("prepared_tokens", 0), prepare_ms=server.get("prepare_ms", 0),
                           **timing))
+        if calls is not None:
+            turns[-1]["prefill_calls"] = calls
     summary = summarize(turns)
+    if getattr(args, "trace_prefill", False):
+        summary["trace_prefill"] = True
     if getattr(args, "gpu_accounting", False):
         summary["gpu_accounting"] = accounting
     return dict(settings=settings, prompt=sha256(prompt.encode()).hexdigest(), mlx=mx.__version__,
