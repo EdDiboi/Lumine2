@@ -94,7 +94,9 @@ class GateDispatchTests(unittest.TestCase):
                                 self.assertEqual(b["threadgroup"], (threads if linear else 64, 1, 1))
 
     def test_slab_gate_requires_its_matching_down(self):
-        for mode, reader in (("slab64", "pairdirect"), ("slab64_shared", "pairstaged")):
+        layouts = (("slab64", "pairdirect"), ("slab64_shared", "pairstaged"),
+                   ("exchange64", "exchange2"), ("exchange96", "exchange3"), ("exchange128", "exchange4"))
+        for mode, reader in layouts:
             for gate, down in ((None, None), ("dual32", None), (None, "fixed"), (None, "unknown")):
                 ops, mlp, calls = _load(gate, down=down, paired=mode)
                 bf = ops.mx.bfloat16

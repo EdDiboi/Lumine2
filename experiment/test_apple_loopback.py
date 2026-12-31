@@ -12,13 +12,16 @@ from experiment.benchmark_apple_loopback import (
 )
 
 
+K64_CASES = ("slab64", "slab64_shared", "exchange64", "exchange96", "exchange128")
+
+
 class PrefillOptionTests(unittest.TestCase):
     def test_paired_mlp_request_and_trace(self):
         argv = ["loopback", "--model-path", ".", "--frames-dir", ".", "--output", "unused.json", "--require-mlp"]
         for mode in ("transpose", "transpose_rolling", "feed2", "feed4", "rows2", "rows4",
-                     "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys", "slab64", "slab64_shared"):
-            label = mode + ("/64" if mode in ("feed2", "rows2", "slab64", "slab64_shared") else "/128")
-            down = label if mode.startswith(("rows", "slab")) else "transpose/64"
+                     "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys", *K64_CASES):
+            label = mode + ("/64" if mode in ("feed2", "rows2", *K64_CASES) else "/128")
+            down = label if mode.startswith("rows") or mode in K64_CASES else "transpose/64"
             env = {"LUMINE_PREFILL_MLP": mode}
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv):
                 self.assertTrue(arguments().trace_prefill)
@@ -301,12 +304,12 @@ class PrefillTraceTests(unittest.TestCase):
     def test_paired_trace_restores_dispatch_tables(self):
         kernel = self.dense._gate
         names = ("rows2", "rows4", "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys",
-                 "slab64", "slab64_shared")
+                 *K64_CASES)
         original = dict.fromkeys(names, kernel)
         gates, downs = original.copy(), original.copy()
         for mode in names:
-            threads = 64 if mode in ("rows2", "slab64", "slab64_shared") else 128
-            key = "_slab" if mode.startswith("slab") else "_row"
+            threads = 64 if mode in ("rows2", *K64_CASES) else 128
+            key = "_slab" if mode in K64_CASES else "_row"
             tables = {key + "_gates": gates, key + "_down": downs}
 
             def run(*args):

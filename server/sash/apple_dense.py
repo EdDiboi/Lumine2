@@ -61,13 +61,7 @@ _panel = """
     auto a = (const device BF*)x + offset*32 + lane;
 """
 
-_multiply_step = Template("""            BF act[2][TM], weights[2][2*pairs];
-            #pragma clang loop unroll(full)
-            for (uint j = 0; j < 2; ++j) {
-                #pragma clang loop unroll(full)
-                for (uint m = 0; m < TM; ++m)
-                    act[j][m] = $operand;
-                #pragma clang loop unroll(full)
+_weight_steps = """                #pragma clang loop unroll(full)
                 for (uint n = 0; n < 2*pairs; ++n) {
 #ifdef GDN_QKV
                     auto p = left + n*16*K + r*K + k + j*16 + c;
@@ -103,7 +97,14 @@ _multiply_step = Template("""            BF act[2][TM], weights[2][2*pairs];
                 }
             }
 #endif
-""")
+"""
+_multiply_step = Template("""            BF act[2][TM], weights[2][2*pairs];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                #pragma clang loop unroll(full)
+                for (uint m = 0; m < TM; ++m)
+                    act[j][m] = $operand;
+""" + _weight_steps)
 _partial_init = """
         Acc partial[TM][2*pairs] = {};
 """
@@ -1003,10 +1004,7 @@ _slab_gate = mx.fast.metal_kernel(
 )
 
 
-def _slab_kernel(staged):
-    # Two SIMD groups work on adjacent output blocks. Alternate buffers
-    # so a group cannot overwrite the other group's current slab.
-    panel = _layout + """
+_slab_panel = _layout + """
     constexpr uint K = 12288, N = 4096, TM = 4, packed_tm = 4, channels = 32, pairs = 1;
 
     const uint group_id = threadgroup_position_in_grid.x;
@@ -1016,6 +1014,16 @@ def _slab_kernel(staged):
     auto left = w + col*32*K;
     auto right = left + 16*K;
     const device BF* bridge = (const device BF*)x;"""
+
+
+def _indent_slab(source):
+    return "".join(line if line.startswith("#") else "    " + line for line in source.splitlines(True))
+
+
+def _slab_kernel(staged):
+    # Two SIMD groups work on adjacent output blocks. Alternate buffers
+    # so a group cannot overwrite the other group's current slab.
+    panel = _slab_panel
     loop = """        #pragma clang loop unroll(disable)
         for (uint slab = 0; slab < part/64u; ++slab) {
             const uint slab_id = base/64u + slab;
@@ -1039,7 +1047,7 @@ def _slab_kernel(staged):
 """
     buffer = "slab_data[bank" if staged else "bridge[first_bf"
     step = _multiply_step.substitute(operand=buffer + " + (4u*m + 2u*u + j)*32u + lane]")
-    loop += "".join(line if line.startswith("#") else "    " + line for line in step.splitlines(True))
+    loop += _indent_slab(step)
     loop += """            }
         }
 """
@@ -1051,7 +1059,80 @@ def _slab_kernel(staged):
     )
 
 
-_slab_down = {"slab64": _slab_kernel(False), "slab64_shared": _slab_kernel(True)}
+def _exchange_kernel(width):
+    # Each lane keeps its own K16 vectors, then reads its peer's vectors.
+    # The next write reuses the slots that same lane just read. One barrier
+    # per exchange suffices, including when a 96-channel batch crosses 4096.
+    step = """            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+""" + _weight_steps
+    body = Template("""
+    constexpr uint part = 4096;
+    constexpr uint Q = ${width}u;
+    constexpr uint BANK = Q*TM*32u;
+    threadgroup BF mailbox[2u*BANK];
+    Acc total[TM][2*pairs] = {};
+    Acc partial[TM][2*pairs] = {};
+    #pragma clang loop unroll(disable)
+    for (uint epoch = 0; epoch < K/(32u*Q); ++epoch) {
+        const uint send = sid ^ (epoch & 1u);
+        const uint recv = send ^ 1u;
+        BF keep[Q][TM];
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < Q; ++q) {
+            const uint step = epoch*Q + q;
+            const uint first_bf = (tile*192u + step/2u)*512u;
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < TM; ++m) {
+                const uint src_bf = first_bf + (4u*m + 2u*(step & 1u) + sid)*32u + lane;
+                const uint put_bf = send*BANK + (q*TM + m)*32u + lane;
+                BF own = bridge[src_bf];
+                keep[q][m] = own;
+                mailbox[put_bf] = own;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < Q; ++q) {
+            const uint k = 32u*(epoch*Q + q);
+            BF act[2][TM], weights[2][2*pairs];
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < TM; ++m) {
+                const uint get_bf = recv*BANK + (q*TM + m)*32u + lane;
+                BF peer = mailbox[get_bf];
+                BF own = keep[q][m];
+                act[0][m] = sid == 0u ? own : peer;
+                act[1][m] = sid == 0u ? peer : own;
+            }
+""").substitute(width=width)
+    body += _indent_slab(step) + """            if ((k + 32u) % part == 0u) {
+                #pragma clang loop unroll(full)
+                for (uint m = 0; m < TM; ++m) {
+                    #pragma clang loop unroll(full)
+                    for (uint n = 0; n < 2*pairs; ++n) {
+                        if constexpr (K == 4096) total[m][n] = partial[m][n];
+                        else total[m][n] += partial[m][n];
+                        partial[m][n] = Acc(0.0f);
+                    }
+                }
+            }
+        }
+    }
+"""
+    return mx.fast.metal_kernel(
+        name=f"prefill_k64_exchange{width}",
+        input_names=["x", "w", "src"], output_names=["y"], header=_header,
+        source=_slab_panel + body + _linear_store,
+    )
+
+
+_slab_down = {
+    "slab64": _slab_kernel(False),
+    "slab64_shared": _slab_kernel(True),
+    "exchange64": _exchange_kernel(2),
+    "exchange96": _exchange_kernel(3),
+    "exchange128": _exchange_kernel(4),
+}
 _slab_gates = dict.fromkeys(_slab_down, _slab_gate)
 
 

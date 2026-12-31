@@ -56,7 +56,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LUMINE_PREFILL_MLP` | `transpose`, `transpose_rolling`, `feed2`, `feed4`, `rows2`, `rows4`, `rows_wide`, `rows_high`, `rows_wide_keys`, `rows_high_keys`, `slab64`, `slab64_shared` | Select a gate and down pair with matching fragment order. Leave the separate gate and down variables unset. |
+| `LUMINE_PREFILL_MLP` | `transpose`, `transpose_rolling`, `feed2`, `feed4`, `rows2`, `rows4`, `rows_wide`, `rows_high`, `rows_wide_keys`, `rows_high_keys`, `slab64`, `slab64_shared`, `exchange64`, `exchange96`, `exchange128` | Select a gate and down pair with matching fragment order. Leave the separate gate and down variables unset. |
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `rolling_square`, `rolling_reverse`, `packed_square`, `packed_reverse`, `strided`, `paired`, `square`, `dual32`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right`, `k32_quartet`, `k32_quartet16` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_JOINT` | `1`, `pair`, `shared`, `span16`, `packed16`, `xor16`, `head`, `zip`, `decay`, `ctrl16`, `ctrl32` | Run both halves of recurrence in one dispatch with Z. Requires active 895- or 896-row packed panels with 64-thread QKV, fresh tiles and no split-Z or inline V overrides. |
@@ -171,7 +171,15 @@ The `rows_wide` and `rows_high` settings double the number of gate results per t
 
 The `slab64` and `slab64_shared` settings use the standard packed input. Both group 64 adjacent gate channels in each 64-row tile and keep three separate FP32 sums of 4,096 products. Two SIMD groups compute adjacent 32-column blocks of the down projection. In `slab64` each group reads directly from the gate output. In `slab64_shared` they share a load through two alternating 8 KiB buffers. Compare the two settings against the default and one another. The shared version trades fewer loads for additional synchronization.
 
-For a diagnostic loopback replay, add `--require-mlp` and supply a baseline through `--reference`. The diagnostic checks for 32 matching gate and down calls on each full active panel. Gate uses 128 threads (64 for `feed2`, `rows2`, `slab64` and `slab64_shared`). Down uses 64 threads (128 for `rows4` and all four larger gates). It fails if the replay has no eligible length or falls back on any of those panels. The counter records graph construction. MLX can discard the last layer’s unused result when only the cache is requested. Use a separate replay with tracing disabled to measure latency.
+The three exchange settings reuse the same gate output. Each SIMD group keeps one half of the activation slice in registers and reads the other half from the neighboring group through shared memory. Each lane overwrites only the slots it read on the previous iteration. The kernel completes each FP32 partial at exactly 4,096 products, including when the boundary falls inside a slice.
+
+| Setting | Channels per exchange | Shared storage | Barriers per group |
+|---|---:|---:|---:|
+| `exchange64` | 64 | 8 KiB | 192 |
+| `exchange96` | 96 | 12 KiB | 128 |
+| `exchange128` | 128 | 16 KiB | 96 |
+
+For a diagnostic loopback replay, add `--require-mlp` and supply a baseline through `--reference`. The diagnostic checks for 32 matching gate and down calls on each full active panel. Gate uses 128 threads (64 for `feed2`, `rows2`, `slab64`, `slab64_shared` and all three exchange settings). Down uses 64 threads (128 for `rows4` and all four larger gates). It fails if the replay has no eligible length or falls back on any of those panels. The counter records graph construction. MLX can discard the last layer’s unused result when only the cache is requested. Use a separate replay with tracing disabled to measure latency.
 
 Compare against `LUMINE_PREFILL_GATE=rolling_square` with `LUMINE_PREFILL_DOWN=depth32_rolling` and the paired setting unset. Also compare against the default with all three variables unset. Keep input frames and history identical across runs.
 

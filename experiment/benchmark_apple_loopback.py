@@ -28,9 +28,10 @@ from xml.parsers.expat import ExpatError
 DOWN_LAYOUTS = ("fixed", "depth32_rolling", "strip1", "strip4", "strip8")
 MLP_THREADS = {"transpose": 128, "transpose_rolling": 128, "feed2": 64, "feed4": 128,
                "rows2": 64, "rows4": 128, "rows_wide": 128, "rows_high": 128,
-               "rows_wide_keys": 128, "rows_high_keys": 128, "slab64": 64, "slab64_shared": 64}
+               "rows_wide_keys": 128, "rows_high_keys": 128, "slab64": 64, "slab64_shared": 64,
+               "exchange64": 64, "exchange96": 64, "exchange128": 64}
 ROW_LAYOUTS = tuple(mode for mode in MLP_THREADS if mode.startswith("rows"))
-SLAB_LAYOUTS = ("slab64", "slab64_shared")
+SLAB_LAYOUTS = ("slab64", "slab64_shared", "exchange64", "exchange96", "exchange128")
 MLP_LAYOUTS = tuple(MLP_THREADS)
 
 
