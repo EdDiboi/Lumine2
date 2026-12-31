@@ -298,6 +298,93 @@ struct GateSlice {
 _prefill_gate = getenv("LUMINE_PREFILL_GATE")
 _depth_layouts = {"depth32": (1, 1), "paired": (1, 2), "square": (2, 2)}
 
+# Pair adjacent 64-row panels so they can reuse gate and up weights.
+# This kernel needs a 64-thread group and an even number of panels.
+_shared_depth64 = mx.fast.metal_kernel(
+    name="prefill_shared_depth64",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_header,
+    source=_layout + """
+    static_assert(TM == 4 && TILES == 14, "64-row panels");
+    constexpr uint pairs = 1, packed_tm = 4, subtiles = 1;
+    uint idx = thread_position_in_grid.x / 32;
+    uint tile = idx % TILES, col = idx / TILES;
+    uint side = idx & 1u;
+    auto input = (const device BF*)x + tile*1024*32 + lane;
+    auto weight = (side ? up : gate) + col*16*4096;
+
+    // Neighboring SIMD groups own adjacent panels and the same channel.
+    // One loads gate rows, the other loads up rows. Each 4 KiB bank
+    // contains a complete 32 by 64 right operand in row-major order.
+    threadgroup BF banks[2][256];
+    using namespace mpp::tensor_ops;
+    constexpr auto shape = matmul2d_descriptor(
+        32, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, metal::execution_simdgroup> op;
+    auto acts = op.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
+    auto dims = tensor((threadgroup bfloat*)banks[0], extents<int,64,32>(), array<int,2>{1,64});
+    using A = metal::remove_addrspace_t<decltype(acts)>;
+    using W = metal::remove_addrspace_t<decltype(dims)>;
+    auto top = op.get_destination_cooperative_tensor<A,W,float>();
+    auto bottom = op.get_destination_cooperative_tensor<A,W,float>();
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 32; ++j) {
+        top[j] = 0.0f;
+        bottom[j] = 0.0f;
+    }
+
+    #pragma clang loop unroll(disable)
+    for (uint step = 0; step < 64; ++step) {
+        uint bank = step & 1u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) {
+            uint word = i*32+lane;
+            auto src = weight + (word/8)*4096 + step*64 + (word%8)*8;
+            banks[bank][side*128+word] = *(const device BF*)src;
+        }
+        // Fill the first activation while the paired weight loads retire.
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 4; ++d) {
+                BF v = input[(step*16+d*4+m)*32];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j)
+                    acts[m*32+d*8+j] = v[j];
+            }
+        }
+        // Alternating banks retire the previous read before reuse two steps later.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto coeff = tensor((threadgroup bfloat*)banks[bank], extents<int,64,32>(), array<int,2>{1,64});
+        op.run(acts, coeff, top);
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 4; ++d) {
+                BF v = input[(step*16+d*4+2+m)*32];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j)
+                    acts[m*32+d*8+j] = v[j];
+            }
+        }
+        op.run(acts, coeff, bottom);
+    }
+    Acc total[TM][2];
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < 2; ++m) {
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 2; ++n) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j) {
+                total[m][n][j] = top[m*16+n*8+j];
+                total[m+2][n][j] = bottom[m*16+n*8+j];
+            }
+        }
+    }
+    """ + _gate_store,
+)
+
+
 # One SIMD group computes 32 tokens by 32 channels. Read the original
 # gate and up matrices in place and share the packed activation between them.
 _strided_gate = mx.fast.metal_kernel(
@@ -935,6 +1022,9 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             gate = _depth_gate
             template = [("BLOCK_ROWS", height), ("BLOCK_COLS", width)]
             gate_threads = max(64, 32 * height * width)
+        elif _prefill_gate == "depth64_shared" and tm == 4:
+            gate = _shared_depth64
+            template = [("TM", tm), ("TILES", tiles)]
         elif _prefill_gate == "strided":
             gate, template = _strided_gate, []
         elif _prefill_gate == "rectangular":

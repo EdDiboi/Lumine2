@@ -56,12 +56,16 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `strided`, `paired`, `square` | Use 48-row tiles, 64-row tiles with 32 depth terms per step, or 32-row tiles with strided weights. The last two settings change which 64-row tiles run together. Wide schedules use the original gate. |
+| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `strided`, `paired`, `square`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared` | Divide the recurrent Z projection into two halves. Read the weights directly or share each pair of tiles across four SIMD groups. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
+Use `rectangular` for 48-row tiles or `strided` for 32-row tiles with strided weights. The `depth32` path processes 64 rows with 32 terms per step.
+
 For the 895- and 896-row schedules, compare `paired` and `square` with `depth32` using the same inputs. Each SIMD group still computes 64 rows by 16 gate and up channels. `paired` groups two neighboring channel blocks on one panel with 64 threads. `square` groups two channel blocks on two adjacent panels with 128 threads. Only the gate uses this larger threadgroup. Check the packed BF16 outputs and full replay before choosing a layout.
+
+To compare shared weights, run the same frames with `depth64_shared` and `depth32`. Both compute 64 rows and 16 output channels per SIMD group. With `depth64_shared`, adjacent groups in a 64-thread block load the gate and up weights together. Two alternating 4 KiB banks hold 64 terms per step. This saves duplicate device reads and adds a barrier at each step. Check the output bits and measure the full prefill before choosing a setting.
 
 For inline V alone, set `LUMINE_GDN_RAW_V=1` and `LUMINE_PACKED_PREFILL=1` before startup. Leave `LUMINE_SPLIT_Z` unset. Each four-tap convolution result is rounded to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane.
 
