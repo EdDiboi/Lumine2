@@ -144,6 +144,25 @@ The optional `budget_200_ms` section gives the smallest uniform time saving that
 
 For 138 slides, 95% requires 132 successes. If the 132nd fastest slide took 204.268 ms, the required saving is 4.269 ms. A saving of 4.268 ms would leave that slide at exactly 200 ms. The calculation uses actual frame counts at microsecond precision, so subtracting 200 ms from an interpolated p95 can give a different answer.
 
+The fixed-queue estimate keeps the recorded wait unchanged. The optional
+`optimistic_shared_saving_ms` estimate asks how much faster each stage would
+need to run if the same change sped up both active prefill and preparation.
+It assumes that every millisecond saved in preparation reduces the wait by
+one millisecond, capped by the recorded preparation and queue durations.
+Active prefill can fall to zero. Each slide gets its own calculation before
+the results are sorted.
+
+For example, 204.320 ms of prefill and a 1.891 ms queue require 4.321 ms of
+savings per stage if preparation accounts for the whole wait. Saving the
+first 1.891 ms in both stages clears the queue. The remaining 2.430 ms must
+come from active prefill. Other causes of queueing or a longer wait for image
+decoding can reduce the benefit in a live session.
+
+The shared estimate is `null` when a group lacks preparation or queue data.
+An individual percentage is `null` if too much wait would remain even after
+removing all prefill and preparation time. Recheck improvements by replaying
+both configurations at the same frame interval.
+
 `prefill_saving_ms` covers active prefill. `prefill_with_queue_saving_ms` includes the wait for the worker. `lost_to_queue` counts slides that met the target on active time alone and missed it once that wait was included. If any queue timing is missing, the two queue fields are `null` for the affected run and group.
 
 ### Measuring preparation by active row count

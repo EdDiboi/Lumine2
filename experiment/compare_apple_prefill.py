@@ -52,22 +52,43 @@ def target_budget(samples):
         # Use the same rounding as paired(), including after adding queue time.
         return round(round(ms, 3) * 1000)
 
-    def savings(times):
-        ordered = sorted(times)
+    def targets(required):
+        # An unattainable slide sorts after all finite requirements.
+        ordered = sorted(required, key=lambda x: math.inf if x is None else x)
         result = {}
         for percent in (90, 95, 100):
             rank = (percent * len(ordered) + 99) // 100
-            # Exactly 200.000 ms still misses. The latest passing value is 199.999 ms.
-            result[f"{percent}%"] = max(0, ordered[rank - 1] - 199999) / 1000
+            value = ordered[rank - 1]
+            result[f"{percent}%"] = None if value is None else value / 1000
         return result
+
+    def savings(times):
+        # Exactly 200.000 ms still misses.
+        return targets(max(0, ms - 199999) for ms in times)
+
+    def shared(active, queued, prepared):
+        # Assume every microsecond saved in preparation removes up to one
+        # microsecond of queue time. Neither stage can shrink below zero.
+        excess = max(0, queued - 199999)
+        overlap = min(queued - active, prepared - active)
+        if excess > active + overlap:
+            return None
+        # The first min(active, overlap) microseconds help twice. After the
+        # shorter stage runs out, only the longer one can help.
+        return max((excess + 1) // 2, excess - min(active, overlap))
 
     active = [micros(t[0]) for t in samples]
     result = dict(prefill_saving_ms=savings(active), prefill_with_queue_saving_ms=None,
-                  lost_to_queue=None)
+                  lost_to_queue=None, optimistic_shared_saving_ms=None)
     if all(t[1] is not None for t in samples):
         queued = [micros(t[1]) for t in samples]
         result.update(prefill_with_queue_saving_ms=savings(queued),
                       lost_to_queue=sum(a < 200000 <= q for a, q in zip(active, queued, strict=True)))
+        if all(t[2] is not None for t in samples):
+            prepared = [micros(t[2]) for t in samples]
+            result["optimistic_shared_saving_ms"] = targets(
+                shared(a, q, p) for a, q, p in zip(active, queued, prepared, strict=True)
+            )
     return result
 
 
@@ -138,7 +159,7 @@ if __name__ == "__main__":
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--budget", action="store_true",
-                        help="Include the uniform saving needed to put 90%%, 95%% and all slides below 200 ms")
+                        help="Include active, fixed-queue and shared-stage savings for the strict 200 ms target")
     args = parser.parse_args()
     print(json.dumps(compare_prefill(json.loads(args.reference.read_text(encoding="utf-8")),
                                      json.loads(args.candidate.read_text(encoding="utf-8")),

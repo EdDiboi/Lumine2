@@ -64,6 +64,46 @@ class PrefillComparisonTests(unittest.TestCase):
         self.assertIsNone(second["lost_to_queue"])
         self.assertEqual(second["prefill_saving_ms"]["95%"], 1.001)
 
+    def test_shared_budget_caps_each_stage_and_rounds_up(self):
+        # Each tuple lists active, queue, preparation and required saving per stage.
+        for active, queue, prepare, needed in [
+            (199.999, 0, 203, 0), (200, 0, 204, .001),
+            (200, .002, .001, .002), (204.320, 1.891, 205, 4.321),
+            (199, 5, 1, 3.001), (201, 3, 0, 4.001),
+            (1, 205, 10, 5.001), (0, 201, 1, None),
+        ]:
+            with self.subTest(active=active, queue=queue, prepare=prepare):
+                a = report([active])
+                a["turns"][2]["server"]["queue_ms"] = queue
+                a["turns"][2]["prepare_ms"] = prepare
+                result = self.compare(a, a, budget=True)["budget_200_ms"]["reference"]
+                self.assertEqual(result["optimistic_shared_saving_ms"]["100%"], needed)
+
+    def test_shared_budget_ranks_per_frame_and_keeps_unattainable_slides(self):
+        a = report([200] * 19 + [1])
+        for t in a["turns"][2:-1]:
+            t["server"]["queue_ms"] = 1
+            t["prepare_ms"] = 3
+        a["turns"][-1]["server"]["queue_ms"] = 250
+        result = self.compare(a, a, budget=True)["budget_200_ms"]["reference"]
+        self.assertEqual(result["optimistic_shared_saving_ms"],
+                         {"90%": .501, "95%": .501, "100%": None})
+
+    def test_shared_budget_requires_both_measurements_in_each_group(self):
+        a = report([201, 202])
+        b = copy.deepcopy(a)
+        b["turns"][3]["server"]["input_tokens"] += 1
+        del a["turns"][2]["prepare_ms"]
+        del b["turns"][3]["server"]["queue_ms"]
+        result = self.compare(a, b, budget=True)
+        for side in ("reference", "candidate"):
+            self.assertIsNone(result["budget_200_ms"][side]["optimistic_shared_saving_ms"])
+        first, second = [g["budget_200_ms"] for g in result["by_rows"]]
+        self.assertIsNone(first["reference"]["optimistic_shared_saving_ms"])
+        self.assertEqual(second["reference"]["optimistic_shared_saving_ms"]["95%"], 2.001)
+        self.assertEqual(first["candidate"]["optimistic_shared_saving_ms"]["95%"], 1.001)
+        self.assertIsNone(second["candidate"]["optimistic_shared_saving_ms"])
+
     def test_pair_before_median_and_exclude_startup(self):
         a = report([199.999, 201, 200, 300, 420])
         b = report([200, 199.999, 200, 301, 201])
