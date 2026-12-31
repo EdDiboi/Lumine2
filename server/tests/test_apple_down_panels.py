@@ -77,6 +77,31 @@ def _dot_case():
 
 
 class DownFixtureTests(unittest.TestCase):
+    def test_strip_traversals(self):
+        # Build the expected path with row and column walks rather than
+        # the quotient and remainder expressions used by the kernel.
+        for width in (1, 4, 8):
+            with self.subTest(width=width):
+                groups = []
+                for start in range(0, 128, width):
+                    rows = range(7)
+                    if start // width % 2:
+                        rows = reversed(rows)
+                    for row in rows:
+                        cols = range(start, start + width)
+                        if len(groups) // width % 2:
+                            cols = reversed(cols)
+                        groups.extend((row, col) for col in cols)
+                panels = []
+                for idx in range(1792):
+                    line, offset = divmod(idx // 2, width)
+                    band, row = divmod(line, 7)
+                    tile = 2 * (6 - row if band & 1 else row) + (idx & 1)
+                    col = band * width + (width - 1 - offset if line & 1 else offset)
+                    self.assertEqual((tile // 2, col), groups[idx // 2])
+                    panels.append(14 * col + tile)
+                self.assertEqual(sorted(panels), list(range(1792)))
+
     def test_dot_order_controls(self):
         import numpy as np
 
@@ -170,7 +195,8 @@ class DownPanelTests(unittest.TestCase):
             src = mx.zeros((1, rows, 4096), dtype=mx.bfloat16)
             reference = None
             for setting, kernel in ((None, "_linear"), ("fixed", "_down_fixed"),
-                                    ("depth32_rolling", "_down_rolling"), (None, "_linear")):
+                                    ("depth32_rolling", "_down_rolling"), ("strip1", "_down_strip"),
+                                    ("strip4", "_down_strip"), ("strip8", "_down_strip"), (None, "_linear")):
                 with self.subTest(rows=rows, setting=setting):
                     with patch.object(apple_dense, "_prefill_down", setting), apple_dense.PanelSchedule().measure(rows), \
                             patch.object(apple_dense, kernel, wraps=getattr(apple_dense, kernel)) as selected:
@@ -200,7 +226,8 @@ class DownPanelTests(unittest.TestCase):
         w = mx.array(weights).view(mx.bfloat16)
         for rows in (895, 896):
             src = mx.array(residual[:, :rows]).view(mx.bfloat16)
-            for setting, threads in ((None, 64), (None, 256), ("fixed", 64), ("depth32_rolling", 64)):
+            for setting, threads in ((None, 64), (None, 256), ("fixed", 64), ("depth32_rolling", 64),
+                                     ("strip1", 64), ("strip4", 64), ("strip8", 64)):
                 with self.subTest(rows=rows, threads=threads, setting=setting):
                     with patch.object(apple_dense, "_prefill_down", setting), apple_dense.PanelSchedule().measure(rows):
                         y = apple_dense._linear_output(x, w, src, threads)

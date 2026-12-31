@@ -25,7 +25,7 @@ from unittest.mock import patch
 from xml.parsers.expat import ExpatError
 
 
-DOWN_LAYOUTS = ("fixed", "depth32_rolling")
+DOWN_LAYOUTS = ("fixed", "depth32_rolling", "strip1", "strip4", "strip8")
 
 
 def requested_prefill():
@@ -253,6 +253,8 @@ def trace_prefill(backend, dense, gdn):
         def label(kwargs):
             threads = kwargs["threadgroup"][0]
             layout = name
+            if name == "strip":
+                layout = f"strip{dict(kwargs['template'])['STRIP']}"
             if name in ("depth", "rolling"):
                 template = dict(kwargs["template"])
                 shape = template["BLOCK_ROWS"], template["BLOCK_COLS"]
@@ -305,7 +307,7 @@ def trace_prefill(backend, dense, gdn):
                 if trace_down:
                     downs = {}
                     for attr, label in (("_linear", projection(12288)), ("_down_fixed", gate("fixed")),
-                                        ("_down_rolling", gate("depth32_rolling"))):
+                                        ("_down_rolling", gate("depth32_rolling")), ("_down_strip", gate("strip"))):
                         wrapped = counted(getattr(dense, attr), downs, label)
                         stack.enter_context(patch.object(dense, attr, wrapped))
                 for attr, counts, name in (

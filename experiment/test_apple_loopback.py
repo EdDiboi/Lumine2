@@ -47,12 +47,13 @@ class PrefillOptionTests(unittest.TestCase):
                 self.assertEqual(options["output"], value if value != "unknown" else "default")
 
     def test_down_setting_is_independent_of_output(self):
-        for value in ("fixed", "depth32_rolling", "depth32", "rolling_square"):
+        valid = ("fixed", "depth32_rolling", "strip1", "strip4", "strip8")
+        for value in (*valid, "depth32", "rolling_square", "strip0", "strip2", "strip16"):
             with self.subTest(value=value), patch.dict(
                     os.environ, clear=True, LUMINE_PREFILL_OUTPUT="depth32", LUMINE_PREFILL_DOWN=value):
                 options = requested_prefill()
                 self.assertEqual(options["output"], "depth32")
-                if value in ("fixed", "depth32_rolling"):
+                if value in valid:
                     self.assertEqual(options["down"], value)
                 else:
                     self.assertNotIn("down", options)
@@ -141,14 +142,17 @@ class PrefillTraceTests(unittest.TestCase):
 
     def test_down_trace_distinguishes_selected_kernel_and_fallback(self):
         def run(*args):
-            getattr(self.dense, attr)(template=[], threadgroup=(64, 1, 1))
+            template = [("STRIP", int(mode[-1]))] if attr == "_down_strip" else []
+            getattr(self.dense, attr)(template=template, threadgroup=(64, 1, 1))
             for k in (4096, 12288):
                 self.dense._linear(template=[("K", k), ("N", 4096)], threadgroup=(128, 1, 1))
 
         self.work = run
-        for mode, attr in (("fixed", "_down_fixed"), ("depth32_rolling", "_down_rolling")):
+        for mode, attr in (("fixed", "_down_fixed"), ("depth32_rolling", "_down_rolling"),
+                           ("strip1", "_down_strip"), ("strip4", "_down_strip"), ("strip8", "_down_strip")):
             with self.subTest(mode=mode), patch.dict(vars(self.dense), _prefill_down=mode,
-                                                    _down_fixed=self.dense._linear, _down_rolling=self.dense._linear):
+                                                    _down_fixed=self.dense._linear, _down_rolling=self.dense._linear,
+                                                    _down_strip=self.dense._linear):
                 original = vars(self.dense).copy()
                 backend = trace_prefill(self.base, self.dense, self.gdn)()
                 backend.prefill_calls = []

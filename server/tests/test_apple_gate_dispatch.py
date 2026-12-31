@@ -234,8 +234,10 @@ class PackedGateTests(unittest.TestCase):
 
 class DownDispatchTests(unittest.TestCase):
     def test_down_schedule(self):
-        kernels = {"fixed": "prefill_down_sums_fixed", "depth32_rolling": "prefill_down_sums_loop"}
-        for setting in (None, "unknown", *kernels):
+        strips = {"strip1": 1, "strip4": 4, "strip8": 8}
+        kernels = {"fixed": "prefill_down_sums_fixed", "depth32_rolling": "prefill_down_sums_loop",
+                   **dict.fromkeys(strips, "prefill_down_strip")}
+        for setting in (None, "unknown", "strip0", "strip2", "strip16", *kernels):
             with patch.dict(os.environ, LUMINE_PREFILL_OUTPUT="rolling_square"):
                 ops, _, calls = _load("rolling_square", down=setting)
             bf = ops.mx.bfloat16
@@ -254,6 +256,8 @@ class DownDispatchTests(unittest.TestCase):
                         selected = setting in kernels and not wide
                         self.assertEqual(name, kernels[setting] if selected else "prefill_panel_dense_linear")
                         template = [] if selected else [("K", 12288), ("N", 4096), ("TM", 4)]
+                        if selected and setting in strips:
+                            template = [("STRIP", strips[setting])]
                         self.assertEqual(args["template"], template)
                         self.assertEqual(args["grid"], (57344, 1, 1))
                         self.assertEqual(args["threadgroup"], (64, 1, 1))
@@ -262,7 +266,12 @@ class DownDispatchTests(unittest.TestCase):
                         self.assertIs(y.dtype, bf)
 
     def test_down_fallbacks(self):
-        ops, _, calls = _load(None, down="depth32_rolling")
+        for setting in ("fixed", "depth32_rolling", "strip1", "strip4", "strip8"):
+            with self.subTest(setting=setting):
+                self._check_down_fallbacks(setting)
+
+    def _check_down_fallbacks(self, setting):
+        ops, _, calls = _load(None, down=setting)
         bf = ops.mx.bfloat16
 
         def check(rows=895, threads=64, shape=(14, 768, 4, 32, 8), dims=(4096, 12288),

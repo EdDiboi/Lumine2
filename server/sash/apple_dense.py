@@ -925,10 +925,11 @@ _linear = mx.fast.metal_kernel(
 
 # Only the two image arrivals with fourteen 64-row tiles use this grid.
 # The residual is read after the ordered FP32 sum has rounded to BF16.
-_down_panel = _layout + """
+_down_grid = _layout + """
     constexpr uint K = 12288, N = 4096, TM = 4, packed_tm = 4, channels = 32, pairs = 1;
     uint idx = thread_position_in_grid.x / 32;
-    uint tile = idx % 14;
+"""
+_down_panel = _down_grid + """    uint tile = idx % 14;
     uint col = idx / 14;
 """
 _down_fixed = mx.fast.metal_kernel(
@@ -941,10 +942,7 @@ _down_fixed = mx.fast.metal_kernel(
 """ + _project_product + _linear_store,
 )
 
-_down_rolling = mx.fast.metal_kernel(
-    name="prefill_down_sums_loop",
-    input_names=["x", "w", "src"], output_names=["y"], header=_header,
-    source=_down_panel + """
+_down_sums = """
     Acc total[TM][2] = {};
     #pragma clang loop unroll(disable)
     for (uint base = 0; base < K; base += 4096) {
@@ -958,7 +956,32 @@ _down_rolling = mx.fast.metal_kernel(
             for (uint n = 0; n < 2; ++n)
                 total[m][n] += partial[m][n];
     }
-""" + _linear_store,
+""" + _linear_store
+
+_down_rolling = mx.fast.metal_kernel(
+    name="prefill_down_sums_loop",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_down_panel + _down_sums,
+)
+
+# Each 64-thread group covers two adjacent 64-row tiles. Visit the seven
+# pairs in opposite directions on successive strips of output channels.
+_down_strips = {"strip1": 1, "strip4": 4, "strip8": 8}
+_down_strip = mx.fast.metal_kernel(
+    name="prefill_down_strip",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_down_grid + """
+    constexpr uint width = STRIP;
+    static_assert(width == 1 || width == 4 || width == 8, "unsupported strip width");
+    uint group = idx / 2;
+    uint line = group / width;
+    uint band = line / 7;
+    uint pair = line - band * 7;
+    uint tile = 2 * ((band & 1) ? 6 - pair : pair) + (idx & 1);
+    // Reverse the low bits on odd lines. Each strip has power-of-two width.
+    uint flip = 0u - (line & 1u);
+    uint col = band * width + ((group ^ flip) & (width - 1));
+""" + _down_sums,
 )
 
 _prefill_down = getenv("LUMINE_PREFILL_DOWN")
@@ -1209,12 +1232,17 @@ def _linear_output(packed, weight, src, threads):
         side = 2 if _prefill_output == "rolling_square" else 1
         template = [("BLOCK_ROWS", side), ("BLOCK_COLS", side)]
         threads = 128 if side == 2 else 64
-    elif (_prefill_down in ("fixed", "depth32_rolling") and k == 12288 and width == 4096
+    elif ((_prefill_down in ("fixed", "depth32_rolling") or _prefill_down in _down_strips)
+          and k == 12288 and width == 4096
           and threads == 64 and src.shape in ((1, 895, 4096), (1, 896, 4096))
           and packed.shape == (14, 768, 4, 32, 8)
           and packed.dtype == weight.dtype == src.dtype == mx.bfloat16 and not _wide_panels.get()):
-        kernel = _down_fixed if _prefill_down == "fixed" else _down_rolling
-        template = []
+        if _prefill_down in _down_strips:
+            kernel = _down_strip
+            template = [("STRIP", _down_strips[_prefill_down])]
+        else:
+            kernel = _down_fixed if _prefill_down == "fixed" else _down_rolling
+            template = []
     return kernel(
         inputs=[packed, weight, src], template=template,
         grid=(tiles * width, 1, 1), threadgroup=(threads, 1, 1),
