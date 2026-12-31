@@ -632,6 +632,8 @@ The official BF16 checkpoint occupies about 19.3 GB on disk. Runtime memory also
 
 ## Recorded checks
 
+[Active prefill comparison](apple-prefill-comparison.md) covers the rolling, paired, recurrent and attention options at 895 and 896 tokens.
+
 | Check | Result |
 |---|---|
 | Actual Windows graphics and input | A hosted Windows Server 2025 runner installed the client, captured an owned window, delivered a native W press and release, captured the resulting colour change and closed the capture and action timer. [Windows job](https://github.com/EdDiboi/Lumine2/actions/runs/46996220031/job/143876239307) |
