@@ -129,11 +129,17 @@ class ServiceTest(unittest.TestCase):
         chat["messages"][-1]["content"][0]["image_url"] = "http://example.test/image.jpg"
         self.assertEqual(self.request("/v1/chat/completions", chat, {"Cookie": cookie})[0], 400)
 
-    def test_expiry_allows_another_owner_and_rejects_delayed_frames(self):
-        self.start(session_idle_seconds=0.05)
+    @patch("sash.apple_server.time", wraps=time)
+    def test_expiry_allows_another_owner_and_rejects_delayed_frames(self, clock):
+        # Advance only the service clock. HTTP round trips must not expire the next owner.
+        clock.monotonic.return_value = 100.0
+        self.start(session_idle_seconds=60)
         owner = self.reset()[1]["session_id"]
-        time.sleep(0.07)
+        clock.monotonic.return_value = 159.0
+        self.assertEqual(self.reset()[0], 409)
+        clock.monotonic.return_value = 160.0
         replacement = self.reset()[1]["session_id"]
+        self.assertNotEqual(owner, replacement)
         self.assertEqual(self.frame(owner)[0], 409)
         self.assertEqual(self.reset(owner=owner)[0], 409)
         self.assertEqual(self.frame(replacement)[0], 200)
