@@ -58,6 +58,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 |---|---|---|
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `rolling_square`, `rolling_reverse`, `packed_square`, `packed_reverse`, `strided`, `paired`, `square`, `dual32`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right`, `k32_quartet`, `k32_quartet16` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
+| `LUMINE_GDN_FULL_K32` | `1` | Keep the full QKV and Z projections separate and use 32-term products for both. Requires both packed tiles at 895 or 896 rows and an unset or empty `LUMINE_SPLIT_Z`. |
 | `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
@@ -85,6 +86,10 @@ The tiled settings request a separate **6 GiB** cache at startup on the M5 Max. 
 Use a fresh service process for each setting. Verify `runtime.packed_gate` and check the chosen gate with `--trace-prefill` before timing. Include startup cost separately. Compare complete requests at both lengths as well as individual kernels.
 
 To compare shared weights, run the same frames with `depth64_shared` and `depth32`. Both compute 64 rows and 16 output channels per SIMD group. With `depth64_shared`, adjacent groups in a 64-thread block load the gate and up weights together. Two alternating 4 KiB banks hold 64 terms per step. This saves duplicate device reads and adds a barrier at each step. Check the output bits and measure the full prefill before choosing a setting.
+
+To compare the full projections, set `LUMINE_PACKED_PREFILL=1`, leave `LUMINE_SPLIT_Z` unset and run the reference with `LUMINE_GDN_FULL_K32` unset. Repeat in a fresh process with `LUMINE_GDN_FULL_K32=1`. Each projection still produces 4,096 channels. The first stage computes the remaining QKV channels and the second produces all of Z. Keep `LUMINE_GDN_RAW_V` the same in both runs.
+
+Use `--trace-prefill` for a separate check. With the full option enabled, `full_k32` counts `left` or `inline` for the first projection and `right` for the second. An empty count means the request fell back. Retained images, other lengths and stale tiles keep their original paths. Compare saved verifier scores and actions before timing with tracing off. Report active prefill and time including the queue separately.
 
 To compare direct Z schedules on 895- and 896-row frames, set `LUMINE_PACKED_PREFILL=1` and start a fresh process for each of `LUMINE_SPLIT_Z=1` and `LUMINE_SPLIT_Z=k32`. Both use the same first kernel. In the second kernel, `k32` reuses a 32-row activation tile for two adjacent 32-channel products. Compare both BF16 Z halves, the FP32 recurrent state and the saved history bit for bit before measuring full prefill latency.
 

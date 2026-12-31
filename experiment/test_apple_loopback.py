@@ -32,6 +32,11 @@ class PrefillOptionTests(unittest.TestCase):
                 self.assertEqual(requested_prefill(), dict(gate=gate, output="default", split_z=label, query_panels=True,
                                                           compact_gate=False, inline_v=False))
 
+    def test_full_k32_request(self):
+        for setting in ("0", "1", "true"):
+            with self.subTest(setting=setting), patch.dict(os.environ, clear=True, LUMINE_GDN_FULL_K32=setting):
+                self.assertEqual(requested_prefill().get("full_k32"), True if setting == "1" else None)
+
     def test_inline_v_request_with_split_z(self):
         for mode in ("shared", "k32", "k32_front", "k32_both", "k32_right", "k32_quartet", "k32_quartet16"):
             with self.subTest(mode=mode), patch.dict(os.environ, LUMINE_GDN_RAW_V="1", LUMINE_SPLIT_Z=mode, clear=True):
@@ -139,6 +144,25 @@ class PrefillTraceTests(unittest.TestCase):
         self.work = lambda *args: None
         self.backend._prefill_chunks(*self.args)
         self.assertEqual(self.backend.prefill_calls[1], dict(rows=895, gate={}, output={}, split_front={}, split_tail={}))
+
+    def test_full_k32_counts_invocations_and_restores_factory(self):
+        def run(*args):
+            self.gdn._full_z_kernel("left")
+            self.gdn._full_z_kernel("inline")(inputs=[])
+            return self.gdn._full_z_kernel("right")(inputs=[42])
+
+        build = self.gdn._finish_recurrence
+        with patch.object(self.gdn, "_FULL_K32", True, create=True), \
+                patch.object(self.gdn, "_full_z_kernel", build, create=True):
+            self.work = run
+            backend = trace_prefill(self.base, self.dense, self.gdn)()
+            backend.prefill_calls = []
+            self.assertEqual(backend._prefill_chunks(*self.args), {"inputs": [42]})
+            self.assertEqual(backend.prefill_calls[0]["full_k32"], {"inline": 1, "right": 1})
+            self.work = lambda *args: None
+            backend._prefill_chunks(*self.args)
+            self.assertEqual(backend.prefill_calls[1]["full_k32"], {})
+            self.assertIs(self.gdn._full_z_kernel, build)
 
     def test_down_trace_distinguishes_selected_kernel_and_fallback(self):
         def run(*args):

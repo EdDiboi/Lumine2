@@ -23,7 +23,7 @@ class _Linear(dict):
         self._mixed_prefill_tiles = self.weight, _Array((4096, 4096))
 
 
-def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None, warm=()):
+def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None, warm=(), full=""):
     calls = []
 
     def kernel(*, name, **spec):
@@ -43,7 +43,7 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
     delta = SimpleNamespace(_compute_g_beta=None, gated_delta_update=None)
     modules = {"mlx": ModuleType("mlx"), "mlx.core": mx, "mlx.nn": nn,
                "mlx_vlm.models.qwen3_5.gated_delta": delta}
-    with patch.dict(sys.modules, modules), patch.dict(os.environ, LUMINE_SPLIT_Z=split):
+    with patch.dict(sys.modules, modules), patch.dict(os.environ, LUMINE_SPLIT_Z=split, LUMINE_GDN_FULL_K32=full):
         os.environ.pop("LUMINE_GDN_RAW_V", None)
         if setting is not None:
             os.environ["LUMINE_GDN_RAW_V"] = setting
@@ -78,6 +78,50 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
                                          _Array((1, 32, 128, 128), mx.float32),
                                          _Array((1, 3, 8192)), _Array((65536,)))
     return calls, result
+
+
+class FullProjectionTests(unittest.TestCase):
+    def test_full_products_keep_projection_shapes(self):
+        for rows in (895, 896):
+            for raw in (None, "1"):
+                for wide in (False, True):
+                    with self.subTest(rows=rows, raw=raw, wide=wide):
+                        base, _ = _run(rows, setting=raw, wide=wide)
+                        calls, (_, state, z, history) = _run(rows, setting=raw, wide=wide, full="1")
+                        first = "inline" if raw else "left"
+                        self.assertEqual(len(calls), 5)
+                        self.assertEqual([op.name for op in calls[2::2]],
+                                         [f"prefill_full32_{first}_direct", "prefill_full32_right_direct"])
+                        for index, (old, new) in enumerate(zip(base, calls, strict=True)):
+                            self.assertEqual((old.template, old.grid, old.threadgroup),
+                                             (new.template, new.grid, new.threadgroup))
+                            self.assertEqual((old.output_shapes, old.output_dtypes),
+                                             (new.output_shapes, new.output_dtypes))
+                            if index in (2, 4):
+                                self.assertEqual(new.spec["input_names"], old.spec["input_names"])
+                                self.assertEqual(new.spec["output_names"], old.spec["output_names"])
+                                self.assertIn("32, 32, 32, false, true, true", new.spec["source"])
+                            else:
+                                self.assertEqual((old.name, old.spec), (new.name, new.spec))
+                        self.assertIs(calls[3].inputs[1], calls[2].outputs[2])
+                        self.assertEqual(calls[4].inputs[-3:], [calls[2].outputs[1], calls[0].outputs[0],
+                                                               calls[2].outputs[2]])
+                        self.assertIs(state, calls[4].outputs[1])
+                        self.assertIs(history, calls[4].outputs[3])
+                        self.assertEqual(z.shape, (1, rows, 32, 128))
+
+    def test_full_products_require_both_tiles_and_no_split(self):
+        settings = [{}, {"stale": True}, {"stale_z": True}, {"bias": "in_proj_qkv"}, {"bias": "in_proj_z"}]
+        settings.extend({"split": mode} for mode in ("1", "k32", "k32_both", "k32_quartet16", "unknown"))
+        for n in (895, 896, 897, 1792):
+            for options in settings:
+                if n in (895, 896) and not options:
+                    continue
+                with self.subTest(n=n, options=options):
+                    before, _ = _run(n, **options)
+                    after, _ = _run(n, full="1", **options)
+                    self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in before],
+                                     [(c.name, c.spec, c.template, c.grid) for c in after])
 
 
 class InlineVTests(unittest.TestCase):

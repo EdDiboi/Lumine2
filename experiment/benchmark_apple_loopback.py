@@ -44,6 +44,8 @@ def requested_prefill():
                    split_z=split_label,
                    query_panels=query in ("1", "compact"), compact_gate=query == "compact",
                    inline_v=os.environ.get("LUMINE_GDN_RAW_V") == "1")
+    if os.environ.get("LUMINE_GDN_FULL_K32") == "1":
+        options["full_k32"] = True
     if down in DOWN_LAYOUTS:
         options["down"] = down
     return options
@@ -237,8 +239,9 @@ def summarize(turns):
 
 
 def trace_prefill(backend, dense, gdn):
-    """Observe lazy projection and split-Z calls only inside synchronous language prefill."""
+    """Observe lazy projection calls only inside synchronous language prefill."""
     trace_down = getattr(dense, "_prefill_down", None) in DOWN_LAYOUTS
+    trace_full = getattr(gdn, "_FULL_K32", False)
 
     def counted(kernel, counts, label):
         def call(*args, **kwargs):
@@ -310,6 +313,10 @@ def trace_prefill(backend, dense, gdn):
                                         ("_down_rolling", gate("depth32_rolling")), ("_down_strip", gate("strip"))):
                         wrapped = counted(getattr(dense, attr), downs, label)
                         stack.enter_context(patch.object(dense, attr, wrapped))
+                if trace_full:
+                    full = {}
+                    wrapped = factory(gdn._full_z_kernel, full, lambda stage: stage)
+                    stack.enter_context(patch.object(gdn, "_full_z_kernel", wrapped))
                 for attr, counts, name in (
                     ("_coupled_projection", fronts, front),
                     ("_coupled_projection_k32", fronts, lambda *, raw_v=False: "k32_raw_v" if raw_v else "k32"),
@@ -319,6 +326,8 @@ def trace_prefill(backend, dense, gdn):
                     stack.enter_context(patch.object(gdn, attr, wrapped))
                 result = super()._prefill_chunks(*args)
             calls = dict(rows=stop - start, gate=gates, output=outputs, split_front=fronts, split_tail=tails)
+            if trace_full:
+                calls["full_k32"] = full
             if trace_down:
                 calls["down"] = downs
             self.prefill_calls.append(calls)

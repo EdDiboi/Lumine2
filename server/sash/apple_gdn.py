@@ -10,6 +10,7 @@ from mlx_vlm.models.qwen3_5.gated_delta import _compute_g_beta, gated_delta_upda
 
 # Reconstruct the first 16 value heads in the recurrent kernel on packed frames.
 _RAW_LEFT_V = getenv("LUMINE_GDN_RAW_V") == "1"
+_FULL_K32 = getenv("LUMINE_GDN_FULL_K32") == "1"
 
 
 @lru_cache(maxsize=1)
@@ -681,7 +682,15 @@ def _raw_left_z_kernel():
     return _make_z_kernel(store_cache=False, raw_v=True)
 
 
-def _make_z_kernel(*, store_cache, raw_v=False):
+@lru_cache(maxsize=3)
+def _full_z_kernel(stage):
+    """Keep the original projection widths and specialize the dot products."""
+    if stage not in ("left", "inline", "right"):
+        raise ValueError("Unknown full projection stage")
+    return _make_z_kernel(store_cache=stage == "right", raw_v=stage == "inline", full_stage=stage)
+
+
+def _make_z_kernel(*, store_cache, raw_v=False, full_stage=None):
     from sash.apple_affine import _header
 
     if raw_v:
@@ -700,6 +709,8 @@ def _make_z_kernel(*, store_cache, raw_v=False):
     """ + _paired_body + """
         }
 """
+    if full_stage:
+        name = f"prefill_full32_{full_stage}_direct"
     return mx.fast.metal_kernel(
         name=name,
         input_names=["x", "w", "q", "k"] + values + ["g", "beta", "initial"]
@@ -791,7 +802,7 @@ def _make_z_kernel(*, store_cache, raw_v=False):
     auto ap = (const device BF*)x;
     if constexpr (PANEL != 0 && uint(PANEL) != 3)
         ap += ((tr / 2) * 1024 + (tr % 2) * 2) * 32 + lane;
-    Acc acc[2][4] = {};
+    Acc acc[2][4] = {};""" + (_full_z_k32 if full_stage else """
     #pragma clang loop unroll(disable)
     for (uint p = 0; p < 256; p += 2) {
         BF act[2][2], wt[2][4];
@@ -837,7 +848,7 @@ def _make_z_kernel(*, store_cache, raw_v=False):
                 for (uint m = 0; m < 2; ++m)
                     accumulate(acc[m][n], acc[m][n+1], act[j][m], wt[j][n], wt[j][n+1]);
     }
-    #pragma clang loop unroll(full)
+""") + """    #pragma clang loop unroll(full)
     for (uint m = 0; m < 2; ++m)
         #pragma clang loop unroll(full)
         for (uint n = 0; n < 4; ++n)
@@ -903,9 +914,10 @@ _right_modes = ("k32_right", "k32_quartet", "k32_quartet16")
 _split_z = getenv("LUMINE_SPLIT_Z")
 
 
-# The direct tail shares a 32-row activation between two 32-channel products.
-_tail_z_k32 = """
-    static_assert(cols == 4, "direct Z tail");
+# Both projections share a 32-row activation across two 32-channel
+# products. Each caller supplies its own weight tile pointer.
+def _paired_product(weight_tile):
+    return """
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
         32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -938,7 +950,7 @@ _tail_z_k32 = """
             for (uint d = 0; d < 2; ++d) {
                 #pragma clang loop unroll(full)
                 for (uint n = 0; n < 2; ++n) {
-                    BF b = wp[((2*step+d)*4+pair*2+n)*32];
+                    BF b = """ + weight_tile + """[((2*step+d)*4+pair*2+n)*32];
                     #pragma clang loop unroll(full)
                     for (uint j = 0; j < 8; ++j) coeff[d*16+n*8+j] = b[j];
                 }
@@ -960,6 +972,13 @@ _tail_z_k32 = """
         }
     }
 """
+
+
+_tail_z_k32 = """
+    static_assert(cols == 4, "direct Z tail");""" + _paired_product("wp")
+
+_full_z_k32 = """
+    static_assert(DENSE_Z && (STAGE == 1 || STAGE == 2) && uint(PANEL) == 1 && ROW_TILES == 28 && Z_START == 0, "active tiled projection only");""" + _paired_product("bp")
 
 
 # Share a K32 activation tile across two 32-channel QKV products and one Z product.
@@ -1262,7 +1281,8 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
 
     # Only full, freshly projected panels can replace a materialized V.
     raw_tile = None
-    if ((_RAW_LEFT_V or _split_z in _right_modes)
+    request_full = _FULL_K32 and not _split_z
+    if ((_RAW_LEFT_V or _split_z in _right_modes or request_full)
             and dense and packed and activate and image is None and not start
             and length in (895, 896) and groups == 28 and panel.shape == (14, 256, 4, 32, 8)
             and src.shape == x.shape == (1, length, 4096)
@@ -1278,6 +1298,18 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             and panel.dtype == tile[1].dtype == tile[0].dtype == x.dtype == beta.dtype == mx.bfloat16):
         raw_tile = tile[1]
     raw_left = raw_tile if _RAW_LEFT_V else None
+
+    # Require both cached tiles to match the current weights before changing
+    # either projection. Retained images and partial panels keep their kernels.
+    full_right = None
+    if request_full and raw_tile is not None:
+        proj = gdn.in_proj_z
+        right = vars(proj).get("_mixed_prefill_tiles")
+        if (type(proj) is nn.Linear and "bias" not in proj
+                and isinstance(right, tuple) and len(right) == 2 and right[0] is proj.weight
+                and right[0].shape == right[1].shape == (4096, 4096)
+                and right[0].dtype == right[1].dtype == mx.bfloat16):
+            full_right = right[1]
 
     def half_qk(rows, first):
         return _left_qk_kernel()(
@@ -1345,7 +1377,8 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
         if raw_left is not None and which == 1:
             q, k = half_qk(src, 0)
-            return _raw_left_z_kernel()(
+            kernel = _full_z_kernel("inline") if full_right is not None else _raw_left_z_kernel()
+            return kernel(
                 inputs=[panel, raw_left, q, k, rows, prev, weight, lut, g, beta, initial],
                 template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 1),
                           ("PANEL", panel_layout), ("ROW_TILES", groups)],
@@ -1369,7 +1402,11 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 and 895 <= length <= 912
                 and src.shape == rows.shape == (1, length, 4096)
                 and src.dtype == rows.dtype == mx.bfloat16):
-            return _cached_z_kernel()(
+            if full_right is not None and coeff is full_right:
+                kernel = _full_z_kernel("right")
+            else:
+                kernel = _cached_z_kernel()
+            return kernel(
                 inputs=[panel, coeff, q, k, v, g, beta, initial, left_state, src, rows],
                 template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2),
                           ("PANEL", panel_layout), ("ROW_TILES", row_tiles)],
@@ -1377,7 +1414,11 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 output_shapes=[v.shape, (1, 32, 128, 128), src.shape, (1, 3, 8192)],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
             )
-        return _paired_z_kernel()(
+        if full_right is not None and which == 1 and coeff is raw_tile:
+            kernel = _full_z_kernel("left")
+        else:
+            kernel = _paired_z_kernel()
+        return kernel(
             inputs=[panel if packed else x, coeff,
                     q, k, v, g, beta, initial],
             template=[("DENSE_Z", dense), ("Z_START", start), ("STAGE", which),
