@@ -15,9 +15,10 @@ from experiment.benchmark_apple_loopback import (
 class PrefillOptionTests(unittest.TestCase):
     def test_paired_mlp_request_and_trace(self):
         argv = ["loopback", "--model-path", ".", "--frames-dir", ".", "--output", "unused.json", "--require-mlp"]
-        for mode in ("transpose", "transpose_rolling", "feed2", "feed4", "rows2", "rows4"):
+        for mode in ("transpose", "transpose_rolling", "feed2", "feed4", "rows2", "rows4",
+                     "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys"):
             label = mode + ("/64" if mode in ("feed2", "rows2") else "/128")
-            down = label if mode in ("rows2", "rows4") else "transpose/64"
+            down = label if mode.startswith("rows") else "transpose/64"
             env = {"LUMINE_PREFILL_MLP": mode}
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv):
                 self.assertTrue(arguments().trace_prefill)
@@ -297,9 +298,11 @@ class PrefillTraceTests(unittest.TestCase):
 
     def test_contiguous_trace_restores_dispatch_tables(self):
         kernel = self.dense._gate
-        original = {"rows2": kernel, "rows4": kernel}
+        names = ("rows2", "rows4", "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys")
+        original = dict.fromkeys(names, kernel)
         gates, downs = original.copy(), original.copy()
-        for mode, threads in (("rows2", 64), ("rows4", 128)):
+        for mode in names:
+            threads = 64 if mode == "rows2" else 128
             def run(*args):
                 self.dense._row_gates[mode](threadgroup=(threads, 1, 1))
                 self.dense._row_down[mode](threadgroup=(threads, 1, 1))

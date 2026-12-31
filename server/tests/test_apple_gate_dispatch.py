@@ -49,10 +49,16 @@ def _load(setting, *, down=None, paired=None):
 
 class GateDispatchTests(unittest.TestCase):
     def test_cooperative_gate_requires_matching_normalization_and_down(self):
-        for mode, threads in (("feed2", 64), ("feed4", 128), ("rows2", 64), ("rows4", 128)):
+        for mode in ("feed2", "feed4", "rows2", "rows4", "rows_wide", "rows_high",
+                     "rows_wide_keys", "rows_high_keys"):
+            threads = 64 if mode in ("feed2", "rows2") else 128
+            large = mode.startswith("rows_")
             linear = mode.startswith("rows")
             first = "prefill_rows_flat" + mode[-1] if linear else "prefill_tensor_" + mode
             last = "prefill_rows_read" + mode[-1] if linear else "prefill_ordered_directdown"
+            if large:
+                first = "prefill_two_axes_" + mode.removeprefix("rows_")
+                last = "prefill_rows_read4"
             for gate, down in ((None, None), ("unknown", None), (None, "fixed")):
                 ops, mlp, calls = _load(gate, down=down, paired=mode)
                 bf = ops.mx.bfloat16
@@ -71,7 +77,7 @@ class GateDispatchTests(unittest.TestCase):
                             (prepare, p), (left, a), (right, b) = calls
                             active = fused and not wide and rows in (895, 896) and not gate and not down
                             self.assertEqual(prepare == "prefill_dense_residual_rows", active)
-                            self.assertEqual(left.startswith(("prefill_tensor_", "prefill_rows_")), active)
+                            self.assertEqual(left.startswith(("prefill_tensor_", "prefill_rows_", "prefill_two_axes_")), active)
                             self.assertEqual(right.startswith(("prefill_ordered_", "prefill_rows_")), active)
                             if active:
                                 self.assertEqual((left, right), (first, last))
@@ -80,7 +86,7 @@ class GateDispatchTests(unittest.TestCase):
                                 self.assertEqual(p["grid"], (458752, 1, 1))
                                 self.assertEqual(a["inputs"][0].shape, (896, 4096))
                                 self.assertEqual(a["template"], [])
-                                self.assertEqual(a["grid"], (344064, 1, 1))
+                                self.assertEqual(a["grid"], (172032 if large else 344064, 1, 1))
                                 self.assertEqual(a["threadgroup"], (threads, 1, 1))
                                 shape = (896, 12288) if linear else (14, 768, 4, 32, 8)
                                 self.assertEqual(b["inputs"][0].shape, shape)

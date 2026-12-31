@@ -56,7 +56,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LUMINE_PREFILL_MLP` | `transpose`, `transpose_rolling`, `feed2`, `feed4`, `rows2`, `rows4` | Select a gate and down pair with matching fragment order. Leave the separate gate and down variables unset. |
+| `LUMINE_PREFILL_MLP` | `transpose`, `transpose_rolling`, `feed2`, `feed4`, `rows2`, `rows4`, `rows_wide`, `rows_high`, `rows_wide_keys`, `rows_high_keys` | Select a gate and down pair with matching fragment order. Leave the separate gate and down variables unset. |
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `rolling_square`, `rolling_reverse`, `packed_square`, `packed_reverse`, `strided`, `paired`, `square`, `dual32`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right`, `k32_quartet`, `k32_quartet16` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_JOINT` | `1`, `pair`, `shared`, `span16`, `packed16`, `xor16`, `head`, `zip`, `decay` | Run both halves of recurrence in one dispatch with Z. Requires active 895- or 896-row packed panels with 64-thread QKV, fresh tiles and no split-Z or inline V overrides. |
@@ -165,7 +165,9 @@ For the same panel sizes, `LUMINE_PREFILL_MLP=feed2` and `LUMINE_PREFILL_MLP=fee
 
 The `rows2` and `rows4` modes retain contiguous rows for both projections. Gate and up each multiply 64 token rows by 32 or 64 channels of weights. The 896-by-12,288 activation feeds the down kernel directly. Down reads the three 4,096-term slices at their original row stride and adds the FP32 results in order. At length 895 the final row stays within the private intermediate buffers. These modes have the same input and fallback requirements as `feed2` and `feed4`.
 
-For a diagnostic loopback replay, add `--require-mlp` and supply a baseline through `--reference`. The diagnostic checks for 32 matching gate and down calls on each full active panel. Gate uses 128 threads (64 for `feed2` and `rows2`). Down uses 64 threads (128 for `rows4`). It fails if the replay has no eligible length or falls back on any of those panels. The counter records graph construction. MLX can discard the last layer’s unused result when only the cache is requested. Use a separate replay with tracing disabled to measure latency.
+The `rows_wide` and `rows_high` settings double the number of gate results per thread. A group covers 64 tokens by 128 channels or 128 tokens by 64 channels. Both use the `rows4` down projection. The `rows_wide_keys` and `rows_high_keys` variants keep the BF16 gate indices and reuse the FP32 accumulator for the up product. All four use 1,344 groups of 128 threads for the gate. Only the gate grid changes. The activation still contains 896 rows of 12,288 elements.
+
+For a diagnostic loopback replay, add `--require-mlp` and supply a baseline through `--reference`. The diagnostic checks for 32 matching gate and down calls on each full active panel. Gate uses 128 threads (64 for `feed2` and `rows2`). Down uses 64 threads (128 for `rows4` and all four larger gates). It fails if the replay has no eligible length or falls back on any of those panels. The counter records graph construction. MLX can discard the last layer’s unused result when only the cache is requested. Use a separate replay with tracing disabled to measure latency.
 
 Compare against `LUMINE_PREFILL_GATE=rolling_square` with `LUMINE_PREFILL_DOWN=depth32_rolling` and the paired setting unset. Also compare against the default with all three variables unset. Keep input frames and history identical across runs.
 

@@ -1107,8 +1107,8 @@ _transpose_down = mx.fast.metal_kernel(
 
 
 # Keep the normalized input and gate result contiguous throughout the MLP.
-# Each SIMD group owns 1024 results, with independent sums for the three
-# 4096-channel portions of down. Only the last 64-row tile can contain padding.
+# Each down group computes independent sums for three 4096-channel slices.
+# Only the last token tile can contain padding.
 _row_header = """
     using namespace mpp::tensor_ops;
     constexpr auto d = matmul2d_descriptor(64, $width, dynamic_length_v<int>, false, true, true,
@@ -1118,13 +1118,14 @@ _row_header = """
     const uint tile = (gid / 4u) % 7u * 2u + gid % 2u;
     const uint chunk = (gid / 28u) * 2u + ((gid >> 1u) & 1u);
 """
-_row_product = Template(_row_header + """    auto tokens = tensor((device bfloat*)x + tile*262144u, extents<int,4096,64>(), array<int,2>{1,4096});
-    auto w0 = tensor((device bfloat*)gate + chunk*$width*4096u, extents<int,4096,$width>(), array<int,2>{1,4096});
-    auto w1 = tensor((device bfloat*)up + chunk*$width*4096u, extents<int,4096,$width>(), array<int,2>{1,4096});
+_row_inputs = """    auto tokens = tensor((device bfloat*)x + tile*$token_stride, extents<int,4096,$height>(), array<int,2>{1,4096});
+    auto w0 = tensor((device bfloat*)gate + chunk*$channel_stride, extents<int,4096,$width>(), array<int,2>{1,4096});
+    auto w1 = tensor((device bfloat*)up + chunk*$channel_stride, extents<int,4096,$width>(), array<int,2>{1,4096});
     using L = metal::remove_addrspace_t<decltype(tokens)>;
     using R = metal::remove_addrspace_t<decltype(w0)>;
     auto d0 = op.get_destination_cooperative_tensor<L, R, float>();
-    auto d1 = op.get_destination_cooperative_tensor<L, R, float>();
+"""
+_row_dual = """    auto d1 = op.get_destination_cooperative_tensor<L, R, float>();
     #pragma clang loop unroll(full)
     for (ushort i=0; i<d0.get_capacity(); ++i) {
         d0[i] = 0.0f;
@@ -1135,8 +1136,8 @@ _row_product = Template(_row_header + """    auto tokens = tensor((device bfloat
     #pragma clang loop unroll(full)
     for (ushort j=0; j<d0.get_capacity(); j+=4) {
         auto xy = d0.get_multidimensional_index(j);
-        const uint row = tile*64u+xy[1];
-        const uint col = chunk*$width+xy[0];
+        const uint row = tile*${height}u+xy[1];
+        const uint col = chunk*$column_step+xy[0];
         const uint pos = row*12288u+col;
         bfloat4 v;
         #pragma clang loop unroll(full)
@@ -1147,7 +1148,50 @@ _row_product = Template(_row_header + """    auto tokens = tensor((device bfloat
         }
         *(device bfloat4*)(y+pos) = v;
     }
-""")
+"""
+_row_product = Template(_row_header + _row_inputs + _row_dual)
+
+# Each four-group tile has 8,192 results. Keep either both FP32 products
+# or just the 16-bit lookup indices while computing the second product.
+_large_header = """
+    using namespace mpp::tensor_ops;
+    constexpr auto d = matmul2d_descriptor($height, $width, dynamic_length_v<int>, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, metal::execution_simdgroups<4>> op;
+    const uint gid = threadgroup_position_in_grid.x;
+    const uint tile = gid % ${tiles}u;
+    const uint chunk = gid / ${tiles}u;
+"""
+_row_indices = """
+    #pragma clang loop unroll(full)
+    for (ushort i=0; i<d0.get_capacity(); ++i) d0[i]=0.0f;
+    op.run(tokens,w0,d0);
+    ushort4 keys[16];
+
+    #pragma clang loop unroll(full)
+    for (ushort j=0; j<d0.get_capacity(); j+=4) {
+
+        #pragma clang loop unroll(full)
+        for (ushort i=0;i<4;++i) {
+            keys[j/4][i]=as_type<ushort>(bfloat(d0[j+i]));
+
+            d0[j+i]=0.0f;
+        }
+    }
+    op.run(tokens,w1,d0);
+    #pragma clang loop unroll(full)
+    for (ushort j=0; j<d0.get_capacity(); j+=4) {
+        auto xy = d0.get_multidimensional_index(j);
+        const uint row = tile*${height}u+xy[1];
+        const uint col = chunk*$column_step+xy[0];
+        const uint pos = row*12288u+col;
+
+        bfloat4 value;
+        #pragma clang loop unroll(full)
+        for (ushort i=0;i<4;++i) value[i]=lut[keys[j/4][i]] * bfloat(d0[j+i]);
+        *(device bfloat4*)(y+pos)=value;
+    }
+"""
 _row_reduce = Template(_row_header + """    auto panel = [&](device bfloat* data, uint offset) {
         return tensor(data+offset, extents<int,4096,64>(), array<int,2>{1,12288});
     };
@@ -1191,7 +1235,9 @@ _row_groups = {"rows2": 2, "rows4": 4}
 _row_gates = {
     mode: mx.fast.metal_kernel(
         name=f"prefill_rows_flat{count}", input_names=["x", "gate", "up", "lut"], output_names=["y"],
-        header=_header, source=_row_product.substitute(width=count * 16, groups=count),
+        header=_header,
+        source=_row_product.substitute(width=count * 16, groups=count, height=64, token_stride="262144u",
+                                       channel_stride=f"{count * 16}*4096u", column_step=count * 16),
     )
     for mode, count in _row_groups.items()
 }
@@ -1202,6 +1248,28 @@ _row_down = {
     )
     for mode, count in _row_groups.items()
 }
+
+
+_large_rows = {"rows_wide": (64, 128), "rows_high": (128, 64),
+               "rows_wide_keys": (64, 128), "rows_high_keys": (128, 64)}
+
+
+def _large_row_gate(mode, height, width):
+    finish = _row_indices if mode.endswith("_keys") else _row_dual
+    source = Template(_large_header + _row_inputs + finish).substitute(
+        height=height, width=width, tiles=896 // height, token_stride=f"{height * 4096}u",
+        channel_stride=f"{width * 4096}u", column_step=f"{width}u",
+    )
+    return mx.fast.metal_kernel(
+        name="prefill_two_axes_" + mode.removeprefix("rows_"),
+        input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header, source=source,
+    )
+
+
+for _mode, _tile in _large_rows.items():
+    _row_groups[_mode] = 4
+    _row_gates[_mode] = _large_row_gate(_mode, *_tile)
+    _row_down[_mode] = _row_down["rows4"]
 
 # The 4096-channel output projection consumes the same packed input as
 # gate and up. Its two 16-channel halves are adjacent in a single matrix.
@@ -1689,6 +1757,9 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         if paired:
             gates = _row_gates if row_groups else _transpose_gates
             down = _row_down[_prefill_mlp] if row_groups else _transpose_down
+            if _prefill_mlp in _large_rows:
+                # The gate produces 64 values per thread. Down still consumes ordinary rows.
+                groups //= 2
             act = gates[_prefill_mlp](
                 inputs=[packed, gate_weight, up_weight, lut],
                 template=[] if feed else [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
