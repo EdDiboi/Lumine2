@@ -1290,9 +1290,10 @@ def _finish_recurrence(mode):
     )
 
 
+_CONTROL_WIDTH = {"ctrl16": 16, "ctrl32": 32}
 _JOINT_MODES = {"1": "single", "pair": "pair", "shared": "shared",
                 "span16": "span16", "packed16": "packed16", "xor16": "xor16",
-                **{layout: layout for layout in _HEAD_ORDER}}
+                **{layout: layout for layout in (*_HEAD_ORDER, *_CONTROL_WIDTH)}}
 _JOINT = _JOINT_MODES.get(getenv("LUMINE_GDN_JOINT"))
 
 
@@ -1321,7 +1322,7 @@ _packed_slots = """
 """
 
 
-def _window_load(mode):
+def _window_load(mode, width=None):
     word = "(ch * 2u + ((lane >> 2) & 1u))" if mode == "xor16" else "lane"
     address = f"at * 512u + (h >> 1) * 32u + {word}"
     if mode in _HEAD_ORDER:
@@ -1335,8 +1336,16 @@ def _window_load(mode):
         write = """                const uint2 key_word = as_type<uint2>(((const device bfloat4*)k)[src]);
                 const uint2 query_word = as_type<uint2>(((const device bfloat4*)q)[src]);
                 packed_qk[dst] = uint4(key_word, query_word);"""
+    # Each sender keeps one gate and beta pair until the next refill. The
+    # larger window reuses the same registers across two QK tiles.
+    refill = ""
+    if width:
+        owner = "lane < 16u" if width == 16 else "(t & 31u) == 0u"
+        refill = f"""
+            if ({owner} && t + lane < T)
+                ctrl_reg = ((const device float2*)control)[(first + h) * T + t + lane];"""
     return f"""
-        if ((t & 15u) == 0u) {{
+        if ((t & 15u) == 0u) {{{refill}
             if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint tid = sg * 32u + lane;
             #pragma clang loop unroll(full)
@@ -1370,7 +1379,7 @@ def _packed_read(mode):
         qq[1] = as_type<bfloat4>(uint2(last_pair.zw));"""
 
 
-def _joint_body(mode):
+def _joint_body(mode, width=None):
     """Read canonical QKV. Keep both recurrent outputs in their existing layout."""
     # The full projection has all V channels after the 2,048 Q and 2,048 K channels.
     code = (_quartet_body(True)
@@ -1383,11 +1392,18 @@ def _joint_body(mode):
     code = prefix + store.split("#else\n")[1].replace("#endif\n", "")
     if mode in ("single", "pair"):
         return code
-    load = _shared_load if mode == "shared" else _window_load(mode)
+    load = _shared_load if mode == "shared" else _window_load(mode, width)
     group = "        if ((t & 3u) == 0u)"
     code = code.replace(group, load + group)
     offset = "uint off = t * (8 * heads) + key;"
-    if mode == "decay":
+    if width:
+        loop = "    #pragma clang loop unroll(disable)\n    for (uint t = 0; t < T; ++t) {"
+        code = code.replace(loop, "    float2 ctrl_reg = float2(0.0f);\n" + loop)
+        code = code.replace("float gate = g[t * 32 + first + h];",
+                            f"const ushort ctrl_src = ushort(t & {width - 1}u);\n"
+                            "        float gate = simd_shuffle(ctrl_reg.x, ctrl_src);")
+        code = code.replace("float(beta[t * 32 + first + h])", "simd_shuffle(ctrl_reg.y, ctrl_src)")
+    elif mode == "decay":
         code = code.replace("float gate = g[t * 32 + first + h];",
                             "float2 controls = ((const device float2*)control)[(first + h) * T + t];\n"
                             "        float gate = controls.x;")
@@ -1402,13 +1418,17 @@ def _joint_body(mode):
             .replace("(const device bfloat4*)q + 2 * off", "shared_query + 2 * off"))
 
 
-@lru_cache(maxsize=18)
+@lru_cache(maxsize=22)
 def _joint_z_kernel(mode, depth):
     """Update all 32 heads, save three full history rows and project Z."""
     from sash.apple_affine import _header
 
     if mode not in _JOINT_MODES.values():
         raise ValueError("Invalid joint recurrence schedule")
+    schedule = mode
+    width = _CONTROL_WIDTH.get(mode)
+    if width:
+        mode = "decay"
     # A pair of consecutive value heads uses the same Q and K. Assign four
     # SIMD groups per head to each block, with eight groups for a pair.
     simds = 4 if mode == "single" else 8
@@ -1437,7 +1457,7 @@ def _joint_z_kernel(mode, depth):
     elif window:
         start += _packed_slots
     return mx.fast.metal_kernel(
-        name=f"{name}_{side}_{mode}",
+        name=f"{name}_{side}_{schedule}",
         input_names=["x", "w", *qk, "vprev", "vweight", "vlut", *gates, "initial", "raw"],
         output_names=["y0", "y1", "final", "z", "history"], header=_header,
         source=start + f"""
@@ -1448,7 +1468,7 @@ def _joint_z_kernel(mode, depth):
     if (gid < nrec) {{
         uint h = {head};
         uint group = (gid & 3u) * 4u + (sg & 3u);
-    """ + _joint_body(mode) + f"""
+    """ + _joint_body(mode, width) + f"""
         return;
     }}
     if (gid < nrec + copies) {{
@@ -1495,6 +1515,8 @@ def _joint_update(gdn, x, panel, initial, prev, lut):
         prev = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
     raw, beta, g = dense_gdn_qkv(gdn, x, panel, activate=True, joint=True)
     layout = _JOINT if _JOINT in _HEAD_ORDER else None
+    if _JOINT in _CONTROL_WIDTH:
+        layout = "decay"
     controls = [g, beta]
     inputs = [prev, raw, weight, lut]
     shapes = [(1, length, 16, 128)] * 2

@@ -60,11 +60,13 @@ class PrefillOptionTests(unittest.TestCase):
 
     def test_joint_request(self):
         for mode in ("1", "pair", "shared", "span16", "packed16", "xor16", "head", "zip", "decay",
+                     "ctrl16", "ctrl32",
                      "", "0", "unknown", "xor8", "span32"):
             with self.subTest(mode=mode), patch.dict(os.environ, clear=True, LUMINE_GDN_JOINT=mode):
                 expected = {"1": "single", "pair": "pair", "shared": "shared",
                             "span16": "span16", "packed16": "packed16", "xor16": "xor16",
-                            "head": "head", "zip": "zip", "decay": "decay"}.get(mode)
+                            "head": "head", "zip": "zip", "decay": "decay",
+                            "ctrl16": "ctrl16", "ctrl32": "ctrl32"}.get(mode)
                 self.assertEqual(requested_prefill().get("joint"), expected)
 
     def test_right_v_request(self):
@@ -141,7 +143,7 @@ class JointVerificationTests(unittest.TestCase):
                     joint_request(requested_prefill())
 
     def test_every_full_panel_is_checked(self):
-        for mode in ("single", "pair", "shared", "span16", "packed16", "xor16", "head", "zip", "decay"):
+        for mode in ("single", "pair", "shared", "span16", "packed16", "xor16", "head", "zip", "decay", "ctrl16", "ctrl32"):
             a = dict(rows=895, joint={mode: 23})
             b = dict(a, rows=896)
             turns = [dict(index=1, prefill_calls=[dict(rows=901), a]), dict(index=2, prefill_calls=[b])]

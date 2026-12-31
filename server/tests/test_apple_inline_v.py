@@ -121,21 +121,23 @@ class JointRecurrenceTests(unittest.TestCase):
     def test_head_order_operands(self):
         for n in (895, 896):
             for full, side in (("", "original"), ("1", "depth")):
-                for mode in ("head", "zip", "decay"):
+                for mode in ("head", "zip", "decay", "ctrl16", "ctrl32"):
                     with self.subTest(rows=n, full=full, mode=mode):
                         calls, (y, state, z, tail) = _run(n, setting=None, full=full, joint=mode)
                         front, qk, body = calls
                         raw, beta, g = front.outputs
-                        self.assertEqual(qk.name, "prepare_recurrence_" + mode)
+                        width = {"ctrl16": 16, "ctrl32": 32}.get(mode)
+                        layout = "decay" if width else mode
+                        self.assertEqual(qk.name, "prepare_recurrence_" + layout)
                         self.assertIs(qk.inputs[1], raw)
                         self.assertEqual(qk.grid, (114688, 1, 1))
                         self.assertEqual(qk.threadgroup, (128, 1, 1))
-                        self.assertEqual(qk.inputs[4:], [g, beta] if mode == "decay" else [])
+                        self.assertEqual(qk.inputs[4:], [g, beta] if layout == "decay" else [])
                         shapes = [(1, 16, n, 128)] * 2 if mode == "head" else [(1, 16, n, 32, 2, 4)]
                         types = ["bf16"] * len(shapes)
                         vectors = qk.outputs[:len(shapes)]
                         controls = [g, beta]
-                        if mode == "decay":
+                        if layout == "decay":
                             controls = qk.outputs[1:]
                             shapes.append((1, 32, n, 2))
                             types.append("fp32")
@@ -154,7 +156,39 @@ class JointRecurrenceTests(unittest.TestCase):
                         source = body.spec["source"]
                         self.assertIn("((h >> 1) * T + at) * 32u + lane", source)
                         self.assertEqual("float2 controls" in source, mode == "decay")
+                        self.assertEqual(source.count("simd_shuffle(ctrl_reg."), 2 if width else 0)
+                        if width:
+                            owner = "lane < 16u" if width == 16 else "(t & 31u) == 0u"
+                            self.assertIn(f"if ({owner} && t + lane < T)", source)
+                            self.assertIn(f"ctrl_src = ushort(t & {width - 1}u)", source)
+                            self.assertIn("[(first + h) * T + t + lane]", source)
                         self.assertEqual("uint4*)pairs" in source, mode != "head")
+
+    def test_control_refills_across_qk_windows(self):
+        for n in (895, 896):
+            for width in (16, 32):
+                with self.subTest(rows=n, width=width):
+                    calls, _ = _run(n, setting=None, joint=f"ctrl{width}")
+                    source = calls[-1].spec["source"]
+                    start = source.index("for (uint t = 0; t < T; ++t)")
+                    self.assertLess(source.index("float2 ctrl_reg = float2(0.0f)"), start)
+                    refill = source.index("ctrl_reg = ((const device float2*)control)")
+                    self.assertLess(source.index("if ((t & 15u) == 0u)", start), refill)
+                    self.assertLess(refill, source.index("simd_shuffle(ctrl_reg.x, ctrl_src)"))
+                    self.assertIn("(float(vt) - sum) * simd_shuffle(ctrl_reg.y, ctrl_src)", source)
+                    # At 895 tokens the last refill has one unused sender.
+                    # The 32-token mode must retain its upper half at t = 16 mod 32.
+                    registers = [None] * 32
+                    loaded = []
+                    for t in range(n):
+                        if t % 16 == 0:
+                            for lane in range(32):
+                                owner = lane < 16 if width == 16 else t % 32 == 0
+                                if owner and t + lane < n:
+                                    registers[lane] = t + lane
+                                    loaded.append(t + lane)
+                        self.assertEqual(registers[t & (width - 1)], t)
+                    self.assertEqual(loaded, list(range(n)))
 
     def test_joint_query_windows(self):
         for mode in ("pair", "shared", "span16", "packed16", "xor16"):
@@ -189,7 +223,7 @@ class JointRecurrenceTests(unittest.TestCase):
                 with self.subTest(rows=n, options=options):
                     kwargs = {"setting": None, **options}
                     old, _ = _run(n, **kwargs)
-                    for mode in ("shared", "span16", "packed16", "xor16", "head", "zip", "decay"):
+                    for mode in ("shared", "span16", "packed16", "xor16", "head", "zip", "decay", "ctrl16", "ctrl32"):
                         new, _ = _run(n, joint=mode, **kwargs)
                         self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in old],
                                          [(c.name, c.spec, c.template, c.grid) for c in new], mode)
