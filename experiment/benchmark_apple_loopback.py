@@ -25,6 +25,9 @@ from unittest.mock import patch
 from xml.parsers.expat import ExpatError
 
 
+DOWN_LAYOUTS = ("fixed", "depth32_rolling")
+
+
 def requested_prefill():
     """Record recognized schedule requests independently of runtime eligibility."""
     gate = os.environ.get("LUMINE_PREFILL_GATE")
@@ -35,11 +38,15 @@ def requested_prefill():
     split_modes = ("shared", "k32", "k32_front", "k32_both", "k32_right", "k32_quartet", "k32_quartet16")
     split_label = "direct" if split == "1" else split if split in split_modes else "default"
     output = os.environ.get("LUMINE_PREFILL_OUTPUT")
-    return dict(gate=gate if gate in layouts else "default",
-                output=output if output in ("fixed", "depth32", "depth32_rolling", "rolling_square") else "default",
-                split_z=split_label,
-                query_panels=query in ("1", "compact"), compact_gate=query == "compact",
-                inline_v=os.environ.get("LUMINE_GDN_RAW_V") == "1")
+    down = os.environ.get("LUMINE_PREFILL_DOWN")
+    options = dict(gate=gate if gate in layouts else "default",
+                   output=output if output in ("fixed", "depth32", "depth32_rolling", "rolling_square") else "default",
+                   split_z=split_label,
+                   query_panels=query in ("1", "compact"), compact_gate=query == "compact",
+                   inline_v=os.environ.get("LUMINE_GDN_RAW_V") == "1")
+    if down in DOWN_LAYOUTS:
+        options["down"] = down
+    return options
 
 
 def arguments():
@@ -54,7 +61,7 @@ def arguments():
     parser.add_argument("--gap-ms", type=int, default=0, help="Delay after each parsed reply, in ms")
     parser.add_argument("--prepare-next-frame", action="store_true")
     parser.add_argument("--trace-prefill", action="store_true",
-                        help="Count gate and split-Z graph calls per prefill. Diagnostic runs affect timings.")
+                        help="Count projection and split-Z graph calls per prefill. Diagnostic runs affect timings.")
     parser.add_argument("--gpu-accounting", action="store_true",
                         help="Report GPU time for this process and other clients during the replay")
     parser.add_argument("--output", type=Path, required=True, help="New JSON report")
@@ -230,7 +237,9 @@ def summarize(turns):
 
 
 def trace_prefill(backend, dense, gdn):
-    """Observe lazy gate and split-Z calls only inside synchronous language prefill."""
+    """Observe lazy projection and split-Z calls only inside synchronous language prefill."""
+    trace_down = getattr(dense, "_prefill_down", None) in DOWN_LAYOUTS
+
     def counted(kernel, counts, label):
         def call(*args, **kwargs):
             result = kernel(*args, **kwargs)
@@ -252,11 +261,13 @@ def trace_prefill(backend, dense, gdn):
             return f"{layout}/{threads}"
         return label
 
-    def output(kwargs):
-        template = dict(kwargs["template"])
-        if template["K"] == template["N"] == 4096:
-            return f"normal/{kwargs['threadgroup'][0]}"
-        return None
+    def projection(k):
+        def label(kwargs):
+            template = dict(kwargs["template"])
+            if template["K"] == k and template["N"] == 4096:
+                return f"normal/{kwargs['threadgroup'][0]}"
+            return None
+        return label
 
     def factory(build, counts, name):
         def create(*args, **kwargs):
@@ -286,10 +297,16 @@ def trace_prefill(backend, dense, gdn):
                                    ("_packed_reverse_gate", "packed_reverse"), ("_rect_gate", "rectangular")):
                     wrapped = counted(getattr(dense, attr), gates, gate(name))
                     stack.enter_context(patch.object(dense, attr, wrapped))
-                for attr, label in (("_linear", output), ("_output_fixed", gate("fixed")),
+                for attr, label in (("_linear", projection(4096)), ("_output_fixed", gate("fixed")),
                                     ("_output_depth32", gate("depth32")), ("_output_rolling", gate("rolling"))):
                     wrapped = counted(getattr(dense, attr), outputs, label)
                     stack.enter_context(patch.object(dense, attr, wrapped))
+                if trace_down:
+                    downs = {}
+                    for attr, label in (("_linear", projection(12288)), ("_down_fixed", gate("fixed")),
+                                        ("_down_rolling", gate("depth32_rolling"))):
+                        wrapped = counted(getattr(dense, attr), downs, label)
+                        stack.enter_context(patch.object(dense, attr, wrapped))
                 for attr, counts, name in (
                     ("_coupled_projection", fronts, front),
                     ("_coupled_projection_k32", fronts, lambda *, raw_v=False: "k32_raw_v" if raw_v else "k32"),
@@ -298,8 +315,10 @@ def trace_prefill(backend, dense, gdn):
                     wrapped = factory(getattr(gdn, attr), counts, name)
                     stack.enter_context(patch.object(gdn, attr, wrapped))
                 result = super()._prefill_chunks(*args)
-            self.prefill_calls.append(dict(rows=stop - start, gate=gates, output=outputs,
-                                           split_front=fronts, split_tail=tails))
+            calls = dict(rows=stop - start, gate=gates, output=outputs, split_front=fronts, split_tail=tails)
+            if trace_down:
+                calls["down"] = downs
+            self.prefill_calls.append(calls)
             return result
 
     return TracedBackend

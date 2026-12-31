@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from os import getenv
+from string import Template
 from time import perf_counter
 
 import mlx.core as mx
@@ -337,7 +338,7 @@ _depth_panel = _depth_tiles + _gate_offset
 # Reuse each K32 weight tile across two 32-row products. Start reading
 # the next activation tile between the two products.
 _rolling_start = """
-    Acc total[TM][2] = {};
+    Acc $dst[TM][2] = {};
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
         32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -373,7 +374,7 @@ _dense_coefficients = """
                 auto w = (n ? right : left) + step*32+d*16;
                 #pragma clang loop unroll(full)
                 for (uint h = 0; h < 2; ++h) {
-                    bfloat4 word = *(const device bfloat4*)(w + h*8*4096);
+                    bfloat4 word = *(const device bfloat4*)(w + h*8*$stride);
                     #pragma clang loop unroll(full)
                     for (uint j = 0; j < 4; ++j)
                         coeff[d*16+n*8+h*4+j] = word[j];
@@ -438,15 +439,18 @@ _rolling_finish = """
         for (uint n = 0; n < 2; ++n) {
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 8; ++j) {
-                total[m][n][j] = out0[m*16+n*8+j];
-                total[m+2][n][j] = out1[m*16+n*8+j];
+                $dst[m][n][j] = out0[m*16+n*8+j];
+                $dst[m+2][n][j] = out1[m*16+n*8+j];
             }
         }
     }
     """
 
-_rolling_product = _rolling_start + _dense_coefficients + _rolling_finish
-_packed_product = _rolling_start + _packed_coefficients + _rolling_finish
+# Gate and attention use one 4096-term product. The down projection
+# repeats it with a longer weight stride and a fresh partial each time.
+_rolling_template = Template(_rolling_start + _dense_coefficients + _rolling_finish)
+_rolling_product = _rolling_template.substitute(dst="total", stride=4096)
+_packed_product = Template(_rolling_start + _packed_coefficients + _rolling_finish).substitute(dst="total")
 
 _rolling_depth32 = mx.fast.metal_kernel(
     name="prefill_refill_depth32",
@@ -848,6 +852,46 @@ _linear = mx.fast.metal_kernel(
 )
 
 
+# Only the two image arrivals with fourteen 64-row tiles use this grid.
+# The residual is read after the ordered FP32 sum has rounded to BF16.
+_down_panel = _layout + """
+    constexpr uint K = 12288, N = 4096, TM = 4, packed_tm = 4, channels = 32, pairs = 1;
+    uint idx = thread_position_in_grid.x / 32;
+    uint tile = idx % 14;
+    uint col = idx / 14;
+"""
+_down_fixed = mx.fast.metal_kernel(
+    name="prefill_down_sums_fixed",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_down_panel + """
+    auto left = w + col*32*K;
+    auto right = left + 16*K;
+    auto a = (const device BF*)x + tile*3072*32 + lane;
+""" + _project_product + _linear_store,
+)
+
+_down_rolling = mx.fast.metal_kernel(
+    name="prefill_down_sums_loop",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_down_panel + """
+    Acc total[TM][2] = {};
+    #pragma clang loop unroll(disable)
+    for (uint base = 0; base < K; base += 4096) {
+        auto a = (const device BF*)x + (tile*3072+(base/16)*4)*32 + lane;
+        auto left = w + (col*32 + r)*K + c + base;
+        auto right = left + 16*K;
+""" + _rolling_template.substitute(dst="partial", stride="K") + """
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < TM; ++m)
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 2; ++n)
+                total[m][n] += partial[m][n];
+    }
+""" + _linear_store,
+)
+
+_prefill_down = getenv("LUMINE_PREFILL_DOWN")
+
 # The 4096-channel output projection consumes the same packed input as
 # gate and up. Its two 16-channel halves are adjacent in a single matrix.
 # The original product adds the per-lane offsets inside its K loop. The
@@ -1094,6 +1138,12 @@ def _linear_output(packed, weight, src, threads):
         side = 2 if _prefill_output == "rolling_square" else 1
         template = [("BLOCK_ROWS", side), ("BLOCK_COLS", side)]
         threads = 128 if side == 2 else 64
+    elif (_prefill_down in ("fixed", "depth32_rolling") and k == 12288 and width == 4096
+          and threads == 64 and src.shape in ((1, 895, 4096), (1, 896, 4096))
+          and packed.shape == (14, 768, 4, 32, 8)
+          and packed.dtype == weight.dtype == src.dtype == mx.bfloat16 and not _wide_panels.get()):
+        kernel = _down_fixed if _prefill_down == "fixed" else _down_rolling
+        template = []
     return kernel(
         inputs=[packed, weight, src], template=template,
         grid=(tiles * width, 1, 1), threadgroup=(threads, 1, 1),

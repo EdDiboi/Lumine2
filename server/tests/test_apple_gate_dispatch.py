@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 
-def _load(setting):
+def _load(setting, *, down=None):
     calls = []
 
     def kernel(*, name, **spec):
@@ -31,6 +31,9 @@ def _load(setting):
     modules = {"mlx": ModuleType("mlx"), "mlx.core": mx, "mlx.nn": nn, "sash": ModuleType("sash")}
     src = Path(__file__).resolve().parents[1] / "sash"
     with patch.dict(sys.modules, modules), patch.dict(os.environ):
+        os.environ.pop("LUMINE_PREFILL_DOWN", None)
+        if down is not None:
+            os.environ["LUMINE_PREFILL_DOWN"] = down
         os.environ.pop("LUMINE_PREFILL_GATE", None)
         if setting is not None:
             os.environ["LUMINE_PREFILL_GATE"] = setting
@@ -225,6 +228,66 @@ class PackedGateTests(unittest.TestCase):
         self.assertFalse(self.ops.initialize_gate_tiles(self.model))
         self.assertEqual(count, 16)
         self.assertTrue(all("_prefill_gate_tiles" not in vars(layer.mlp) for layer in self.layers))
+
+
+class DownDispatchTests(unittest.TestCase):
+    def test_down_schedule(self):
+        kernels = {"fixed": "prefill_down_sums_fixed", "depth32_rolling": "prefill_down_sums_loop"}
+        for setting in (None, "unknown", *kernels):
+            with patch.dict(os.environ, LUMINE_PREFILL_OUTPUT="rolling_square"):
+                ops, _, calls = _load("rolling_square", down=setting)
+            bf = ops.mx.bfloat16
+            for rows in (895, 896):
+                for wide in (False, True):
+                    with self.subTest(setting=setting, rows=rows, wide=wide):
+                        packed = SimpleNamespace(shape=(14, 768, 4, 32, 8), dtype=bf)
+                        weight = SimpleNamespace(shape=(4096, 12288), dtype=bf)
+                        src = SimpleNamespace(shape=(1, rows, 4096), dtype=bf)
+                        schedule = ops.PanelSchedule()
+                        schedule.wide = wide
+                        calls.clear()
+                        with schedule.measure(rows):
+                            y = ops._linear_output(packed, weight, src, 64)
+                        (name, args), = calls
+                        selected = setting in kernels and not wide
+                        self.assertEqual(name, kernels[setting] if selected else "prefill_panel_dense_linear")
+                        template = [] if selected else [("K", 12288), ("N", 4096), ("TM", 4)]
+                        self.assertEqual(args["template"], template)
+                        self.assertEqual(args["grid"], (57344, 1, 1))
+                        self.assertEqual(args["threadgroup"], (64, 1, 1))
+                        self.assertEqual(args["inputs"], [packed, weight, src])
+                        self.assertEqual(y.shape, src.shape)
+                        self.assertIs(y.dtype, bf)
+
+    def test_down_fallbacks(self):
+        ops, _, calls = _load(None, down="depth32_rolling")
+        bf = ops.mx.bfloat16
+
+        def check(rows=895, threads=64, shape=(14, 768, 4, 32, 8), dims=(4096, 12288),
+                  dtype=bf, weights=bf, residual=bf, channels=4096):
+            x = SimpleNamespace(shape=shape, dtype=dtype)
+            w = SimpleNamespace(shape=dims, dtype=weights)
+            src = SimpleNamespace(shape=(1, rows, channels), dtype=residual)
+            calls.clear()
+            with ops.PanelSchedule().measure(rows):
+                ops._linear_output(x, w, src, threads)
+            (name, args), = calls
+            self.assertEqual(name, "prefill_panel_dense_linear")
+            self.assertEqual(args["threadgroup"], (threads, 1, 1))
+            self.assertEqual(args["template"], [("K", dims[1]), ("N", dims[0]), ("TM", shape[2])])
+
+        for rows in (894, 897, 912, 1791, 1792):
+            check(rows=rows)
+        for threads in (32, 128, 256):
+            check(threads=threads)
+        check(shape=(13, 768, 4, 32, 8))
+        check(shape=(14, 768, 2, 32, 8))
+        check(shape=(14, 256, 4, 32, 8), dims=(4096, 4096))
+        check(dims=(8192, 12288))
+        check(dtype=object())
+        check(weights=object())
+        check(residual=object())
+        check(channels=2048)
 
 
 class OutputDispatchTests(unittest.TestCase):

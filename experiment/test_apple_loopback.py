@@ -45,6 +45,17 @@ class PrefillOptionTests(unittest.TestCase):
                 self.assertEqual(options["gate"], "default")
                 self.assertEqual(options["output"], value if value != "unknown" else "default")
 
+    def test_down_setting_is_independent_of_output(self):
+        for value in ("fixed", "depth32_rolling", "depth32", "rolling_square"):
+            with self.subTest(value=value), patch.dict(
+                    os.environ, clear=True, LUMINE_PREFILL_OUTPUT="depth32", LUMINE_PREFILL_DOWN=value):
+                options = requested_prefill()
+                self.assertEqual(options["output"], "depth32")
+                if value in ("fixed", "depth32_rolling"):
+                    self.assertEqual(options["down"], value)
+                else:
+                    self.assertNotIn("down", options)
+
     def test_compact_gate_requests_joint_projection(self):
         with patch.dict(os.environ, LUMINE_QUERY_PANELS="compact", clear=True):
             self.assertEqual(requested_prefill(), dict(gate="default", output="default", split_z="default",
@@ -55,7 +66,8 @@ class PrefillOptionTests(unittest.TestCase):
         for value in (None, "", "0", "unrecognized"):
             with self.subTest(value=value), patch.dict(os.environ, clear=True):
                 if value is not None:
-                    for key in ("LUMINE_PREFILL_GATE", "LUMINE_SPLIT_Z", "LUMINE_QUERY_PANELS", "LUMINE_GDN_RAW_V"):
+                    for key in ("LUMINE_PREFILL_GATE", "LUMINE_PREFILL_DOWN", "LUMINE_SPLIT_Z",
+                                "LUMINE_QUERY_PANELS", "LUMINE_GDN_RAW_V"):
                         os.environ[key] = value
                 self.assertEqual(requested_prefill(), dict(gate="default", output="default", split_z="default",
                                                           query_panels=False,
@@ -83,6 +95,7 @@ class PrefillTraceTests(unittest.TestCase):
             def _prefill_chunks(inner, ids, embeddings, positions, cache, start, stop, need_hidden, image):
                 return self.work(ids, embeddings, positions, cache, start, stop, need_hidden, image)
 
+        self.base = Base
         self.backend = trace_prefill(Base, self.dense, self.gdn)()
         self.args = (object(), object(), object(), object(), 1, 896, False, object())
 
@@ -123,6 +136,24 @@ class PrefillTraceTests(unittest.TestCase):
         self.work = lambda *args: None
         self.backend._prefill_chunks(*self.args)
         self.assertEqual(self.backend.prefill_calls[1], dict(rows=895, gate={}, output={}, split_front={}, split_tail={}))
+
+    def test_down_trace_distinguishes_selected_kernel_and_fallback(self):
+        def run(*args):
+            getattr(self.dense, attr)(template=[], threadgroup=(64, 1, 1))
+            for k in (4096, 12288):
+                self.dense._linear(template=[("K", k), ("N", 4096)], threadgroup=(128, 1, 1))
+
+        self.work = run
+        for mode, attr in (("fixed", "_down_fixed"), ("depth32_rolling", "_down_rolling")):
+            with self.subTest(mode=mode), patch.dict(vars(self.dense), _prefill_down=mode,
+                                                    _down_fixed=self.dense._linear, _down_rolling=self.dense._linear):
+                original = vars(self.dense).copy()
+                backend = trace_prefill(self.base, self.dense, self.gdn)()
+                backend.prefill_calls = []
+                backend._prefill_chunks(*self.args)
+                self.assertEqual(backend.prefill_calls[0]["down"], {f"{mode}/64": 1, "normal/128": 1})
+                self.assertEqual(backend.prefill_calls[0]["output"], {"normal/128": 1})
+                self.assertEqual(vars(self.dense), original)
 
     def test_no_wrappers_outside_generation(self):
         def run(*args):

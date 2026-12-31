@@ -1,6 +1,7 @@
 """Check the production down-projection grid with an independent BF16 fixture."""
 import importlib.util
 import unittest
+from unittest.mock import patch
 
 
 def _case():
@@ -108,16 +109,17 @@ class DownPanelTests(unittest.TestCase):
         if (not mx.metal.is_available() or not mx.metal.is_nax_available()
                 or mx.device_info().get("architecture") != "applegpu_g17s"):
             self.skipTest("requires the M5 matrix layout")
-        from sash.apple_dense import _linear_output
+        from sash import apple_dense
 
         packed, weights, residual, expected = _case()
         x = mx.array(packed).view(mx.bfloat16)
         w = mx.array(weights).view(mx.bfloat16)
         for rows in (895, 896):
             src = mx.array(residual[:, :rows]).view(mx.bfloat16)
-            for threads in (64, 256):
-                with self.subTest(rows=rows, threads=threads):
-                    y = _linear_output(x, w, src, threads)
+            for setting, threads in ((None, 64), (None, 256), ("fixed", 64), ("depth32_rolling", 64)):
+                with self.subTest(rows=rows, threads=threads, setting=setting):
+                    with patch.object(apple_dense, "_prefill_down", setting), apple_dense.PanelSchedule().measure(rows):
+                        y = apple_dense._linear_output(x, w, src, threads)
                     self.assertEqual(y.shape, src.shape)
                     self.assertEqual(y.dtype, mx.bfloat16)
                     np.testing.assert_array_equal(np.asarray(y.view(mx.uint16)), expected[:, :rows])
