@@ -26,7 +26,9 @@ from xml.parsers.expat import ExpatError
 
 
 DOWN_LAYOUTS = ("fixed", "depth32_rolling", "strip1", "strip4", "strip8")
-MLP_THREADS = {"transpose": 128, "transpose_rolling": 128, "feed2": 64, "feed4": 128}
+MLP_THREADS = {"transpose": 128, "transpose_rolling": 128, "feed2": 64, "feed4": 128,
+               "rows2": 64, "rows4": 128}
+ROW_LAYOUTS = ("rows2", "rows4")
 MLP_LAYOUTS = tuple(MLP_THREADS)
 
 
@@ -104,7 +106,9 @@ def check_mlp(turns, mode):
         for call in turn["prefill_calls"]:
             if call["rows"] not in (895, 896):
                 continue
-            for stage, key in (("gate", f"{mode}/{MLP_THREADS[mode]}"), ("down", "transpose/64")):
+            gate = f"{mode}/{MLP_THREADS[mode]}"
+            down = gate if mode in ROW_LAYOUTS else "transpose/64"
+            for stage, key in (("gate", gate), ("down", down)):
                 counts = call.get(stage, {})
                 if counts != {key: 32} or type(counts[key]) is not int:
                     raise ValueError(f"Unexpected {stage} selection at frame {turn['index']} with {call['rows']} rows")
@@ -388,7 +392,11 @@ def trace_prefill(backend, dense, gdn):
                     stack.enter_context(patch.object(dense, attr, wrapped))
                 if trace_down:
                     downs = {}
-                    if trace_mlp:
+                    if trace_mlp and dense._prefill_mlp in ROW_LAYOUTS:
+                        for kernels, counts in ((dense._row_gates, gates), (dense._row_down, downs)):
+                            wrapped = {name: counted(kernel, counts, gate(name)) for name, kernel in kernels.items()}
+                            stack.enter_context(patch.dict(kernels, wrapped))
+                    elif trace_mlp:
                         wrapped = {name: counted(kernel, gates, gate(name))
                                    for name, kernel in dense._transpose_gates.items()}
                         stack.enter_context(patch.dict(dense._transpose_gates, wrapped))

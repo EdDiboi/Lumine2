@@ -1105,6 +1105,104 @@ _transpose_down = mx.fast.metal_kernel(
     source=_down_panel + _down_prefix + _product("transpose_down") + _down_finish,
 )
 
+
+# Keep the normalized input and gate result contiguous throughout the MLP.
+# Each SIMD group owns 1024 results, with independent sums for the three
+# 4096-channel portions of down. Only the last 64-row tile can contain padding.
+_row_header = """
+    using namespace mpp::tensor_ops;
+    constexpr auto d = matmul2d_descriptor(64, $width, dynamic_length_v<int>, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, metal::execution_simdgroups<$groups>> op;
+    const uint gid = threadgroup_position_in_grid.x;
+    const uint tile = (gid / 4u) % 7u * 2u + gid % 2u;
+    const uint chunk = (gid / 28u) * 2u + ((gid >> 1u) & 1u);
+"""
+_row_product = Template(_row_header + """    auto tokens = tensor((device bfloat*)x + tile*262144u, extents<int,4096,64>(), array<int,2>{1,4096});
+    auto w0 = tensor((device bfloat*)gate + chunk*$width*4096u, extents<int,4096,$width>(), array<int,2>{1,4096});
+    auto w1 = tensor((device bfloat*)up + chunk*$width*4096u, extents<int,4096,$width>(), array<int,2>{1,4096});
+    using L = metal::remove_addrspace_t<decltype(tokens)>;
+    using R = metal::remove_addrspace_t<decltype(w0)>;
+    auto d0 = op.get_destination_cooperative_tensor<L, R, float>();
+    auto d1 = op.get_destination_cooperative_tensor<L, R, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i=0; i<d0.get_capacity(); ++i) {
+        d0[i] = 0.0f;
+        d1[i] = 0.0f;
+    }
+    op.run(tokens,w0,d0);
+    op.run(tokens,w1,d1);
+    #pragma clang loop unroll(full)
+    for (ushort j=0; j<d0.get_capacity(); j+=4) {
+        auto xy = d0.get_multidimensional_index(j);
+        const uint row = tile*64u+xy[1];
+        const uint col = chunk*$width+xy[0];
+        const uint pos = row*12288u+col;
+        bfloat4 v;
+        #pragma clang loop unroll(full)
+        for (ushort i=0;i<4;++i) {
+            bfloat g = bfloat(d0[j+i]);
+            bfloat u = bfloat(d1[j+i]);
+            v[i] = lut[as_type<ushort>(g)] * u;
+        }
+        *(device bfloat4*)(y+pos) = v;
+    }
+""")
+_row_reduce = Template(_row_header + """    auto panel = [&](device bfloat* data, uint offset) {
+        return tensor(data+offset, extents<int,4096,64>(), array<int,2>{1,12288});
+    };
+    auto weight = [&](device bfloat* data, uint offset) {
+        return tensor(data+offset, extents<int,4096,$width>(), array<int,2>{1,12288});
+    };
+    const uint x0 = tile*64u*12288u;
+    const uint w0 = chunk*$width*12288u;
+    using L = metal::remove_addrspace_t<decltype(panel((device bfloat*)x,x0))>;
+    using R = metal::remove_addrspace_t<decltype(weight((device bfloat*)w,w0))>;
+    auto total = op.get_destination_cooperative_tensor<L, R, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i=0; i<total.get_capacity(); ++i) total[i] = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (uint base=0; base<12288; base+=4096) {
+        auto a = panel((device bfloat*)x,x0+base);
+        auto b = weight((device bfloat*)w,w0+base);
+        auto part = op.get_destination_cooperative_tensor<L, R, float>();
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<part.get_capacity(); ++i) part[i] = 0.0f;
+        op.run(a,b,part);
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<part.get_capacity(); ++i) {
+            total[i] += part[i];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (ushort j=0; j<total.get_capacity(); j+=4) {
+        auto xy = total.get_multidimensional_index(j);
+        const uint row = tile*64u+xy[1];
+        if (row >= src_shape[1]) continue;
+        const uint off = row*4096u+chunk*$width+xy[0];
+        bfloat4 v;
+        #pragma clang loop unroll(full)
+        for (ushort i=0; i<4; ++i) v[i] = bfloat(total[j+i]);
+        v = *(const device bfloat4*)(src + off) + v;
+        *(device bfloat4*)(y + off) = v;
+    }
+""")
+_row_groups = {"rows2": 2, "rows4": 4}
+_row_gates = {
+    mode: mx.fast.metal_kernel(
+        name=f"prefill_rows_flat{count}", input_names=["x", "gate", "up", "lut"], output_names=["y"],
+        header=_header, source=_row_product.substitute(width=count * 16, groups=count),
+    )
+    for mode, count in _row_groups.items()
+}
+_row_down = {
+    mode: mx.fast.metal_kernel(
+        name=f"prefill_rows_read{count}", input_names=["x", "w", "src"], output_names=["y"],
+        header=_header, source=_row_reduce.substitute(width=count * 16, groups=count),
+    )
+    for mode, count in _row_groups.items()
+}
+
 # The 4096-channel output projection consumes the same packed input as
 # gate and up. Its two 16-channel halves are adjacent in a single matrix.
 # The original product adds the per-lane offsets inside its K loop. The
@@ -1561,9 +1659,11 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     gate_threads = _panel_threads(rows, 64 if small_gate else 128)
     down_threads = _panel_threads(rows, 128 if tm == 4 and rows > 1024 else 64)
     narrow = rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14
-    feed = _feed_groups.get(_prefill_mlp)
-    paired = (narrow and tm == 4 and down_threads == 64 and _prefill_mlp in _transpose_gates
-              and not _prefill_gate and not _prefill_down and (not feed or norm is not None))
+    row_groups = _row_groups.get(_prefill_mlp)
+    feed = row_groups or _feed_groups.get(_prefill_mlp)
+    paired = (narrow and tm == 4 and down_threads == 64 and not _prefill_gate and not _prefill_down
+              and (_prefill_mlp in _transpose_gates or _prefill_mlp in _row_groups)
+              and (not feed or norm is not None))
     if norm is None:
         packed = _pack_input(x, tiles, tm)
     else:
@@ -1587,15 +1687,20 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     groups = tiles * 768
     if narrow:
         if paired:
-            act = _transpose_gates[_prefill_mlp](
+            gates = _row_gates if row_groups else _transpose_gates
+            down = _row_down[_prefill_mlp] if row_groups else _transpose_down
+            act = gates[_prefill_mlp](
                 inputs=[packed, gate_weight, up_weight, lut],
                 template=[] if feed else [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
                 grid=(groups * 32, 1, 1), threadgroup=(32 * (feed or 4), 1, 1),
-                output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
+                output_shapes=[(896, 12288) if row_groups else (14, 768, 4, 32, 8)],
+                output_dtypes=[mx.bfloat16],
             )[0]
-            return _transpose_down(
+            # Each row-major thread owns 32 elements. The packed version owns 64.
+            down_grid = 896 * 4096 // (32 if row_groups else 64)
+            return down(
                 inputs=[act, mlp.down_proj.weight, residual], template=[],
-                grid=(tiles * 128 * 32, 1, 1), threadgroup=(64, 1, 1),
+                grid=(down_grid, 1, 1), threadgroup=(32 * (row_groups or 2), 1, 1),
                 output_shapes=[x.shape], output_dtypes=[mx.bfloat16],
             )[0]
         if _prefill_gate in _depth_layouts and tm == 4:

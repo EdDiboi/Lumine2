@@ -15,8 +15,9 @@ from experiment.benchmark_apple_loopback import (
 class PrefillOptionTests(unittest.TestCase):
     def test_paired_mlp_request_and_trace(self):
         argv = ["loopback", "--model-path", ".", "--frames-dir", ".", "--output", "unused.json", "--require-mlp"]
-        for mode in ("transpose", "transpose_rolling", "feed2", "feed4"):
-            label = mode + ("/64" if mode == "feed2" else "/128")
+        for mode in ("transpose", "transpose_rolling", "feed2", "feed4", "rows2", "rows4"):
+            label = mode + ("/64" if mode in ("feed2", "rows2") else "/128")
+            down = label if mode in ("rows2", "rows4") else "transpose/64"
             env = {"LUMINE_PREFILL_MLP": mode}
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv):
                 self.assertTrue(arguments().trace_prefill)
@@ -24,10 +25,10 @@ class PrefillOptionTests(unittest.TestCase):
             for other in ("LUMINE_PREFILL_GATE", "LUMINE_PREFILL_DOWN"):
                 with patch.dict(os.environ, {**env, other: "unknown"}, clear=True), self.assertRaises(ValueError):
                     mlp_request(requested_prefill())
-            panel = dict(rows=895, gate={label: 32}, down={"transpose/64": 32})
+            panel = dict(rows=895, gate={label: 32}, down={down: 32})
             turns = [dict(index=0, prefill_calls=[dict(rows=1297), panel, dict(panel, rows=896)])]
             self.assertEqual(check_mlp(turns, mode), 2)
-            for stage, key in (("gate", label), ("down", "transpose/64")):
+            for stage, key in (("gate", label), ("down", down)):
                 for wrong in ({}, {key: 31}, {key: 32.0}, {"normal/64": 32}, {key: 32, "normal/64": 1}):
                     with patch.dict(panel, {stage: wrong}), self.assertRaises(ValueError):
                         check_mlp(turns, mode)
@@ -293,6 +294,33 @@ class PrefillTraceTests(unittest.TestCase):
                 backend._prefill_chunks(*self.args)
                 self.assertEqual(backend.prefill_calls[1]["right_v"], {})
                 self.assertIs(self.gdn._right_z_kernel, build)
+
+    def test_contiguous_trace_restores_dispatch_tables(self):
+        kernel = self.dense._gate
+        original = {"rows2": kernel, "rows4": kernel}
+        gates, downs = original.copy(), original.copy()
+        for mode, threads in (("rows2", 64), ("rows4", 128)):
+            def run(*args):
+                self.dense._row_gates[mode](threadgroup=(threads, 1, 1))
+                self.dense._row_down[mode](threadgroup=(threads, 1, 1))
+                if fail:
+                    raise RuntimeError("test interruption")
+
+            self.work = run
+            with patch.multiple(self.dense, create=True, _prefill_mlp=mode, _row_gates=gates,
+                                _row_down=downs, _down_fixed=kernel, _down_rolling=kernel, _down_strip=kernel):
+                backend = trace_prefill(self.base, self.dense, self.gdn)()
+                backend.prefill_calls = []
+                fail = False
+                backend._prefill_chunks(*self.args)
+                for stage in ("gate", "down"):
+                    self.assertEqual(backend.prefill_calls[0][stage], {f"{mode}/{threads}": 1})
+                fail = True
+                with self.assertRaises(RuntimeError):
+                    backend._prefill_chunks(*self.args)
+                self.assertEqual(len(backend.prefill_calls), 1)
+                self.assertEqual(gates, original)
+                self.assertEqual(downs, original)
 
     def test_paired_trace_restores_both_projections_on_failure(self):
         kernel = self.dense._gate
