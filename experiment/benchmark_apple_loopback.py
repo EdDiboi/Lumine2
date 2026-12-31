@@ -50,7 +50,7 @@ def requested_prefill():
     if right in ("1", "quartet", "quartet16"):
         options["right_v"] = "right" if right == "1" else right
     joint = os.environ.get("LUMINE_GDN_JOINT")
-    if joint in ("1", "pair", "shared"):
+    if joint in ("1", "pair", "shared", "span16", "packed16", "xor16"):
         options["joint"] = "single" if joint == "1" else joint
     if down in DOWN_LAYOUTS:
         options["down"] = down
@@ -60,7 +60,7 @@ def requested_prefill():
 def joint_request(options):
     """Check a diagnostic request before loading the checkpoint."""
     if "joint" not in options or os.environ.get("LUMINE_PACKED_PREFILL") != "1":
-        raise ValueError("Joint verification needs LUMINE_PACKED_PREFILL=1 and LUMINE_GDN_JOINT=1, pair or shared")
+        raise ValueError("Joint verification needs LUMINE_PACKED_PREFILL=1 and a valid LUMINE_GDN_JOINT mode")
     if os.environ.get("LUMINE_SPLIT_Z") or options["inline_v"] or "right_v" in options:
         raise ValueError("Unset LUMINE_SPLIT_Z and the inline V settings for joint verification")
     return options["joint"]

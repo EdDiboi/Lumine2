@@ -87,7 +87,8 @@ class JointRecurrenceTests(unittest.TestCase):
     def test_canonical_qkv_and_cache(self):
         for n in (895, 896):
             for full, side in (("", "original"), ("1", "depth")):
-                for mode, label in (("1", "single"), ("pair", "pair"), ("shared", "shared")):
+                for mode, label in (("1", "single"), ("pair", "pair"), ("shared", "shared"),
+                                    ("span16", "span16"), ("packed16", "packed16"), ("xor16", "xor16")):
                     with self.subTest(rows=n, full=full, mode=mode):
                         calls, (y, state, z, history) = _run(n, setting=None, full=full, joint=mode)
                         front, qk, body = calls
@@ -102,7 +103,8 @@ class JointRecurrenceTests(unittest.TestCase):
                         self.assertEqual(qk.grid, (114688, 1, 1))
                         self.assertEqual(qk.output_shapes, [(1, n, 16, 128)] * 2)
                         self.assertIs(qk.inputs[1], raw)
-                        self.assertEqual(body.name, f"prefill_full_heads_{side}_{label}")
+                        prefix = "prefill_window" if label.endswith("16") else "prefill_full_heads"
+                        self.assertEqual(body.name, f"{prefix}_{side}_{label}")
                         self.assertEqual(body.grid, (75264, 1, 1))
                         self.assertEqual(body.threadgroup, (128 if mode == "1" else 256, 1, 1))
                         self.assertEqual(body.inputs[2:9],
@@ -116,6 +118,29 @@ class JointRecurrenceTests(unittest.TestCase):
                         self.assertEqual(z.shape, (1, n, 32, 128))
                         self.assertIs(history, body.outputs[4])
 
+    def test_joint_query_windows(self):
+        for mode in ("pair", "shared", "span16", "packed16", "xor16"):
+            with self.subTest(mode=mode):
+                calls, _ = _run(895, setting=None, joint=mode)
+                source = calls[-1].spec["source"]
+                if mode == "pair":
+                    self.assertNotIn("threadgroup_barrier(", source)
+                    continue
+                self.assertEqual(source.count("threadgroup_barrier("), 2)
+                self.assertIn("T - 1u", source)
+                if mode != "shared":
+                    self.assertIn("const uint tid = sg * 32u + lane;", source)
+                if mode in ("shared", "span16"):
+                    count = 256 if mode == "shared" else 512
+                    for name in ("query", "key"):
+                        self.assertIn(f"shared_{name}[{count}]", source)
+                    self.assertNotIn("packed_qk", source)
+                else:
+                    self.assertIn("threadgroup uint4 packed_qk[512]", source)
+                    self.assertNotIn("shared_key", source)
+                    self.assertEqual("simd_shuffle_xor(own_pair" in source, mode == "xor16")
+                    self.assertEqual(source.count("simd_shuffle(own_pair"), 2 if mode == "packed16" else 0)
+
     def test_joint_falls_back_before_projection(self):
         cases = [{"wide": True}, {"training": True}, {"stale": True}, {"stale_z": True},
                  {"bias": "in_proj_qkv"}, {"bias": "in_proj_z"}, {"bias": "in_proj_a"},
@@ -126,9 +151,10 @@ class JointRecurrenceTests(unittest.TestCase):
                 with self.subTest(rows=n, options=options):
                     kwargs = {"setting": None, **options}
                     old, _ = _run(n, **kwargs)
-                    new, _ = _run(n, joint="shared", **kwargs)
-                    self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in old],
-                                     [(c.name, c.spec, c.template, c.grid) for c in new])
+                    for mode in ("shared", "span16", "packed16", "xor16"):
+                        new, _ = _run(n, joint=mode, **kwargs)
+                        self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in old],
+                                         [(c.name, c.spec, c.template, c.grid) for c in new], mode)
         self.assertEqual(len(_run(896, setting=None, joint="unknown")[0]), 5)
 
 

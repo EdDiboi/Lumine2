@@ -1253,7 +1253,9 @@ def _finish_recurrence(mode):
     )
 
 
-_JOINT = {"1": "single", "pair": "pair", "shared": "shared"}.get(getenv("LUMINE_GDN_JOINT"))
+_JOINT_MODES = {"1": "single", "pair": "pair", "shared": "shared",
+                "span16": "span16", "packed16": "packed16", "xor16": "xor16"}
+_JOINT = _JOINT_MODES.get(getenv("LUMINE_GDN_JOINT"))
 
 
 _shared_slots = """
@@ -1272,8 +1274,60 @@ _shared_load = """
         }
 """
 
+# Address a window by SIMD group and lane to keep each word paired
+# with its reader even if thread positions are assigned differently.
+# Each SIMD group reads 32 four-element words per row. The paired heads
+# consume the same data. Clamp the last load when row 895 is padding.
+_packed_slots = """
+    threadgroup uint4 packed_qk[512];
+"""
 
-def _joint_body(shared):
+
+def _window_load(mode):
+    word = "(ch * 2u + ((lane >> 2) & 1u))" if mode == "xor16" else "lane"
+    if mode == "span16":
+        write = """                shared_key[dst] = ((const device bfloat4*)k)[src];
+                shared_query[dst] = ((const device bfloat4*)q)[src];"""
+    else:
+        write = """                const uint2 key_word = as_type<uint2>(((const device bfloat4*)k)[src]);
+                const uint2 query_word = as_type<uint2>(((const device bfloat4*)q)[src]);
+                packed_qk[dst] = uint4(key_word, query_word);"""
+    return f"""
+        if ((t & 15u) == 0u) {{
+            if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint tid = sg * 32u + lane;
+            #pragma clang loop unroll(full)
+            for (uint copy = 0; copy < 2; ++copy) {{
+                const uint dst = tid + 256u*copy;
+                const uint at = min(t + (dst >> 5), T - 1u);
+                const uint src = at * 512u + (h >> 1) * 32u + {word};
+{write}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+"""
+
+
+def _packed_read(mode):
+    # Flipping lane bit two leaves the channel unchanged. The pair
+    # loads opposite words, then restores the same order in both lanes.
+    if mode == "xor16":
+        gather = """        const uint4 peer_pair = simd_shuffle_xor(own_pair, ushort(4));
+        const uint4 first_pair = (lane & 4u) ? peer_pair : own_pair;
+        const uint4 last_pair = (lane & 4u) ? own_pair : peer_pair;"""
+    else:
+        gather = """        const uint4 first_pair = simd_shuffle(own_pair, ushort(ch * 2u));
+        const uint4 last_pair = simd_shuffle(own_pair, ushort(ch * 2u + 1u));"""
+    return f"""        bfloat4 kk[2], qq[2];
+        const uint4 own_pair = packed_qk[(t & 15u) * 32u + lane];
+{gather}
+        kk[0] = as_type<bfloat4>(uint2(first_pair.xy));
+        kk[1] = as_type<bfloat4>(uint2(last_pair.xy));
+        qq[0] = as_type<bfloat4>(uint2(first_pair.zw));
+        qq[1] = as_type<bfloat4>(uint2(last_pair.zw));"""
+
+
+def _joint_body(mode):
     """Read canonical QKV. Keep both recurrent outputs in their existing layout."""
     # The full projection has all V channels after the 2,048 Q and 2,048 K channels.
     code = (_quartet_body(True)
@@ -1284,36 +1338,49 @@ def _joint_body(shared):
     # The state is complete here. Each lane writes its own rows directly.
     prefix, store = code.split("#ifdef STORE_CACHE")
     code = prefix + store.split("#else\n")[1].replace("#endif\n", "")
-    if shared:
-        code = (code.replace("        if ((t & 3u) == 0u)", _shared_load + "        if ((t & 3u) == 0u)")
-                .replace("uint off = t * (8 * heads) + key;", "uint off = (t & 7u) * 16u + ch;")
-                .replace("(const device bfloat4*)k + 2 * off", "shared_key + 2 * off")
-                .replace("(const device bfloat4*)q + 2 * off", "shared_query + 2 * off"))
-    return code
+    if mode in ("single", "pair"):
+        return code
+    load = _shared_load if mode == "shared" else _window_load(mode)
+    group = "        if ((t & 3u) == 0u)"
+    code = code.replace(group, load + group)
+    offset = "uint off = t * (8 * heads) + key;"
+    if mode in ("packed16", "xor16"):
+        read = ("        auto kk = (const device bfloat4*)k + 2 * off;\n"
+                "        auto qq = (const device bfloat4*)q + 2 * off;")
+        return code.replace(f"        {offset}\n", "").replace(read, _packed_read(mode))
+    mask = 7 if mode == "shared" else 15
+    return (code.replace(offset, f"uint off = (t & {mask}u) * 16u + ch;")
+            .replace("(const device bfloat4*)k + 2 * off", "shared_key + 2 * off")
+            .replace("(const device bfloat4*)q + 2 * off", "shared_query + 2 * off"))
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=12)
 def _joint_z_kernel(mode, depth):
     """Update all 32 heads, save three full history rows and project Z."""
     from sash.apple_affine import _header
 
-    if mode not in ("single", "pair", "shared"):
+    if mode not in _JOINT_MODES.values():
         raise ValueError("Invalid joint recurrence schedule")
     # A pair of consecutive value heads uses the same Q and K. Assign four
     # SIMD groups per head to each block, with eight groups for a pair.
     simds = 4 if mode == "single" else 8
     head = "gid >> 2" if simds == 4 else "((gid >> 2) << 1) + (sg >> 2)"
-    shared = mode == "shared"
+    window = mode in ("span16", "packed16", "xor16")
+    name = "prefill_window" if window else "prefill_full_heads"
     side = "depth" if depth else "original"
     start = _z_coordinates.lstrip("\n") + """
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint T = q_shape[1];
 """
-    if shared:
+    if mode == "shared":
         start += _shared_slots
+    elif mode == "span16":
+        start += _shared_slots.replace("[256]", "[512]")
+    elif window:
+        start += _packed_slots
     return mx.fast.metal_kernel(
-        name=f"prefill_full_heads_{side}_{mode}",
+        name=f"{name}_{side}_{mode}",
         input_names=["x", "w", "q", "k", "vprev", "vweight", "vlut", "g", "beta", "initial", "raw"],
         output_names=["y0", "y1", "final", "z", "history"], header=_header,
         source=start + f"""
@@ -1324,7 +1391,7 @@ def _joint_z_kernel(mode, depth):
     if (gid < nrec) {{
         uint h = {head};
         uint group = (gid & 3u) * 4u + (sg & 3u);
-    """ + _joint_body(shared) + f"""
+    """ + _joint_body(mode) + f"""
         return;
     }}
     if (gid < nrec + copies) {{
