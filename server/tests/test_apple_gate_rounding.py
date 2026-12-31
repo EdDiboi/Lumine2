@@ -108,6 +108,12 @@ class DenseGateRoundingTests(unittest.TestCase):
     def test_strided_weights_and_wide_fallback(self):
         self._check_layout("strided")
 
+    def test_adjacent_columns_and_wide_fallback(self):
+        self._check_layout("paired")
+
+    def test_adjacent_panels_and_wide_fallback(self):
+        self._check_layout("square")
+
     def _check_layout(self, setting):
         import mlx.core as mx
         import mlx.nn as nn
@@ -163,9 +169,11 @@ class DenseGateRoundingTests(unittest.TestCase):
                         selected = None if wide else setting
                         rectangular = selected == "rectangular"
                         name = {None: "_gate_pipeline", "rectangular": "_rect_gate",
-                                "depth32": "_depth_gate", "strided": "_strided_gate"}[selected]
+                                "depth32": "_depth_gate", "strided": "_strided_gate",
+                                "paired": "_depth_gate", "square": "_depth_gate"}[selected]
                         groups = 56 * 128 if rectangular else 14 * 768
-                        self.assertEqual(launches, [(name, (groups * 32, 1, 1), (threads, 1, 1))])
+                        gate_threads = 128 if selected == "square" else threads
+                        self.assertEqual(launches, [(name, (groups * 32, 1, 1), (gate_threads, 1, 1))])
                         self.assertEqual(down.call_args.args[3], threads)
                         self.assertEqual(result.shape, (14, 768, 4, 32, 8))
                         self.assertEqual(result.dtype, mx.bfloat16)

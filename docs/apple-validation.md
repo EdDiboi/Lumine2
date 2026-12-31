@@ -56,9 +56,11 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `strided` | Process 48 rows per tile, process 64 rows with 32 depth terms per step, or read both weight matrices through strided views in 32-row tiles. All three keep the packed activations and use the original gate for wide threadgroups. |
+| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `strided`, `paired`, `square` | Use 48-row tiles, 64-row tiles with 32 depth terms per step, or 32-row tiles with strided weights. The last two settings change which 64-row tiles run together. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared` | Divide the recurrent Z projection into two halves. Read the weights directly or share each pair of tiles across four SIMD groups. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
+
+For the 895- and 896-row schedules, compare `paired` and `square` with `depth32` using the same inputs. Each SIMD group still computes 64 rows by 16 gate and up channels. `paired` groups two neighboring channel blocks on one panel with 64 threads. `square` groups two channel blocks on two adjacent panels with 128 threads. Only the gate uses this larger threadgroup. Check the packed BF16 outputs and full replay before choosing a layout.
 
 For example, start a comparison with all three changes enabled.
 

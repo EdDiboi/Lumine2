@@ -296,6 +296,7 @@ struct GateSlice {
 # These optional M5 layouts keep the packed output consumed by the down projection.
 # Read the setting once, before compiling any prefill graphs.
 _prefill_gate = getenv("LUMINE_PREFILL_GATE")
+_depth_layouts = {"depth32": (1, 1), "paired": (1, 2), "square": (2, 2)}
 
 # One SIMD group computes 32 tokens by 32 channels. Read the original
 # gate and up matrices in place and share the packed activation between them.
@@ -363,7 +364,12 @@ _depth_gate = mx.fast.metal_kernel(
     source=_layout + """
     constexpr uint TM = 4, packed_tm = 4, subtiles = 1, pairs = 1;
     uint idx = thread_position_in_grid.x / 32;
-    uint tile = idx % 14, col = idx / 14;
+    // Group adjacent 64-row panels and 16-channel blocks without changing
+    // the packed output addresses or the order of its 4096 terms.
+    constexpr uint row_blocks = 14 / BLOCK_ROWS;
+    uint block = idx / (BLOCK_ROWS * BLOCK_COLS);
+    uint tile = block % row_blocks * BLOCK_ROWS + idx % BLOCK_ROWS;
+    uint col = block / row_blocks * BLOCK_COLS + idx / BLOCK_ROWS % BLOCK_COLS;
     auto a = (const device BF*)x + tile*1024*32 + lane;
     uint offset = (col*16 + r)*4096 + c;
     auto left = gate + offset;
@@ -924,8 +930,11 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         template.append(("TILES", tiles))
     groups = tiles * 768
     if rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14:
-        if _prefill_gate == "depth32":
-            gate, template = _depth_gate, []
+        if _prefill_gate in _depth_layouts:
+            height, width = _depth_layouts[_prefill_gate]
+            gate = _depth_gate
+            template = [("BLOCK_ROWS", height), ("BLOCK_COLS", width)]
+            gate_threads = max(64, 32 * height * width)
         elif _prefill_gate == "strided":
             gate, template = _strided_gate, []
         elif _prefill_gate == "rectangular":

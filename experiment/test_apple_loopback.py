@@ -11,7 +11,8 @@ from experiment.benchmark_apple_loopback import check, gpu_interval, gpu_sample,
 class PrefillOptionTests(unittest.TestCase):
     def test_requested_schedules(self):
         for gate, split, label in (("rectangular", "1", "direct"), ("depth32", "shared", "shared"),
-                                   ("strided", "1", "direct")):
+                                   ("strided", "1", "direct"), ("paired", "1", "direct"),
+                                   ("square", "shared", "shared")):
             with self.subTest(gate=gate, split=split), patch.dict(
                     os.environ, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
                 self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True,
