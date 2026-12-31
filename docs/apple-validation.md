@@ -105,9 +105,20 @@ LUMINE_MODEL_PATH="$HOME/models/Lumine2" bash deploy/macos/start-local.sh
 
 At 895 and 896 rows, `compact` avoids storing a second, unnormalized copy of the query in seven attention layers. At 896 rows this removes 49 MiB of writes across the seven layers. The final layer keeps the query separate from the cache update. Longer panels use the existing projection. To measure the effect, compare `1` with `compact` on identical frames and check both caches and scores before comparing times.
 
+The optional `LUMINE_PREFILL_OUTPUT` setting controls the 4,096 by 4,096 attention and recurrent output projections. It works independently of the gate setting. Use the same checkpoint and input recording for every run. Leave it unset for the original projection.
+
+| Setting | How the projection uses 14 full panels |
+|---|---|
+| `fixed` | Keeps the original product and fixes the row divisor at 14 |
+| `depth32` | Accumulates 32 terms at a time and reuses weights across two 32-row products |
+| `depth32_rolling` | Also starts reading the next upper activation before finishing the current lower product |
+| `rolling_square` | Runs the rolling product on a two-by-two group of neighboring tiles with 128 threads |
+
+These settings apply to the 64-thread input path at 895 and 896 rows. Wide panels, other lengths, queries, feed-forward down projections and unrecognized settings keep the original path. The last 895-row tile has one padded row. Only the first 895 rows reach the output. The projection reads the row count from the source shape, so a two-dimensional shape proxy and split recurrent inputs use the same indexing.
+
 The HTTP replay report records the recognized settings in `requested_prefill`. This field describes the request. An unsupported input or a missing cache can still select the original kernel. Check `runtime.packed_prefill` for cache availability.
 
-For a diagnostic replay, add `--trace-prefill` to the loopback command. Each turn lists the synchronous language calls under `prefill_calls`. Each entry gives the number of rows, MLP gate and threadgroup size, split-Z front and split-Z tail. For example, `rolling_square/128` identifies a 128-thread rolling square. A `pipeline/256` entry instead identifies the wide fallback. A `k32` tail can appear when the requested inline value convolution is ineligible. Empty counts mean the corresponding graph calls were absent.
+For a diagnostic replay, add `--trace-prefill` to the loopback command. Each turn lists the synchronous language calls under `prefill_calls`. Each entry gives the number of rows, gate and output projection choices with their threadgroup sizes, split-Z front and split-Z tail. The output count excludes queries and down projections. For example, `rolling_square/128` identifies a 128-thread rolling square. A `pipeline/256` entry instead identifies the wide fallback. A `k32` tail can appear when the requested inline value convolution is ineligible. Empty counts mean the corresponding graph calls were absent.
 
 These counts cover successful lazy graph construction. They can include work skipped during evaluation, such as the last feed-forward layer. They exclude background preparation. The wrappers affect timing, so use a separate run without tracing to measure latency. The comparison script rejects traced reports. You can still use `--reference` on the diagnostic run to check output agreement.
 

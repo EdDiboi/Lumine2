@@ -111,13 +111,15 @@ _multiply = """
 
 # The native dense down projection uses three separate FP32 sums of 4096
 # products, even when all rows fit in one prefill chunk. Preserve that order.
-_project = _layout + """
+_project_panel = _layout + """
 #ifdef JOINT_QUERY
     uint idx = query_index * groups + simdgroup_index_in_threadgroup;
 #else
     uint idx = thread_position_in_grid.x / 32;
 #endif
-""" + _panel + """
+""" + _panel
+
+_project_product = """
     constexpr uint part = 4096;
     Acc total[TM][2*pairs] = {};
     #pragma clang loop unroll(full)
@@ -133,6 +135,8 @@ _project = _layout + """
         }
     }
 """
+
+_project = _project_panel + _project_product
 
 # Preserve both 2048-product FP32 sums used by native 4096 x 1024 projections.
 # Each SIMD group produces matched key and value channels for a row tile.
@@ -300,7 +304,7 @@ _depth_layouts = {
     "depth32": (1, 1), "paired": (1, 2), "square": (2, 2),
     "depth32_rolling": (1, 1), "rolling_square": (2, 2),
 }
-_depth_panel = _layout + """
+_depth_tiles = _layout + """
     constexpr uint TM = 4, packed_tm = 4, subtiles = 1, pairs = 1;
     uint idx = thread_position_in_grid.x / 32;
     // Group adjacent 64-row panels and 16-channel blocks without changing
@@ -309,7 +313,9 @@ _depth_panel = _layout + """
     uint block = idx / (BLOCK_ROWS * BLOCK_COLS);
     uint tile = block % row_blocks * BLOCK_ROWS + idx % BLOCK_ROWS;
     uint col = block / row_blocks * BLOCK_COLS + idx / BLOCK_ROWS % BLOCK_COLS;
-    auto a = (const device BF*)x + tile*1024*32 + lane;
+    auto a = (const device BF*)x + tile*1024*32 + lane;"""
+
+_depth_panel = _depth_tiles + """
     uint offset = (col*16 + r)*4096 + c;
     auto left = gate + offset;
     auto right = up + offset;
@@ -317,10 +323,7 @@ _depth_panel = _layout + """
 
 # Reuse each K32 weight tile across two 32-row products. Start reading
 # the next activation tile between the two products.
-_rolling_depth32 = mx.fast.metal_kernel(
-    name="prefill_refill_depth32",
-    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
-    source=_depth_panel + """
+_rolling_product = """
     Acc total[TM][2] = {};
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
@@ -413,7 +416,12 @@ _rolling_depth32 = mx.fast.metal_kernel(
             }
         }
     }
-    """ + _gate_store,
+    """
+
+_rolling_depth32 = mx.fast.metal_kernel(
+    name="prefill_refill_depth32",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_depth_panel + _rolling_product + _gate_store,
 )
 
 
@@ -564,10 +572,7 @@ _strided_gate = mx.fast.metal_kernel(
 )
 
 # Reuse each pair of weight fragments across two 32-row products.
-_depth_gate = mx.fast.metal_kernel(
-    name="prefill_gate_depth32",
-    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
-    source=_depth_panel + """
+_depth_product = """
     Acc total[TM][2];
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
@@ -638,7 +643,12 @@ _depth_gate = mx.fast.metal_kernel(
             }
         }
     }
-    """ + _gate_store,
+    """
+
+_depth_gate = mx.fast.metal_kernel(
+    name="prefill_gate_depth32",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_depth_panel + _depth_product + _gate_store,
 )
 
 
@@ -750,7 +760,7 @@ inline void rect_gate(const device BF* x, const device bfloat* g, const device b
 
 # Only the MLP down projection adds a residual here. Attention already
 # combines its residual with the next RMSNorm, so it just writes BF16.
-_linear_source = """
+_linear_prefix = """
 #ifdef GDN_QKV
     constexpr uint pairs = TM == 2 ? 2 : 1, channels = 32 * pairs, ncol = N / channels;
 #else
@@ -758,7 +768,9 @@ _linear_source = """
 #endif
     auto left_base = w;
     auto right_base = w + 16*K;
-    """ + _project + """
+    """
+
+_linear_store = """
     #pragma clang loop unroll(full)
     for (uint m = 0; m < TM; ++m) {
         #pragma clang loop unroll(full)
@@ -778,11 +790,48 @@ _linear_source = """
     }
     """
 
+_linear_source = _linear_prefix + _project + _linear_store
+
 _linear = mx.fast.metal_kernel(
     name="prefill_panel_dense_linear",
     input_names=["x", "w", "src"], output_names=["y"], header=_header,
     source=_linear_source,
 )
+
+
+# The 4096-channel output projection consumes the same packed input as
+# gate and up. Its two 16-channel halves are adjacent in a single matrix.
+# The original product adds the per-lane offsets inside its K loop. The
+# two depth-32 products expect them at the base of both weight pointers.
+_output_tile = _depth_tiles + """
+    constexpr uint K = 4096, N = 4096, channels = 32;
+"""
+_output_fixed = mx.fast.metal_kernel(
+    name="prefill_fixed_output",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_output_tile + """
+    auto left = w + col*channels*K;
+    auto right = left + 16*K;
+    """ + _project_product + _linear_store,
+)
+
+_output_weights = _output_tile + """
+    auto left = w + (col*channels + r)*K + c;
+    auto right = left + 16*K;
+"""
+_output_depth32 = mx.fast.metal_kernel(
+    name="prefill_depth32_output",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_output_weights + _depth_product + _linear_store,
+)
+_output_rolling = mx.fast.metal_kernel(
+    name="prefill_rolling_output",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_output_weights + _rolling_product + _linear_store,
+)
+
+_prefill_output = getenv("LUMINE_PREFILL_OUTPUT")
+_output_layouts = ("fixed", "depth32", "depth32_rolling", "rolling_square")
 
 
 # Append one SIMD group per 16 rows and 32 gate channels to QKV.
@@ -982,8 +1031,22 @@ def _pack_input(x, tiles, tm=4):
 def _linear_output(packed, weight, src, threads):
     width, k = weight.shape
     tiles, _, tm, _, _ = packed.shape
-    return _linear(
-        inputs=[packed, weight, src], template=[("K", k), ("N", width), ("TM", tm)],
+    kernel = _linear
+    template = [("K", k), ("N", width), ("TM", tm)]
+    if (_prefill_output in _output_layouts and k == width == 4096 and threads == 64
+            and src.shape[1] in (895, 896) and packed.shape == (14, 256, 4, 32, 8)
+            and packed.dtype == weight.dtype == mx.bfloat16 and not _wide_panels.get()):
+        if _prefill_output == "fixed":
+            kernel = _output_fixed
+        elif _prefill_output == "depth32":
+            kernel = _output_depth32
+        else:
+            kernel = _output_rolling
+        side = 2 if _prefill_output == "rolling_square" else 1
+        template = [("BLOCK_ROWS", side), ("BLOCK_COLS", side)]
+        threads = 128 if side == 2 else 64
+    return kernel(
+        inputs=[packed, weight, src], template=template,
         grid=(tiles * width, 1, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(1, src.shape[1], width)], output_dtypes=[mx.bfloat16],
     )[0]

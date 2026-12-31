@@ -195,3 +195,35 @@ class DenseGateRoundingTests(unittest.TestCase):
                             index = np.minimum(tile * 64 + np.arange(64), rows - 1)
                             expected = _expected(gate[index], x[index, 1], scale, words)
                             np.testing.assert_array_equal(output[tile], expected, err_msg=f"tile {tile}")
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires MLX")
+class OutputProjectionTests(unittest.TestCase):
+    def test_weight_lane_offsets_and_output_positions(self):
+        import mlx.core as mx
+
+        if (not mx.metal.is_available() or not mx.metal.is_nax_available()
+                or mx.device_info().get("architecture") != "applegpu_g17s"):
+            self.skipTest("requires the M5 matrix layout")
+        from sash import apple_dense as ops
+
+        # A distinct input channel supplies each output. Odd stride permutes
+        # all 4096 channels and crosses both halves of each weight tile.
+        col = np.arange(4096)
+        source = (193 * col + 125) % 4096
+        w = np.zeros((4096, 4096), np.uint16)
+        w[col, source] = 0x3F80
+        weight = mx.array(w).view(mx.bfloat16)
+        for rows in (895, 896):
+            row = np.arange(rows)[:, None]
+            x = (0x3A80 + (117 * row + 43 * col + row * col % 107) % 2048).astype(np.uint16)
+            x[(col // 2 + row // 7) % 2 == 1] |= 0x8000
+            expected = x[:, source]
+            packed = ops._pack_input(mx.array(x[None]).view(mx.bfloat16), 14)
+            proxy = mx.zeros((1, rows), dtype=mx.bfloat16)
+            for mode in (None, "fixed", "depth32", "depth32_rolling", "rolling_square"):
+                with self.subTest(rows=rows, mode=mode), patch.object(ops, "_prefill_output", mode):
+                    y = ops._linear_output(packed, weight, proxy, 64)
+                    self.assertEqual(y.shape, (1, rows, 4096))
+                    self.assertEqual(y.dtype, mx.bfloat16)
+                    np.testing.assert_array_equal(np.asarray(y[0].view(mx.uint16)), expected)

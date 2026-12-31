@@ -34,7 +34,9 @@ def requested_prefill():
                "rolling_square", "depth64_shared")
     split_modes = ("shared", "k32", "k32_front", "k32_both", "k32_right", "k32_quartet", "k32_quartet16")
     split_label = "direct" if split == "1" else split if split in split_modes else "default"
+    output = os.environ.get("LUMINE_PREFILL_OUTPUT")
     return dict(gate=gate if gate in layouts else "default",
+                output=output if output in ("fixed", "depth32", "depth32_rolling", "rolling_square") else "default",
                 split_z=split_label,
                 query_panels=query in ("1", "compact"), compact_gate=query == "compact",
                 inline_v=os.environ.get("LUMINE_GDN_RAW_V") == "1")
@@ -233,7 +235,8 @@ def trace_prefill(backend, dense, gdn):
         def call(*args, **kwargs):
             result = kernel(*args, **kwargs)
             key = label(kwargs)
-            counts[key] = counts.get(key, 0) + 1
+            if key is not None:
+                counts[key] = counts.get(key, 0) + 1
             return result
         return call
 
@@ -248,6 +251,12 @@ def trace_prefill(backend, dense, gdn):
                            "rolling": {(1, 1): "depth32_rolling", (2, 2): "rolling_square"}}[name][shape])
             return f"{layout}/{threads}"
         return label
+
+    def output(kwargs):
+        template = dict(kwargs["template"])
+        if template["K"] == template["N"] == 4096:
+            return f"normal/{kwargs['threadgroup'][0]}"
+        return None
 
     def factory(build, counts, name):
         def create(*args, **kwargs):
@@ -266,7 +275,7 @@ def trace_prefill(backend, dense, gdn):
             args = ids, embeddings, positions, cache, start, stop, need_hidden, image
             if self.prefill_calls is None:
                 return super()._prefill_chunks(*args)
-            gates, fronts, tails = {}, {}, {}
+            gates, fronts, tails, outputs = {}, {}, {}, {}
             # The service serializes model work on a dedicated thread. Restore
             # the original callables before decoding or background preparation.
             with ExitStack() as stack:
@@ -276,6 +285,10 @@ def trace_prefill(backend, dense, gdn):
                                    ("_rect_gate", "rectangular")):
                     wrapped = counted(getattr(dense, attr), gates, gate(name))
                     stack.enter_context(patch.object(dense, attr, wrapped))
+                for attr, label in (("_linear", output), ("_output_fixed", gate("fixed")),
+                                    ("_output_depth32", gate("depth32")), ("_output_rolling", gate("rolling"))):
+                    wrapped = counted(getattr(dense, attr), outputs, label)
+                    stack.enter_context(patch.object(dense, attr, wrapped))
                 for attr, counts, name in (
                     ("_coupled_projection", fronts, front),
                     ("_coupled_projection_k32", fronts, lambda *, raw_v=False: "k32_raw_v" if raw_v else "k32"),
@@ -284,7 +297,8 @@ def trace_prefill(backend, dense, gdn):
                     wrapped = factory(getattr(gdn, attr), counts, name)
                     stack.enter_context(patch.object(gdn, attr, wrapped))
                 result = super()._prefill_chunks(*args)
-            self.prefill_calls.append(dict(rows=stop - start, gate=gates, split_front=fronts, split_tail=tails))
+            self.prefill_calls.append(dict(rows=stop - start, gate=gates, output=outputs,
+                                           split_front=fronts, split_tail=tails))
             return result
 
     return TracedBackend

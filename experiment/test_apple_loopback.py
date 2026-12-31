@@ -25,7 +25,7 @@ class PrefillOptionTests(unittest.TestCase):
                                    ("rolling_square", "k32_quartet16", "k32_quartet16")):
             with self.subTest(gate=gate, split=split), patch.dict(
                     os.environ, clear=True, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
-                self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True,
+                self.assertEqual(requested_prefill(), dict(gate=gate, output="default", split_z=label, query_panels=True,
                                                           compact_gate=False, inline_v=False))
 
     def test_inline_v_request_with_split_z(self):
@@ -35,9 +35,17 @@ class PrefillOptionTests(unittest.TestCase):
                 self.assertTrue(options["inline_v"])
                 self.assertEqual(options["split_z"], mode)
 
+    def test_output_setting_is_independent_of_gate(self):
+        for value in ("fixed", "depth32", "depth32_rolling", "rolling_square", "unknown"):
+            with self.subTest(value=value), patch.dict(os.environ, clear=True, LUMINE_PREFILL_OUTPUT=value):
+                options = requested_prefill()
+                self.assertEqual(options["gate"], "default")
+                self.assertEqual(options["output"], value if value != "unknown" else "default")
+
     def test_compact_gate_requests_joint_projection(self):
         with patch.dict(os.environ, LUMINE_QUERY_PANELS="compact", clear=True):
-            self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=True,
+            self.assertEqual(requested_prefill(), dict(gate="default", output="default", split_z="default",
+                                                      query_panels=True,
                                                       compact_gate=True, inline_v=False))
 
     def test_unknown_values_are_omitted(self):
@@ -46,7 +54,8 @@ class PrefillOptionTests(unittest.TestCase):
                 if value is not None:
                     for key in ("LUMINE_PREFILL_GATE", "LUMINE_SPLIT_Z", "LUMINE_QUERY_PANELS", "LUMINE_GDN_RAW_V"):
                         os.environ[key] = value
-                self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=False,
+                self.assertEqual(requested_prefill(), dict(gate="default", output="default", split_z="default",
+                                                          query_panels=False,
                                                           compact_gate=False, inline_v=False))
 
 
@@ -60,7 +69,8 @@ class PrefillTraceTests(unittest.TestCase):
 
         self.dense = SimpleNamespace(_gate=kernel, _gate_pipeline=kernel, _depth_gate=kernel,
                                      _rolling_depth32=kernel, _shared_depth64=kernel,
-                                     _strided_gate=kernel, _rect_gate=kernel)
+                                     _strided_gate=kernel, _rect_gate=kernel, _linear=kernel,
+                                     _output_fixed=kernel, _output_depth32=kernel, _output_rolling=kernel)
         self.gdn = SimpleNamespace(_coupled_projection=build, _coupled_projection_k32=build,
                                    _finish_recurrence=build)
         self.original = vars(self.dense).copy(), vars(self.gdn).copy()
@@ -82,6 +92,10 @@ class PrefillTraceTests(unittest.TestCase):
                 self.dense._rolling_depth32(template=[("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
                                             threadgroup=(128, 1, 1))
             self.dense._gate_pipeline(template=[], threadgroup=(256, 1, 1))
+            self.dense._output_rolling(template=[("BLOCK_ROWS", 1), ("BLOCK_COLS", 1)],
+                                       threadgroup=(64, 1, 1))
+            for k, n in ((4096, 4096), (12288, 4096), (4096, 8192)):
+                self.dense._linear(template=[("K", k), ("N", n)], threadgroup=(256, 1, 1))
             self.gdn._coupled_projection(False, raw_v=True)(inputs=[])
             self.gdn._coupled_projection_k32()(inputs=[])
             self.gdn._finish_recurrence("1")(inputs=[])
@@ -96,10 +110,11 @@ class PrefillTraceTests(unittest.TestCase):
         self.assertEqual(result["threadgroup"], (64, 1, 1))
         self.assertEqual(self.backend.prefill_calls, [
             dict(rows=895, gate={"rolling_square/128": 2, "pipeline/256": 1, "paired/64": 1},
+                 output={"depth32_rolling/64": 1, "normal/256": 1},
                  split_front={"direct_raw_v": 1, "k32": 1}, split_tail={"direct": 1, "k32_quartet16": 1})])
         self.work = lambda *args: None
         self.backend._prefill_chunks(*self.args)
-        self.assertEqual(self.backend.prefill_calls[1], dict(rows=895, gate={}, split_front={}, split_tail={}))
+        self.assertEqual(self.backend.prefill_calls[1], dict(rows=895, gate={}, output={}, split_front={}, split_tail={}))
 
     def test_no_wrappers_outside_generation(self):
         def run(*args):

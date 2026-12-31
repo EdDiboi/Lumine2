@@ -113,3 +113,64 @@ class GateDispatchTests(unittest.TestCase):
                 mlp.gate_proj["bias"] = object()
                 self.assertIsNone(ops.dense_mlp(mlp, x, lut, x))
             self.assertEqual(calls, [])
+
+
+class OutputDispatchTests(unittest.TestCase):
+    def test_full_output_tiles(self):
+        kernels = {"fixed": "prefill_fixed_output", "depth32": "prefill_depth32_output",
+                   "depth32_rolling": "prefill_rolling_output", "rolling_square": "prefill_rolling_output"}
+        for setting in ("", "unknown", *kernels):
+            with patch.dict(os.environ, LUMINE_PREFILL_OUTPUT=setting):
+                ops, _, calls = _load("depth32")
+            bf = ops.mx.bfloat16
+            weight = SimpleNamespace(shape=(4096, 4096), dtype=bf)
+            packed = SimpleNamespace(shape=(14, 256, 4, 32, 8), dtype=bf)
+            for rows in (895, 896):
+                for channels in ((), (4096,), (16, 128)):
+                    src = SimpleNamespace(shape=(1, rows, *channels))
+                    for wide in (False, True):
+                        schedule = ops.PanelSchedule()
+                        schedule.wide = wide
+                        calls.clear()
+                        with self.subTest(setting=setting, rows=rows, channels=channels, wide=wide):
+                            with schedule.measure(rows):
+                                y = ops._linear_output(packed, weight, src, 64)
+                            (name, options), = calls
+                            selected = setting in kernels and not wide
+                            side = 2 if selected and setting == "rolling_square" else 1
+                            template = ([("BLOCK_ROWS", side), ("BLOCK_COLS", side)] if selected else
+                                        [("K", 4096), ("N", 4096), ("TM", 4)])
+                            self.assertEqual(name, kernels[setting] if selected else "prefill_panel_dense_linear")
+                            self.assertEqual(options["grid"], (57344, 1, 1))
+                            self.assertEqual(options["threadgroup"], (64 * side, 1, 1))
+                            self.assertEqual(options["template"], template)
+                            self.assertEqual(options["inputs"], [packed, weight, src])
+                            self.assertEqual(y.shape, (1, rows, 4096))
+                            self.assertIs(y.dtype, bf)
+
+    def test_partial_panels_and_other_products(self):
+        with patch.dict(os.environ, LUMINE_PREFILL_OUTPUT="rolling_square"):
+            ops, _, calls = _load(None)
+        bf = ops.mx.bfloat16
+
+        def check(rows=895, threads=64, shape=(14, 256, 4, 32, 8), width=4096, k=4096, dtype=bf, weight=bf):
+            x = SimpleNamespace(shape=shape, dtype=dtype)
+            w = SimpleNamespace(shape=(width, k), dtype=weight)
+            src = SimpleNamespace(shape=(1, rows, width))
+            calls.clear()
+            ops._linear_output(x, w, src, threads)
+            (name, options), = calls
+            self.assertEqual(name, "prefill_panel_dense_linear")
+            self.assertEqual(options["template"], [("K", k), ("N", width), ("TM", shape[2])])
+            self.assertEqual(options["threadgroup"], (threads, 1, 1))
+
+        check(894)
+        check(897, shape=(19, 256, 3, 32, 8))
+        check(1792, shape=(28, 256, 4, 32, 8))
+        check(threads=128)
+        check(threads=256)
+        check(k=12288, shape=(14, 768, 4, 32, 8))
+        check(width=8192)
+        check(shape=(14, 255, 4, 32, 8))
+        check(dtype=object())
+        check(weight=object())
