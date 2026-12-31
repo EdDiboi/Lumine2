@@ -7,11 +7,34 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from experiment.benchmark_apple_loopback import (
-    arguments, check, check_joint, gpu_interval, gpu_sample, joint_request, requested_prefill, summarize, trace_prefill,
+    arguments, check, check_joint, check_mlp, gpu_interval, gpu_sample, joint_request, mlp_request, requested_prefill,
+    summarize, trace_prefill,
 )
 
 
 class PrefillOptionTests(unittest.TestCase):
+    def test_paired_mlp_request_and_trace(self):
+        argv = ["loopback", "--model-path", ".", "--frames-dir", ".", "--output", "unused.json", "--require-mlp"]
+        for mode in ("transpose", "transpose_rolling"):
+            env = {"LUMINE_PREFILL_MLP": mode}
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv):
+                self.assertTrue(arguments().trace_prefill)
+                self.assertEqual(mlp_request(requested_prefill()), mode)
+            for other in ("LUMINE_PREFILL_GATE", "LUMINE_PREFILL_DOWN"):
+                with patch.dict(os.environ, {**env, other: "unknown"}, clear=True), self.assertRaises(ValueError):
+                    mlp_request(requested_prefill())
+            panel = dict(rows=895, gate={mode + "/128": 32}, down={"transpose/64": 32})
+            turns = [dict(index=0, prefill_calls=[dict(rows=1297), panel, dict(panel, rows=896)])]
+            self.assertEqual(check_mlp(turns, mode), 2)
+            for stage, key in (("gate", mode + "/128"), ("down", "transpose/64")):
+                for wrong in ({}, {key: 31}, {key: 32.0}, {"normal/64": 32}, {key: 32, "normal/64": 1}):
+                    with patch.dict(panel, {stage: wrong}), self.assertRaises(ValueError):
+                        check_mlp(turns, mode)
+            with self.assertRaises(ValueError):
+                check_mlp([dict(index=1, prefill_calls=[dict(rows=912)])], mode)
+        with patch.dict(os.environ, {"LUMINE_PREFILL_MLP": "other"}, clear=True), self.assertRaises(ValueError):
+            mlp_request(requested_prefill())
+
     def test_requested_schedules(self):
         for gate, split, label in (("rectangular", "1", "direct"), ("depth32", "shared", "shared"),
                                    ("strided", "1", "direct"), ("paired", "1", "direct"),
@@ -269,6 +292,32 @@ class PrefillTraceTests(unittest.TestCase):
                 backend._prefill_chunks(*self.args)
                 self.assertEqual(backend.prefill_calls[1]["right_v"], {})
                 self.assertIs(self.gdn._right_z_kernel, build)
+
+    def test_paired_trace_restores_both_projections_on_failure(self):
+        kernel = self.dense._gate
+        gates = {"transpose": kernel, "transpose_rolling": kernel}
+        for mode in gates.copy():
+            def run(*args):
+                self.dense._transpose_gates[mode](threadgroup=(128, 1, 1))
+                self.dense._transpose_down(threadgroup=(64, 1, 1))
+                if fail:
+                    raise RuntimeError("test interruption")
+
+            self.work = run
+            with patch.multiple(self.dense, create=True, _prefill_mlp=mode, _transpose_gates=gates,
+                                _transpose_down=kernel, _down_fixed=kernel, _down_rolling=kernel, _down_strip=kernel):
+                backend = trace_prefill(self.base, self.dense, self.gdn)()
+                backend.prefill_calls = []
+                fail = False
+                backend._prefill_chunks(*self.args)
+                self.assertEqual(backend.prefill_calls[0]["gate"], {mode + "/128": 1})
+                self.assertEqual(backend.prefill_calls[0]["down"], {"transpose/64": 1})
+                fail = True
+                with self.assertRaises(RuntimeError):
+                    backend._prefill_chunks(*self.args)
+                self.assertEqual(len(backend.prefill_calls), 1)
+                self.assertEqual(gates, {"transpose": kernel, "transpose_rolling": kernel})
+                self.assertIs(self.dense._transpose_down, kernel)
 
     def test_down_trace_distinguishes_selected_kernel_and_fallback(self):
         def run(*args):

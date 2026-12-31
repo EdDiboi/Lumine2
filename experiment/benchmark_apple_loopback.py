@@ -26,6 +26,7 @@ from xml.parsers.expat import ExpatError
 
 
 DOWN_LAYOUTS = ("fixed", "depth32_rolling", "strip1", "strip4", "strip8")
+MLP_LAYOUTS = ("transpose", "transpose_rolling")
 
 
 def requested_prefill():
@@ -54,6 +55,9 @@ def requested_prefill():
         options["joint"] = "single" if joint == "1" else joint
     if down in DOWN_LAYOUTS:
         options["down"] = down
+    mlp = os.environ.get("LUMINE_PREFILL_MLP")
+    if mlp in MLP_LAYOUTS:
+        options["mlp"] = mlp
     return options
 
 
@@ -84,6 +88,31 @@ def check_joint(turns, mode, full_k32):
     return panels
 
 
+def mlp_request(options):
+    if options.get("mlp") not in MLP_LAYOUTS:
+        raise ValueError("Set LUMINE_PREFILL_MLP to transpose or transpose_rolling")
+    if os.environ.get("LUMINE_PREFILL_GATE") or os.environ.get("LUMINE_PREFILL_DOWN"):
+        raise ValueError("Unset LUMINE_PREFILL_GATE and LUMINE_PREFILL_DOWN for paired MLP verification")
+    return options["mlp"]
+
+
+def check_mlp(turns, mode):
+    """Count graph construction on all 32 layers, including the lazy final output."""
+    panels = 0
+    for turn in turns:
+        for call in turn["prefill_calls"]:
+            if call["rows"] not in (895, 896):
+                continue
+            for stage, key in (("gate", f"{mode}/128"), ("down", "transpose/64")):
+                counts = call.get(stage, {})
+                if counts != {key: 32} or type(counts[key]) is not int:
+                    raise ValueError(f"Unexpected {stage} selection at frame {turn['index']} with {call['rows']} rows")
+            panels += 1
+    if not panels:
+        raise ValueError("Paired MLP verification needs an active panel of 895 or 896 rows")
+    return panels
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
@@ -99,15 +128,20 @@ def arguments():
                         help="Count projection and split-Z graph calls per prefill. Diagnostic runs affect timings.")
     parser.add_argument("--require-joint", action="store_true",
                         help="Enable tracing and require 23 joint calls on every full active panel")
+    parser.add_argument("--require-mlp", action="store_true",
+                        help="Enable tracing and require 32 matching gate and down calls per full active panel")
     parser.add_argument("--gpu-accounting", action="store_true",
                         help="Report GPU time for this process and other clients during the replay")
     parser.add_argument("--output", type=Path, required=True, help="New JSON report")
     parser.add_argument("--reference", type=Path, help="Check exact agreement with a previous run")
     args = parser.parse_args()
-    if args.require_joint:
+    if args.require_joint or args.require_mlp:
         args.trace_prefill = True
         try:
-            joint_request(requested_prefill())
+            if args.require_joint:
+                joint_request(requested_prefill())
+            if args.require_mlp:
+                mlp_request(requested_prefill())
         except ValueError as exc:
             parser.error(str(exc))
     if args.frames < 3 or args.offset < 0:
@@ -281,7 +315,8 @@ def summarize(turns):
 
 def trace_prefill(backend, dense, gdn):
     """Observe lazy projection calls only inside synchronous language prefill."""
-    trace_down = getattr(dense, "_prefill_down", None) in DOWN_LAYOUTS
+    trace_mlp = getattr(dense, "_prefill_mlp", None) in MLP_LAYOUTS
+    trace_down = trace_mlp or getattr(dense, "_prefill_down", None) in DOWN_LAYOUTS
     trace_full = getattr(gdn, "_FULL_K32", False)
     trace_right = getattr(gdn, "_RIGHT_V", None) is not None
     trace_joint = getattr(gdn, "_JOINT", None) is not None
@@ -352,6 +387,12 @@ def trace_prefill(backend, dense, gdn):
                     stack.enter_context(patch.object(dense, attr, wrapped))
                 if trace_down:
                     downs = {}
+                    if trace_mlp:
+                        wrapped = {name: counted(kernel, gates, gate(name))
+                                   for name, kernel in dense._transpose_gates.items()}
+                        stack.enter_context(patch.dict(dense._transpose_gates, wrapped))
+                        down = counted(dense._transpose_down, downs, gate("transpose"))
+                        stack.enter_context(patch.object(dense, "_transpose_down", down))
                     for attr, label in (("_linear", projection(12288)), ("_down_fixed", gate("fixed")),
                                         ("_down_rolling", gate("depth32_rolling")), ("_down_strip", gate("strip"))):
                         wrapped = counted(getattr(dense, attr), downs, label)
@@ -503,6 +544,8 @@ def replay(args):
         if runtime.get("packed_prefill") is not True:
             raise ValueError("Packed recurrent weights were unavailable during joint verification")
         summary["joint_panels"] = check_joint(turns, joint_request(requested), requested.get("full_k32", False))
+    if getattr(args, "require_mlp", False):
+        summary["mlp_panels"] = check_mlp(turns, mlp_request(requested))
     if getattr(args, "trace_prefill", False):
         summary["trace_prefill"] = True
     if getattr(args, "gpu_accounting", False):

@@ -337,17 +337,17 @@ _depth_panel = _depth_tiles + _gate_offset
 
 # Reuse each K32 weight tile across two 32-row products. Start reading
 # the next activation tile between the two products.
-_rolling_start = """
+_product_start = """
     Acc $dst[TM][2] = {};
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
-        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        32, 32, 32, $transpose_left, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<shape, metal::execution_simdgroup> op;
-    auto acts0 = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto acts1 = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto coeff = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    using L = metal::remove_addrspace_t<decltype(acts0)>;
-    using R = metal::remove_addrspace_t<decltype(coeff)>;
+    auto acts0 = op.get_${activation}_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto acts1 = op.get_${activation}_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto coeff = op.get_${coefficient}_input_cooperative_tensor<bfloat, bfloat, float>();
+    using L = metal::remove_addrspace_t<decltype($lhs)>;
+    using R = metal::remove_addrspace_t<decltype($rhs)>;
     auto out0 = op.get_destination_cooperative_tensor<L, R, float>();
     auto out1 = op.get_destination_cooperative_tensor<L, R, float>();
     #pragma clang loop unroll(full)
@@ -356,7 +356,8 @@ _rolling_start = """
         out1[i] = 0.0f;
     }
 
-    // Load the first 32 rows before entering the K loop.
+"""
+_rolling_start = """    // Load the first 32 rows before entering the K loop.
     BF head[4], tail[4];
     #pragma clang loop unroll(full)
     for (uint m = 0; m < 2; ++m) {
@@ -377,7 +378,7 @@ _dense_coefficients = """
                     bfloat4 word = *(const device bfloat4*)(w + h*8*$stride);
                     #pragma clang loop unroll(full)
                     for (uint j = 0; j < 4; ++j)
-                        coeff[d*16+n*8+h*4+j] = word[j];
+                        coeff[$coeff_index+h*4+j] = word[j];
                 }
             }
         }"""
@@ -404,9 +405,9 @@ _rolling_finish = """
         for (uint q = 0; q < 4; ++q) {
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 8; ++j)
-                acts0[8*q+j] = head[q][j];
+                acts0[$act_index+j] = head[q][j];
         }
-        op.run(acts0, coeff, out0);
+        op.run($top, out0);
 
         // Refill the top half while the bottom half still uses these weights.
         // Stop before fetching beyond the last 32 columns.
@@ -421,36 +422,80 @@ _rolling_finish = """
         for (uint q = 0; q < 4; ++q) {
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 8; ++j)
-                acts1[8*q+j] = tail[q][j];
+                acts1[$act_index+j] = tail[q][j];
         }
-        op.run(acts1, coeff, out1);
+        op.run($bottom, out1);
     }
     // Finish the bottom half with the final weights.
     #pragma clang loop unroll(full)
     for (uint q = 0; q < 4; ++q) {
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 8; ++j)
-            acts1[8*q+j] = tail[q][j];
+            acts1[$act_index+j] = tail[q][j];
     }
-    op.run(acts1, coeff, out1);
+    op.run($bottom, out1);"""
+_product_finish = """
     #pragma clang loop unroll(full)
     for (uint m = 0; m < 2; ++m) {
         #pragma clang loop unroll(full)
         for (uint n = 0; n < 2; ++n) {
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 8; ++j) {
-                $dst[m][n][j] = out0[m*16+n*8+j];
-                $dst[m+2][n][j] = out1[m*16+n*8+j];
+                $dst[m][n][j] = out0[$out_index+j];
+                $dst[m+2][n][j] = out1[$out_index+j];
             }
         }
     }
     """
 
-# Gate and attention use one 4096-term product. The down projection
-# repeats it with a longer weight stride and a fresh partial each time.
-_rolling_template = Template(_rolling_start + _dense_coefficients + _rolling_finish)
-_rolling_product = _rolling_template.substitute(dst="total", stride=4096)
-_packed_product = Template(_rolling_start + _packed_coefficients + _rolling_finish).substitute(dst="total")
+_transpose_start = """    #pragma clang loop unroll(disable)
+    for (uint step=0; step<128; ++step) {"""
+_transpose_finish = """
+
+        #pragma clang loop unroll(full)
+        for (uint m=0;m<2;++m) {
+            #pragma clang loop unroll(full)
+            for (uint d=0;d<2;++d) {
+                BF a0=a[(step*8+d*4+m)*32];
+                BF a1=a[(step*8+d*4+2+m)*32];
+                #pragma clang loop unroll(full)
+                for (uint j=0;j<8;++j) {
+                    acts0[d*16+m*8+j]=a0[j];
+                    acts1[d*16+m*8+j]=a1[j];
+                }
+            }
+        }
+        op.run(coeff, acts0, out0);
+        op.run(coeff, acts1, out1);
+    }"""
+
+
+def _product(mode):
+    """Keep the K32 products in order and select the orientation of each 16x16 fragment."""
+    if mode not in ("rolling", "packed", "transpose", "transpose_rolling", "down", "transpose_down"):
+        raise ValueError(f"Unknown K32 layout {mode}")
+    down = mode in ("down", "transpose_down")
+    weights = _packed_coefficients if mode == "packed" else _dense_coefficients
+    first, last = _rolling_start, _rolling_finish
+    if mode == "transpose":
+        first, last = _transpose_start, _transpose_finish
+    source = Template(_product_start + first + weights + last + _product_finish)
+    # W @ X.T exchanges the operand roles and the two fragment axes.
+    # Gate and up still occupy separate accumulators and use the same SiLU table.
+    if mode in ("transpose", "transpose_rolling"):
+        axes = dict(activation="right", coefficient="left", lhs="coeff", rhs="acts0",
+                    coeff_index="n*16+d*8", act_index="16*(q&1)+8*(q>>1)", out_index="n*16+m*8",
+                    top="coeff, acts0", bottom="coeff, acts1")
+    else:
+        axes = dict(activation="left", coefficient="right", lhs="acts0", rhs="coeff",
+                    coeff_index="d*16+n*8", act_index="8*q", out_index="m*16+n*8",
+                    top="acts0, coeff", bottom="acts1, coeff")
+    return source.substitute(dst="partial" if down else "total", stride="K" if down else 4096,
+                             transpose_left="true" if mode == "transpose_down" else "false", **axes)
+
+
+_rolling_product = _product("rolling")
+_packed_product = _product("packed")
 
 _rolling_depth32 = mx.fast.metal_kernel(
     name="prefill_refill_depth32",
@@ -942,14 +987,15 @@ _down_fixed = mx.fast.metal_kernel(
 """ + _project_product + _linear_store,
 )
 
-_down_sums = """
+_down_prefix = """
     Acc total[TM][2] = {};
     #pragma clang loop unroll(disable)
     for (uint base = 0; base < K; base += 4096) {
         auto a = (const device BF*)x + (tile*3072+(base/16)*4)*32 + lane;
         auto left = w + (col*32 + r)*K + c + base;
         auto right = left + 16*K;
-""" + _rolling_template.substitute(dst="partial", stride="K") + """
+"""
+_down_finish = """
         #pragma clang loop unroll(full)
         for (uint m = 0; m < TM; ++m)
             #pragma clang loop unroll(full)
@@ -958,6 +1004,7 @@ _down_sums = """
     }
 """ + _linear_store
 
+_down_sums = _down_prefix + _product("down") + _down_finish
 _down_rolling = mx.fast.metal_kernel(
     name="prefill_down_sums_loop",
     input_names=["x", "w", "src"], output_names=["y"], header=_header,
@@ -985,6 +1032,26 @@ _down_strip = mx.fast.metal_kernel(
 )
 
 _prefill_down = getenv("LUMINE_PREFILL_DOWN")
+_prefill_mlp = getenv("LUMINE_PREFILL_MLP")
+
+# The gate keeps each 16x16 product transposed in its existing tile slot.
+# Only this down projection can read it. Never expose the intermediate to
+# the generic linear output path, even if another layout was requested.
+_transpose_gates = {
+    mode: mx.fast.metal_kernel(
+        name=name, input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+        source=_depth_panel + _product(mode) + _gate_store,
+    )
+    for mode, name in (
+        ("transpose", "prefill_ordered_swap32"),
+        ("transpose_rolling", "prefill_ordered_swaphead"),
+    )
+}
+_transpose_down = mx.fast.metal_kernel(
+    name="prefill_ordered_directdown",
+    input_names=["x", "w", "src"], output_names=["y"], header=_header,
+    source=_down_panel + _down_prefix + _product("transpose_down") + _down_finish,
+)
 
 # The 4096-channel output projection consumes the same packed input as
 # gate and up. Its two 16-channel halves are adjacent in a single matrix.
@@ -1450,6 +1517,18 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         template.append(("TILES", tiles))
     groups = tiles * 768
     if rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14:
+        if (tm == 4 and down_threads == 64 and _prefill_mlp in _transpose_gates
+                and not _prefill_gate and not _prefill_down):
+            act = _transpose_gates[_prefill_mlp](
+                inputs=[packed, gate_weight, up_weight, lut], template=[("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
+                grid=(groups * 32, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
+            )[0]
+            return _transpose_down(
+                inputs=[act, mlp.down_proj.weight, residual], template=[],
+                grid=(tiles * 128 * 32, 1, 1), threadgroup=(64, 1, 1),
+                output_shapes=[x.shape], output_dtypes=[mx.bfloat16],
+            )[0]
         if _prefill_gate in _depth_layouts and tm == 4:
             height, width = _depth_layouts[_prefill_gate]
             gate = _rolling_depth32 if _prefill_gate in ("depth32_rolling", "rolling_square") else _depth_gate

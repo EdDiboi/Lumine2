@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 
-def _load(setting, *, down=None):
+def _load(setting, *, down=None, paired=None):
     calls = []
 
     def kernel(*, name, **spec):
@@ -31,6 +31,9 @@ def _load(setting, *, down=None):
     modules = {"mlx": ModuleType("mlx"), "mlx.core": mx, "mlx.nn": nn, "sash": ModuleType("sash")}
     src = Path(__file__).resolve().parents[1] / "sash"
     with patch.dict(sys.modules, modules), patch.dict(os.environ):
+        os.environ.pop("LUMINE_PREFILL_MLP", None)
+        if paired is not None:
+            os.environ["LUMINE_PREFILL_MLP"] = paired
         os.environ.pop("LUMINE_PREFILL_DOWN", None)
         if down is not None:
             os.environ["LUMINE_PREFILL_DOWN"] = down
@@ -45,6 +48,50 @@ def _load(setting, *, down=None):
 
 
 class GateDispatchTests(unittest.TestCase):
+    def test_transposed_tiles_stay_inside_the_pair(self):
+        for mode, label in (("transpose", "swap32"), ("transpose_rolling", "swaphead")):
+            for gate, down in ((None, None), ("dual32", None), (None, "fixed"), (None, "unknown")):
+                ops, mlp, calls = _load(gate, down=down, paired=mode)
+                bf = ops.mx.bfloat16
+                lut = SimpleNamespace(shape=(65536,), dtype=bf)
+                norm = SimpleNamespace(weight=SimpleNamespace(shape=(4096,), dtype=bf), eps=1e-6)
+                for rows in (894, 895, 896, 897, 1792):
+                    for wide in (False, True):
+                        x = SimpleNamespace(shape=(1, rows, 4096), dtype=bf, ndim=3)
+                        schedule = ops.PanelSchedule()
+                        schedule.wide = wide
+                        calls.clear()
+                        with self.subTest(mode=mode, gate=gate, down=down, rows=rows, wide=wide):
+                            with schedule.measure(rows):
+                                result = ops.dense_mlp(mlp, x, lut, x, norm=norm if rows % 2 else None)
+                            self.assertEqual(result.shape, x.shape)
+                            _, (left, a), (right, b) = calls
+                            if wide or rows not in (895, 896) or gate or down:
+                                self.assertFalse(left.startswith("prefill_ordered_"))
+                                self.assertFalse(right.startswith("prefill_ordered_"))
+                                if gate and not wide and rows in (895, 896):
+                                    self.assertEqual(left, "prefill_dual32_gate")
+                                if down == "fixed" and not wide and rows in (895, 896):
+                                    self.assertEqual(right, "prefill_down_sums_fixed")
+                                continue
+                            self.assertEqual(left, "prefill_ordered_" + label)
+                            self.assertEqual(right, "prefill_ordered_directdown")
+                            self.assertEqual(a["template"], [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)])
+                            self.assertEqual(b["template"], [])
+                            self.assertEqual(a["grid"], (344064, 1, 1))
+                            self.assertEqual(b["grid"], (57344, 1, 1))
+                            self.assertEqual(a["threadgroup"], (128, 1, 1))
+                            self.assertEqual(b["threadgroup"], (64, 1, 1))
+                            self.assertIs(a["inputs"][1], mlp.gate_proj.weight)
+                            self.assertIs(a["inputs"][2], mlp.up_proj.weight)
+                            self.assertIs(a["inputs"][3], lut)
+                            self.assertEqual(b["inputs"][0].shape, (14, 768, 4, 32, 8))
+                            self.assertIs(b["inputs"][1], mlp.down_proj.weight)
+                            if rows % 2:
+                                self.assertIsNot(b["inputs"][2], x)
+                            else:
+                                self.assertIs(b["inputs"][2], x)
+
     def test_schedule(self):
         for setting in (None, "0", "1", "depth32", "rectangular", "strided", "paired", "square",
                         "depth32_rolling", "rolling_square", "dual32", "depth64_shared", "unknown"):

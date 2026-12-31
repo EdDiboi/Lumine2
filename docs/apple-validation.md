@@ -56,6 +56,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 | Variable | Values | Effect |
 |---|---|---|
+| `LUMINE_PREFILL_MLP` | `transpose`, `transpose_rolling` | Select a gate and down pair with matching fragment order. Leave the separate gate and down variables unset. |
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `rolling_square`, `rolling_reverse`, `packed_square`, `packed_reverse`, `strided`, `paired`, `square`, `dual32`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right`, `k32_quartet`, `k32_quartet16` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_JOINT` | `1`, `pair`, `shared`, `span16`, `packed16`, `xor16`, `head`, `zip`, `decay` | Run both halves of recurrence in one dispatch with Z. Requires active 895- or 896-row packed panels with 64-thread QKV, fresh tiles and no split-Z or inline V overrides. |
@@ -153,6 +154,18 @@ To test a different order of threadgroups, set `LUMINE_PREFILL_DOWN` to `strip1`
 All down options require a narrow 64-thread panel at 895 or 896 rows, a 12,288-channel packed input and a 4,096-channel residual. Leave the option unset to use the existing projection. Unrecognized values, wide panels and other shapes keep the original path. The down and output settings are independent. A recognized down request adds `requested_prefill.down` to the HTTP report. Use `--trace-prefill` separately to check which calls selected the kernel or fell back to `normal`. Disable tracing for timing comparisons.
 
 From `server`, run `python -m unittest discover -s tests -p test_apple_down_panels.py` to check the down projection. The CPU tests cover panel addresses, the two BF16 rounding steps and an input sensitive to addition order within a partial sum. On a supported M5, the device tests compare the specialized kernels against the original. One test puts two unit products after a term of 2²⁴ and cancels the large term in another partial. This makes a difference of two in the FP32 sum visible even after conversion to BF16. The test covers all 496 pairs within 32 positions and another 400 pairs across a 32-term boundary.
+
+### Transposed gate and down projection
+
+Use a fresh process with `LUMINE_PREFILL_MLP=transpose` or `LUMINE_PREFILL_MLP=transpose_rolling`. Leave `LUMINE_PREFILL_GATE` and `LUMINE_PREFILL_DOWN` unset. Any nonempty value in either of those variables, including an unknown value, disables the pair. Both modes require a narrow BF16 panel of 895 or 896 rows. The row count and threadgroup checks select the two kernels together.
+
+Both modes multiply the original gate and up weights by the transposed input in 32-term steps. The rolling variant begins loading the next input while the second row group still uses the current weights. Each result retains the transposed order inside a 16-by-16 fragment. Rounding, the SiLU lookup and the product happen in that order. Only the paired down kernel reads this buffer. Its left operand descriptor consumes the transposed fragments directly. It adds the three 4,096-term FP32 partial sums in order, rounds to BF16 and adds the residual.
+
+For a diagnostic loopback replay, add `--require-mlp` and supply a baseline through `--reference`. The diagnostic checks for 32 gate calls at 128 threads and 32 matching down calls at 64 threads on each full active panel. It fails if the replay has no eligible length or falls back on any of those panels. The counter records graph construction. MLX can discard the last layer’s unused result when only the cache is requested. Use a separate replay with tracing disabled to measure latency.
+
+Compare against `LUMINE_PREFILL_GATE=rolling_square` with `LUMINE_PREFILL_DOWN=depth32_rolling` and the paired setting unset. Also compare against the default with all three variables unset. Keep input frames and history identical across runs.
+
+### Verify kernel selection
 
 The HTTP replay report records the recognized settings in `requested_prefill`. This field describes the request. An unsupported input or a missing cache can still select the original kernel. Check `runtime.packed_prefill` for cache availability.
 
