@@ -56,7 +56,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `rolling_square`, `rolling_reverse`, `packed_square`, `packed_reverse`, `strided`, `paired`, `square`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
+| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `rolling_square`, `rolling_reverse`, `packed_square`, `packed_reverse`, `strided`, `paired`, `square`, `dual32`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right`, `k32_quartet`, `k32_quartet16` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
@@ -68,6 +68,8 @@ The `depth32_rolling` option uses the same 32-term order as `depth32`. It reads 
 For the 895- and 896-row schedules, compare `paired` and `square` with `depth32` using the same inputs. Each SIMD group still computes 64 rows by 16 gate and up channels. `paired` groups two neighboring channel blocks on one panel with 64 threads. `square` groups two channel blocks on two adjacent panels with 128 threads. Only the gate uses this larger threadgroup. Check the packed BF16 outputs and full replay before choosing a layout.
 
 Set `LUMINE_PREFILL_GATE=rolling_square` to combine the rolling loads with the two-by-two layout. Compare it with `depth32_rolling` to isolate the layout change and with `square` to isolate the load order. Use the same 895- and 896-row inputs. The wide schedule retains the original gate. Check both lookup tables, including padding, and verify that the down projection keeps its usual threadgroup size.
+
+Compare `dual32` with `square` to test how the groups divide the work. In `dual32`, each SIMD group reuses a 32-row input tile for separate 32-channel gate and up products. Each product has its own FP32 accumulator and rounds to BF16 before the lookup and multiply. No additional weight cache is needed. On the narrow 895- and 896-row passes, confirm `dual32/128` with `--trace-prefill`. The wide schedule keeps the pipeline gate. Verify both the padded final row and complete replay results before timing with tracing off.
 
 Use the four rolling square settings to isolate weight layout and traversal order. Each uses 128 threads on the narrow 895- and 896-row passes. Reversing the assignment changes which two-by-two group handles each tile. The terms inside each output sum stay in the same order.
 

@@ -47,7 +47,7 @@ def _load(setting, *, down=None):
 class GateDispatchTests(unittest.TestCase):
     def test_schedule(self):
         for setting in (None, "0", "1", "depth32", "rectangular", "strided", "paired", "square",
-                        "depth32_rolling", "rolling_square", "depth64_shared", "unknown"):
+                        "depth32_rolling", "rolling_square", "dual32", "depth64_shared", "unknown"):
             ops, mlp, calls = _load(setting)
             bf = ops.mx.bfloat16
             lut = SimpleNamespace(shape=(65536,), dtype=bf)
@@ -85,6 +85,8 @@ class GateDispatchTests(unittest.TestCase):
                             template = [("BLOCK_ROWS", side), ("BLOCK_COLS", side)]
                             if side == 2:
                                 threads = 128
+                        elif mode == "dual32":
+                            expected, threads = "prefill_dual32_gate", 128
                         elif mode == "depth64_shared":
                             expected = "prefill_shared_depth64"
                             template = [("TM", 4), ("TILES", 14)]
@@ -106,7 +108,7 @@ class GateDispatchTests(unittest.TestCase):
 
     def test_invalid_inputs_do_not_launch(self):
         for setting in ("depth32", "rectangular", "strided", "paired", "square",
-                        "depth32_rolling", "rolling_square", "depth64_shared"):
+                        "depth32_rolling", "rolling_square", "dual32", "depth64_shared"):
             ops, mlp, calls = _load(setting)
             x = SimpleNamespace(shape=(1, 895, 4096), dtype=ops.mx.bfloat16, ndim=3)
             lut = SimpleNamespace(shape=(65536,), dtype=x.dtype)

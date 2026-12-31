@@ -17,6 +17,7 @@ class PrefillOptionTests(unittest.TestCase):
                                    ("strided", "1", "direct"), ("paired", "1", "direct"),
                                    ("square", "shared", "shared"), ("depth64_shared", "1", "direct"),
                                    ("depth32", "k32", "k32"), ("depth32_rolling", "k32", "k32"),
+                                   ("dual32", "k32_right", "k32_right"),
                                    ("depth32_rolling", "k32_front", "k32_front"),
                                    ("depth32_rolling", "k32_both", "k32_both"),
                                    ("depth32_rolling", "k32_right", "k32_right"),
@@ -82,7 +83,7 @@ class PrefillTraceTests(unittest.TestCase):
         def build(*args, **kwargs):
             return kernel
 
-        self.dense = SimpleNamespace(_gate=kernel, _gate_pipeline=kernel, _depth_gate=kernel,
+        self.dense = SimpleNamespace(_gate=kernel, _gate_pipeline=kernel, _depth_gate=kernel, _dual_gate=kernel,
                                      _rolling_depth32=kernel, _shared_depth64=kernel,
                                      _reverse_gate=kernel, _packed_gate=kernel, _packed_reverse_gate=kernel,
                                      _strided_gate=kernel, _rect_gate=kernel, _linear=kernel,
@@ -109,6 +110,7 @@ class PrefillTraceTests(unittest.TestCase):
                 self.dense._rolling_depth32(template=[("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
                                             threadgroup=(128, 1, 1))
             self.dense._gate_pipeline(template=[], threadgroup=(256, 1, 1))
+            self.dense._dual_gate(template=[("TM", 2), ("TILES", 14)], threadgroup=(128, 1, 1))
             self.dense._packed_gate(template=[], threadgroup=(128, 1, 1))
             self.dense._packed_reverse_gate(template=[], threadgroup=(128, 1, 1))
             self.dense._reverse_gate(template=[], threadgroup=(128, 1, 1))
@@ -129,7 +131,7 @@ class PrefillTraceTests(unittest.TestCase):
         result = self.backend._prefill_chunks(*self.args)
         self.assertEqual(result["threadgroup"], (64, 1, 1))
         self.assertEqual(self.backend.prefill_calls, [
-            dict(rows=895, gate={"rolling_square/128": 2, "pipeline/256": 1, "paired/64": 1,
+            dict(rows=895, gate={"rolling_square/128": 2, "pipeline/256": 1, "paired/64": 1, "dual32/128": 1,
                                  "packed_square/128": 1, "packed_reverse/128": 1, "rolling_reverse/128": 1},
                  output={"depth32_rolling/64": 1, "normal/256": 1},
                  split_front={"direct_raw_v": 1, "k32": 1}, split_tail={"direct": 1, "k32_quartet16": 1})])

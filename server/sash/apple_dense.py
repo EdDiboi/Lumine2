@@ -705,6 +705,77 @@ _depth_gate = mx.fast.metal_kernel(
 )
 
 
+# Reuse one 32-row activation tile across separate gate and up products.
+# Four SIMD groups cover two row tiles and two pairs of 16-channel blocks.
+_dual_gate = mx.fast.metal_kernel(
+    name="prefill_dual32_gate",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_layout + """
+    static_assert(TM == 2 && TILES == 14, "32-row pairs only");
+    constexpr uint pairs = 2, packed_tm = 4, subtiles = 2;
+    uint group = thread_position_in_grid.x / 128;
+    uint sid = (thread_position_in_grid.x / 32) & 3;
+    uint tile = 2 * (group % TILES) + (sid & 1);
+    uint col = 2 * (group / TILES) + (sid >> 1);
+    using namespace mpp::tensor_ops;
+    constexpr auto shape = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, metal::execution_simdgroup> op;
+    auto act = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto rhs = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    using L = metal::remove_addrspace_t<decltype(act)>;
+    using R = metal::remove_addrspace_t<decltype(rhs)>;
+    auto g = op.get_destination_cooperative_tensor<L, R, float>();
+    auto u = op.get_destination_cooperative_tensor<L, R, float>();
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        g[i] = 0.0f;
+        u[i] = 0.0f;
+    }
+    auto a = (const device BF*)x + ((tile/2)*1024 + (tile%2)*2)*32 + lane;
+    uint offset = (col*32 + r)*4096 + c;
+    #pragma clang loop unroll(disable)
+    for (uint step = 0; step < 128; ++step) {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d) {
+                BF word = a[(step*8+d*4+m)*32];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j)
+                    act[m*16+d*8+j] = word[j];
+            }
+        }
+        bfloat4 weights[2][8];
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 2; ++k) {
+            auto base = (k ? up : gate) + offset + step*32;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 4; ++t)
+                    weights[k][4*d+t] = *(const device bfloat4*)(base + t*8*4096 + d*16);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 2; ++k) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 32; ++i)
+                rhs[i] = weights[k][i/4][i%4];
+            if (k == 0) op.run(act, rhs, g);
+            else op.run(act, rhs, u);
+        }
+    }
+    Acc total[TM][2*pairs];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        total[i/16][2*(i/8%2)][i%8] = g[i];
+        total[i/16][2*(i/8%2)+1][i%8] = u[i];
+    }
+    """ + _gate_store,
+)
+
+
 # Each group covers six 16-row or 16-column fragments in the same reduction order.
 _rect_gate = mx.fast.metal_kernel(
     name="prefill_rectangular_gate",
@@ -1360,6 +1431,8 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
                 gate = _packed_reverse_gate if _prefill_gate == "packed_reverse" else _packed_gate
                 gate_threads = 128
                 template = [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)]
+        elif _prefill_gate == "dual32" and tm == 4:
+            gate, gate_threads = _dual_gate, 128
         elif _prefill_gate == "depth64_shared" and tm == 4:
             gate = _shared_depth64
             template = [("TM", tm), ("TILES", tiles)]
