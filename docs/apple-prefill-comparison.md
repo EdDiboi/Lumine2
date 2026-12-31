@@ -31,6 +31,8 @@ Prefix the variable names with `LUMINE_`. All calls used `LUMINE_PACKED_PREFILL=
 | Recurrent update | recurrent | `GDN_JOINT=decay` | `GDN_JOINT=ctrl16` | `GDN_JOINT=ctrl32` |
 | Attention | query | `QUERY_PANELS=1` | `QUERY_PANELS=compact` | Baseline repeat |
 
+[Individual layer timings](apple-layer-comparison.md) cover the follow-up tests of recurrence, gate output and the feed-forward block.
+
 ## Method and checks
 
 The Mac Studio ran MLX 0.32.5 with the original BF16 checkpoint. The rolling study used revision `ef91936`. The others used `6dd3d2f`. Each call started from the same prepared history for its input length, with separate mutable caches. Timings start after vision finishes and end before decoding. They exclude initialization, queueing, and verification.
