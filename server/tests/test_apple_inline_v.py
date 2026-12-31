@@ -30,7 +30,7 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
         def launch(**options):
             outputs = [_Array(shape, dtype)
                        for shape, dtype in zip(options["output_shapes"], options["output_dtypes"])]
-            calls.append(SimpleNamespace(name=name, outputs=outputs, **options))
+            calls.append(SimpleNamespace(name=name, spec=spec, outputs=outputs, **options))
             return outputs
         return launch
 
@@ -117,7 +117,8 @@ class InlineVTests(unittest.TestCase):
 
     def test_split_z_together_and_alone(self):
         for rows in (895, 896):
-            modes = (("1", "split", "split"), ("shared", "shared", "shared"), ("k32", "split", "k32"))
+            modes = (("1", "split", "split"), ("shared", "shared", "shared"), ("k32", "split", "k32"),
+                     ("k32_front", "k32", "split"), ("k32_both", "k32", "k32"))
             for split, front_mode, tail_mode in modes:
                 for setting, bias in ((None, None), ("1", "in_proj_qkv"), ("1", "in_proj_z"), ("1", None)):
                     with self.subTest(rows=rows, split=split, raw=setting, bias=bias):
@@ -128,6 +129,7 @@ class InlineVTests(unittest.TestCase):
                         self.assertEqual(conv.name, "lumine_gdn_left_qk" if inline else "lumine_gdn_head_conv")
                         self.assertEqual(left.name, f"prefill_{front_mode}_z_front{suffix}")
                         self.assertEqual(tail.name, f"prefill_{tail_mode}_z_tail")
+                        self.assertEqual(left.threadgroup, (128, 1, 1))
                         self.assertEqual(tail.threadgroup, (128, 1, 1))
                         self.assertIs(tail.inputs[0], left.inputs[0])
                         self.assertIs(tail.inputs[1], left.inputs[2])
@@ -146,22 +148,38 @@ class InlineVTests(unittest.TestCase):
                         self.assertEqual(z, (left.outputs[3], tail.outputs[3]))
                         self.assertEqual([part.shape for part in z], [(1, rows, 16, 128)] * 2)
 
+    def test_front_and_tail_can_be_selected_independently(self):
+        for setting in (None, "1"):
+            with self.subTest(inline=setting):
+                runs = {m: _run(895, setting=setting, split=m)[0]
+                        for m in ("1", "k32", "k32_front", "k32_both")}
+                for a, b in (("1", "k32_front"), ("k32", "k32_both")):
+                    self.assertEqual([job.spec for i, job in enumerate(runs[a]) if i != 2],
+                                     [job.spec for i, job in enumerate(runs[b]) if i != 2])
+                    self.assertNotEqual(runs[a][2].spec["source"], runs[b][2].spec["source"])
+                for a, b in (("1", "k32"), ("k32_front", "k32_both")):
+                    self.assertEqual([job.spec for job in runs[a][:-1]],
+                                     [job.spec for job in runs[b][:-1]])
+                    self.assertNotEqual(runs[a][-1].spec["source"], runs[b][-1].spec["source"])
+
     def test_tail_cache_distinguishes_modes(self):
-        for mode, label in (("1", "split"), ("shared", "shared"), ("k32", "k32")):
+        for mode, label in (("1", "split"), ("shared", "shared"), ("k32", "k32"),
+                            ("k32_front", "split"), ("k32_both", "k32")):
             with self.subTest(mode=mode):
                 calls, _ = _run(895, split=mode, wide=True, warm=("1", "shared", "k32"))
                 self.assertEqual(calls[-1].name, f"prefill_{label}_z_tail")
 
     def test_k32_fallback(self):
-        for rows, split in ((895, "K32"), (896, "k32 "), (897, "k32"), (912, "k32"), (1792, "k32")):
-            with self.subTest(rows=rows, split=split):
-                calls, (_, _, z, _) = _run(rows, split=split)
-                self.assertNotIn("prefill_k32_z_tail", [call.name for call in calls])
-                self.assertEqual(z.shape, (1, rows, 32, 128))
+        for mode in ("k32", "k32_front", "k32_both"):
+            for rows, split in ((895, mode.upper()), (896, mode + " "), (897, mode), (912, mode), (1792, mode)):
+                with self.subTest(rows=rows, split=split):
+                    calls, (_, _, z, _) = _run(rows, split=split)
+                    self.assertFalse(any(call.name.startswith("prefill_k32_z_") for call in calls))
+                    self.assertEqual(z.shape, (1, rows, 32, 128))
 
     def test_split_z_requires_both_current_weights(self):
         for rows in (895, 896):
-            for mode in ("1", "shared", "k32"):
+            for mode in ("1", "shared", "k32", "k32_front", "k32_both"):
                 for stale, stale_z in ((True, False), (False, True), (True, True)):
                     with self.subTest(rows=rows, mode=mode, stale=stale, stale_z=stale_z):
                         calls, (_, _, z, _) = _run(rows, split=mode, stale=stale, stale_z=stale_z)

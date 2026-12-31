@@ -31,8 +31,10 @@ def requested_prefill():
     split = os.environ.get("LUMINE_SPLIT_Z")
     query = os.environ.get("LUMINE_QUERY_PANELS")
     layouts = ("rectangular", "depth32", "strided", "paired", "square", "depth32_rolling", "depth64_shared")
+    split_modes = ("shared", "k32", "k32_front", "k32_both")
+    split_label = "direct" if split == "1" else split if split in split_modes else "default"
     return dict(gate=gate if gate in layouts else "default",
-                split_z={"1": "direct", "shared": "shared", "k32": "k32"}.get(split, "default"),
+                split_z=split_label,
                 query_panels=query in ("1", "compact"), compact_gate=query == "compact",
                 inline_v=os.environ.get("LUMINE_GDN_RAW_V") == "1")
 

@@ -13,14 +13,16 @@ class PrefillOptionTests(unittest.TestCase):
         for gate, split, label in (("rectangular", "1", "direct"), ("depth32", "shared", "shared"),
                                    ("strided", "1", "direct"), ("paired", "1", "direct"),
                                    ("square", "shared", "shared"), ("depth64_shared", "1", "direct"),
-                                   ("depth32", "k32", "k32"), ("depth32_rolling", "k32", "k32")):
+                                   ("depth32", "k32", "k32"), ("depth32_rolling", "k32", "k32"),
+                                   ("depth32_rolling", "k32_front", "k32_front"),
+                                   ("depth32_rolling", "k32_both", "k32_both")):
             with self.subTest(gate=gate, split=split), patch.dict(
                     os.environ, clear=True, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
                 self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True,
                                                           compact_gate=False, inline_v=False))
 
     def test_inline_v_request_with_split_z(self):
-        for mode in ("shared", "k32"):
+        for mode in ("shared", "k32", "k32_front", "k32_both"):
             with self.subTest(mode=mode), patch.dict(os.environ, LUMINE_GDN_RAW_V="1", LUMINE_SPLIT_Z=mode, clear=True):
                 options = requested_prefill()
                 self.assertTrue(options["inline_v"])

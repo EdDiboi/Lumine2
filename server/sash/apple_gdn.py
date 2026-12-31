@@ -847,6 +847,7 @@ def split_tail(src, other):
 # computes the remaining 2,048 Z channels in parallel with the cache writes.
 # With LUMINE_PACKED_PREFILL=1, set LUMINE_SPLIT_Z to 1 for direct
 # reads, shared for staged weights, or k32 for a direct 32-deep tail.
+# k32_front changes just the first projection. k32_both also uses the K32 tail.
 _split_z = getenv("LUMINE_SPLIT_Z")
 
 
@@ -909,7 +910,80 @@ _tail_z_k32 = """
 """
 
 
-def _split_z_source(recurrence, *, k32=False):
+# Share a K32 activation tile across two 32-channel QKV products and one Z product.
+_front_z_k32 = """
+    static_assert(cols == 6, "direct QKV and Z front");
+    using namespace mpp::tensor_ops;
+    constexpr auto shape = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, metal::execution_simdgroup> op;
+    auto act = op.get_left_input_cooperative_tensor<bfloat,bfloat,float>();
+    auto coeff = op.get_right_input_cooperative_tensor<bfloat,bfloat,float>();
+    using A = metal::remove_addrspace_t<decltype(act)>;
+    using B = metal::remove_addrspace_t<decltype(coeff)>;
+    auto lo = op.get_destination_cooperative_tensor<A,B,float>();
+    auto hi = op.get_destination_cooperative_tensor<A,B,float>();
+    auto zz = op.get_destination_cooperative_tensor<A,B,float>();
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        lo[i] = 0.0f;
+        hi[i] = 0.0f;
+        zz[i] = 0.0f;
+    }
+    #pragma clang loop unroll(disable)
+    for (uint step = 0; step < 128; ++step) {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d) {
+                BF a = ap[((2*step+d)*4+m)*32];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j) act[m*16+d*8+j] = a[j];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint pair = 0; pair < 2; ++pair) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d) {
+                #pragma clang loop unroll(full)
+                for (uint n = 0; n < 2; ++n) {
+                    BF b = wp[((2*step+d)*4+pair*2+n)*32];
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 8; ++j) coeff[d*16+n*8+j] = b[j];
+                }
+            }
+            if (pair == 0) op.run(act, coeff, lo);
+            else op.run(act, coeff, hi);
+        }
+        // The first Z half owns 32 channels per column, after both QKV products.
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 2; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 2; ++n) {
+                BF b = zp[((2*step+d)*4+n)*32];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j) coeff[d*16+n*8+j] = b[j];
+            }
+        }
+        op.run(act, coeff, zz);
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < 2; ++m) {
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 2; ++n) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j) {
+                uint i = m*16+n*8+j;
+                acc[m][n][j] = lo[i];
+                acc[m][n+2][j] = hi[i];
+                acc[m][n+4][j] = zz[i];
+            }
+        }
+    }
+"""
+
+
+def _split_z_source(recurrence, *, k32=False, front_k32=False):
     return _z_coordinates + """
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
@@ -994,7 +1068,7 @@ def _split_z_source(recurrence, *, k32=False):
             }
         }
     }
-#else""" + (_tail_z_k32 if k32 else """
+#else""" + (_front_z_k32 if front_k32 else _tail_z_k32 if k32 else """
     #pragma clang loop unroll(disable)
     for (uint p = 0; p < 256; ++p) {
         BF a[2], b[cols];
@@ -1046,11 +1120,20 @@ def _split_z_source(recurrence, *, k32=False):
 
 @lru_cache(maxsize=4)
 def _coupled_projection(shared=False, *, raw_v=False):
+    name = "prefill_shared_z_front" if shared else "prefill_split_z_front"
+    return _front_kernel(name, raw_v, shared=shared)
+
+
+@lru_cache(maxsize=2)
+def _coupled_projection_k32(*, raw_v=False):
+    return _front_kernel("prefill_k32_z_front", raw_v, front_k32=True)
+
+
+def _front_kernel(name, raw_v, *, shared=False, front_k32=False):
     from sash.apple_affine import _header
 
-    name = "prefill_shared_z_front" if shared else "prefill_split_z_front"
     values = ["vsrc", "vprev", "vweight", "vlut"] if raw_v else ["v"]
-    source = _split_z_source(_raw_split_body if raw_v else _split_body)
+    source = _split_z_source(_raw_split_body if raw_v else _split_body, front_k32=front_k32)
     return mx.fast.metal_kernel(
         name=name + "_raw_v" if raw_v else name,
         input_names=["x", "w", "second", "q", "k", *values, "g", "beta", "initial"],
@@ -1146,7 +1229,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             output_dtypes=[mx.bfloat16] * 2,
         )
 
-    if (_split_z in ("1", "shared", "k32") and dense and activate and image is None and not start
+    if (_split_z in ("1", "shared", "k32", "k32_front", "k32_both") and dense and activate and image is None and not start
             and packed and panel_layout == 1
             and length in (895, 896) and panel.shape == (14, 256, 4, 32, 8)
             and src.shape == (1, length, 4096) and src.dtype == panel.dtype == mx.bfloat16):
@@ -1167,14 +1250,20 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 q, k, v = _conv_heads(prev, src, weight, lut, 0, 16)
                 values = [v]
             half = (1, length, 16, 128)
-            y0, f0, other, z0 = _coupled_projection(shared, raw_v=inline)(
+            if _split_z in ("k32_front", "k32_both"):
+                front = _coupled_projection_k32(raw_v=inline)
+                tail_mode = "1" if _split_z == "k32_front" else "k32"
+            else:
+                front = _coupled_projection(shared, raw_v=inline)
+                tail_mode = _split_z
+            y0, f0, other, z0 = front(
                 inputs=[panel, a[1], b[1], q, k, *values, g, beta, initial], template=[],
                 grid=(65536, 1, 1), threadgroup=(128, 1, 1),
                 output_shapes=[half, (1, 16, 128, 128), src.shape, half],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
             )
             q, k, v = _conv_heads(prev, other, weight, lut, 16, 16)
-            y1, final, tail, z1 = _finish_recurrence(_split_z)(
+            y1, final, tail, z1 = _finish_recurrence(tail_mode)(
                 inputs=[panel, b[1], q, k, v, g, beta, initial, f0, src, other], template=[],
                 grid=(45056, 1, 1), threadgroup=(128, 1, 1),
                 output_shapes=[v.shape, (1, 32, 128, 128), (1, 3, 8192), v.shape],

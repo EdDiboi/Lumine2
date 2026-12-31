@@ -311,23 +311,31 @@ class PairedZTests(unittest.TestCase):
                                 check("inline history", next_history, src[:, -3:])
                                 check("inline Z", raw_z, z)
 
-                                for mode, raw in (("1", False), ("shared", False), ("k32", False),
-                                                  ("1", True), ("shared", True), ("k32", True)):
+                                modes = ("1", "shared", "k32", "k32_front", "k32_both")
+                                for mode, raw in ((m, r) for r in (False, True) for m in modes):
+                                    use_k32 = mode in ("k32_front", "k32_both")
+                                    tail_mode = {"k32_front": "1", "k32_both": "k32"}.get(mode, mode)
                                     with (patch.dict(vars(qkv), _mixed_prefill_tiles=(qkv.weight, tiles[0])),
                                           patch.dict(vars(gate), _mixed_prefill_tiles=(gate.weight, tiles[1])),
                                           patch.object(apple_gdn, "_split_z", mode),
                                           patch.object(apple_gdn, "_RAW_LEFT_V", raw),
                                           patch.object(apple_gdn, "_coupled_projection",
                                                        wraps=apple_gdn._coupled_projection) as front,
+                                          patch.object(apple_gdn, "_coupled_projection_k32",
+                                                       wraps=apple_gdn._coupled_projection_k32) as front32,
                                           patch.object(apple_gdn, "_finish_recurrence",
                                                        wraps=apple_gdn._finish_recurrence) as tail):
                                         parts, next_state, gates, next_history = split_update(
                                             gdn, inputs, panel, initial, prev, lut)
-                                    self.assertEqual(front.call_count, int(rows != 897))
-                                    self.assertEqual(tail.call_count, front.call_count)
+                                    self.assertEqual(front.call_count, int(rows != 897 and not use_k32))
+                                    self.assertEqual(front32.call_count, int(rows != 897 and use_k32))
+                                    self.assertEqual(tail.call_count, int(rows != 897))
                                     if rows != 897:
-                                        front.assert_called_once_with(mode == "shared", raw_v=raw)
-                                        tail.assert_called_once_with(mode)
+                                        if use_k32:
+                                            front32.assert_called_once_with(raw_v=raw)
+                                        else:
+                                            front.assert_called_once_with(mode == "shared", raw_v=raw)
+                                        tail.assert_called_once_with(tail_mode)
                                     check("projection state", next_state, final)
                                     check("projection history", next_history, src[:, -3:])
                                     check("projection recurrence", mx.concatenate(parts, axis=2), y)
@@ -429,6 +437,18 @@ class SplitProjectionLayoutTests(unittest.TestCase):
                         seen[m, pair * 2 + n].extend((act[m * 2 + d], coeff[d * 2 + n]) for d in range(2))
         for (m, n), fragments in seen.items():
             self.assertEqual(fragments, [(p * 4 + m, p * 4 + n) for p in range(256)])
+
+    def test_k32_front_fragment_order(self):
+        # The front consumes four QKV fragments and two Z fragments per depth.
+        for col in range(64):
+            base = (col // 2) * 1024 + (col % 2) * 2
+            for m in range(2):
+                for n in range(2):
+                    actual = [((2 * step + d) * 4 + m, base + (2 * step + d) * 4 + n)
+                              for step in range(128) for d in range(2)]
+                    expected = [(p * 4 + m, (col // 2) * 1024 + p * 4 + (col % 2) * 2 + n)
+                                for p in range(256)]
+                    self.assertEqual(actual, expected)
 
     def test_second_weight_panel(self):
         # Adjacent 32-channel projections share one 64-channel weight tile.
