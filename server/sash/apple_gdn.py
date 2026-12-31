@@ -574,6 +574,12 @@ _raw_split_body = (_split_row + _raw_v_setup + _split_init + _raw_v_step
                    + _split_dot + _split_finish.replace("v[addr]", "vt"))
 
 
+# Right V starts 2,048 channels later in full history and taps. In the
+# half-width projection it still begins at channel 2,048 of each row.
+_raw_right_body = (_raw_split_body.replace("8192u + 4096u", "8192u + 6144u")
+                   .replace("vsrc[", "raw_right["))
+
+
 def _tile_projection(weight):
     # Stage one projects Q1, K1 and V1. Stage two uses all the Z rows.
     if weight.shape[0] == 8192:
@@ -848,6 +854,7 @@ def split_tail(src, other):
 # With LUMINE_PACKED_PREFILL=1, set LUMINE_SPLIT_Z to 1 for direct
 # reads, shared for staged weights, or k32 for a direct 32-deep tail.
 # k32_front changes just the first projection. k32_both also uses the K32 tail.
+# k32_right computes the right V convolution in the K32 tail when eligible.
 _split_z = getenv("LUMINE_SPLIT_Z")
 
 
@@ -1142,16 +1149,19 @@ def _front_kernel(name, raw_v, *, shared=False, front_k32=False):
     )
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def _finish_recurrence(mode):
     from sash.apple_affine import _header
 
     shared = mode == "shared"
-    source = _split_z_source(_split_body, k32=mode == "k32")
+    right = mode == "k32_right"
+    values = ["vprev", "vweight", "vlut"] if right else ["v"]
+    source = _split_z_source(_raw_right_body if right else _split_body, k32=right or mode == "k32")
     name = "split" if mode == "1" else mode
     return mx.fast.metal_kernel(
         name=f"prefill_{name}_z_tail",
-        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial", "state_left", "raw_left", "raw_right"],
+        input_names=["x", "w", "q", "k", *values, "g", "beta", "initial",
+                     "state_left", "raw_left", "raw_right"],
         output_names=["y", "final", "history", "z"], header=_header,
         source="#define STORE_CACHE\n" + ("#define SHARE_Z_WEIGHTS\n" if shared else "") + source,
     )
@@ -1202,10 +1212,10 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
 
     panel_layout = 3 if packed and panel.shape[2] == 3 else packed
 
-    # Only full, freshly projected left panels can replace the materialized
-    # value tensor. The same Q/K kernel feeds both projection layouts.
-    raw_left = None
-    if (_RAW_LEFT_V and dense and packed and activate and image is None and not start
+    # Only full, freshly projected panels can replace a materialized V.
+    raw_tile = None
+    if ((_RAW_LEFT_V or _split_z == "k32_right")
+            and dense and packed and activate and image is None and not start
             and length in (895, 896) and groups == 28 and panel.shape == (14, 256, 4, 32, 8)
             and src.shape == x.shape == (1, length, 4096)
             and type(gdn.in_proj_qkv) is nn.Linear and "bias" not in gdn.in_proj_qkv
@@ -1218,18 +1228,20 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             and initial.dtype == g.dtype == mx.float32
             and src.dtype == prev.dtype == weight.dtype == lut.dtype == mx.bfloat16
             and panel.dtype == tile[1].dtype == tile[0].dtype == x.dtype == beta.dtype == mx.bfloat16):
-        raw_left = tile[1]
+        raw_tile = tile[1]
+    raw_left = raw_tile if _RAW_LEFT_V else None
 
-    def left_qk():
+    def half_qk(rows, first):
         return _left_qk_kernel()(
-            inputs=[prev, src, weight, lut],
-            template=[("FIRST", 0), ("H", 16), ("D", 4)],
+            inputs=[prev, rows, weight, lut],
+            template=[("FIRST", first), ("H", 16), ("D", 4)],
             grid=(((length + 3) // 4) * 8 * 32, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[(1, length, 8, 128)] * 2,
             output_dtypes=[mx.bfloat16] * 2,
         )
 
-    if (_split_z in ("1", "shared", "k32", "k32_front", "k32_both") and dense and activate and image is None and not start
+    if (_split_z in ("1", "shared", "k32", "k32_front", "k32_both", "k32_right")
+            and dense and activate and image is None and not start
             and packed and panel_layout == 1
             and length in (895, 896) and panel.shape == (14, 256, 4, 32, 8)
             and src.shape == (1, length, 4096) and src.dtype == panel.dtype == mx.bfloat16):
@@ -1240,11 +1252,12 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 and a[1].shape == b[1].shape == (4096, 4096)
                 and a[1].dtype == b[1].dtype == mx.bfloat16):
             shared = _split_z == "shared"
-            inline = (raw_left is not None and type(gdn.in_proj_z) is nn.Linear
-                      and "bias" not in gdn.in_proj_z
-                      and b[0].shape == (4096, 4096) and b[0].dtype == mx.bfloat16)
+            eligible = (raw_tile is not None and type(gdn.in_proj_z) is nn.Linear
+                        and "bias" not in gdn.in_proj_z
+                        and b[0].shape == (4096, 4096) and b[0].dtype == mx.bfloat16)
+            inline = eligible and _RAW_LEFT_V
             if inline:
-                q, k = left_qk()
+                q, k = half_qk(src, 0)
                 values = [src, prev, weight, lut]
             else:
                 q, k, v = _conv_heads(prev, src, weight, lut, 0, 16)
@@ -1262,11 +1275,19 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 output_shapes=[half, (1, 16, 128, 128), src.shape, half],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
             )
-            q, k, v = _conv_heads(prev, other, weight, lut, 16, 16)
+            if (tail_mode == "k32_right" and eligible
+                    and other.shape == src.shape and other.dtype == mx.bfloat16):
+                q, k = half_qk(other, 16)
+                values = [prev, weight, lut]
+            else:
+                if tail_mode == "k32_right":
+                    tail_mode = "k32"
+                q, k, v = _conv_heads(prev, other, weight, lut, 16, 16)
+                values = [v]
             y1, final, tail, z1 = _finish_recurrence(tail_mode)(
-                inputs=[panel, b[1], q, k, v, g, beta, initial, f0, src, other], template=[],
+                inputs=[panel, b[1], q, k, *values, g, beta, initial, f0, src, other], template=[],
                 grid=(45056, 1, 1), threadgroup=(128, 1, 1),
-                output_shapes=[v.shape, (1, 32, 128, 128), (1, 3, 8192), v.shape],
+                output_shapes=[half, (1, 32, 128, 128), (1, 3, 8192), half],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
             )
             return (y0, y1), final, (z0, z1), tail
@@ -1275,7 +1296,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
         if start:
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
         if raw_left is not None and which == 1:
-            q, k = left_qk()
+            q, k = half_qk(src, 0)
             return _raw_left_z_kernel()(
                 inputs=[panel, raw_left, q, k, rows, prev, weight, lut, g, beta, initial],
                 template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 1),

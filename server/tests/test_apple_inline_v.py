@@ -162,24 +162,50 @@ class InlineVTests(unittest.TestCase):
                                      [job.spec for job in runs[b][:-1]])
                     self.assertNotEqual(runs[a][-1].spec["source"], runs[b][-1].spec["source"])
 
+    def test_right_v_and_cache_inputs(self):
+        for rows in (895, 896):
+            for setting in (None, "1"):
+                for bias in (None, "in_proj_qkv", "in_proj_z"):
+                    with self.subTest(rows=rows, left=setting, bias=bias):
+                        ref, _ = _run(rows, split="k32", setting=setting, bias=bias)
+                        calls, (y, state, z, history) = _run(rows, split="k32_right", setting=setting, bias=bias)
+                        self.assertEqual([c.spec for c in calls[:3]], [c.spec for c in ref[:3]])
+                        _, conv, front, right, tail = calls
+                        if bias:
+                            self.assertEqual([c.spec for c in calls[3:]], [c.spec for c in ref[3:]])
+                            self.assertIs(tail.inputs[4], right.outputs[2])
+                            continue
+                        self.assertEqual(right.name, "lumine_gdn_left_qk")
+                        self.assertEqual(dict(right.template), {"FIRST": 16, "H": 16, "D": 4})
+                        self.assertEqual(len(right.outputs), 2)
+                        prev, _, weight, lut = conv.inputs
+                        self.assertEqual(right.inputs, [prev, front.outputs[2], weight, lut])
+                        self.assertEqual(tail.name, "prefill_k32_right_z_tail")
+                        self.assertEqual(tail.inputs[2:4], right.outputs)
+                        self.assertEqual(tail.inputs[4:7], [prev, weight, lut])
+                        self.assertEqual(tail.inputs[-3:], [front.outputs[1], conv.inputs[1], front.outputs[2]])
+                        self.assertEqual(tail.outputs, [y[1], state, history, z[1]])
+                        self.assertEqual(y[1].shape, (1, rows, 16, 128))
+                        self.assertEqual(z[1].shape, y[1].shape)
+
     def test_tail_cache_distinguishes_modes(self):
         for mode, label in (("1", "split"), ("shared", "shared"), ("k32", "k32"),
-                            ("k32_front", "split"), ("k32_both", "k32")):
+                            ("k32_front", "split"), ("k32_both", "k32"), ("k32_right", "k32_right")):
             with self.subTest(mode=mode):
-                calls, _ = _run(895, split=mode, wide=True, warm=("1", "shared", "k32"))
+                calls, _ = _run(895, split=mode, wide=True, warm=("1", "shared", "k32", "k32_right"))
                 self.assertEqual(calls[-1].name, f"prefill_{label}_z_tail")
 
     def test_k32_fallback(self):
-        for mode in ("k32", "k32_front", "k32_both"):
+        for mode in ("k32", "k32_front", "k32_both", "k32_right"):
             for rows, split in ((895, mode.upper()), (896, mode + " "), (897, mode), (912, mode), (1792, mode)):
                 with self.subTest(rows=rows, split=split):
                     calls, (_, _, z, _) = _run(rows, split=split)
-                    self.assertFalse(any(call.name.startswith("prefill_k32_z_") for call in calls))
+                    self.assertFalse(any(call.name.startswith("prefill_k32") for call in calls))
                     self.assertEqual(z.shape, (1, rows, 32, 128))
 
     def test_split_z_requires_both_current_weights(self):
         for rows in (895, 896):
-            for mode in ("1", "shared", "k32", "k32_front", "k32_both"):
+            for mode in ("1", "shared", "k32", "k32_front", "k32_both", "k32_right"):
                 for stale, stale_z in ((True, False), (False, True), (True, True)):
                     with self.subTest(rows=rows, mode=mode, stale=stale, stale_z=stale_z):
                         calls, (_, _, z, _) = _run(rows, split=mode, stale=stale, stale_z=stale_z)

@@ -311,7 +311,7 @@ class PairedZTests(unittest.TestCase):
                                 check("inline history", next_history, src[:, -3:])
                                 check("inline Z", raw_z, z)
 
-                                modes = ("1", "shared", "k32", "k32_front", "k32_both")
+                                modes = ("1", "shared", "k32", "k32_front", "k32_both", "k32_right")
                                 for mode, raw in ((m, r) for r in (False, True) for m in modes):
                                     use_k32 = mode in ("k32_front", "k32_both")
                                     tail_mode = {"k32_front": "1", "k32_both": "k32"}.get(mode, mode)

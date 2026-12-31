@@ -57,7 +57,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 | Variable | Values | Effect |
 |---|---|---|
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `strided`, `paired`, `square`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
-| `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
+| `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
@@ -79,10 +79,13 @@ To test a 32-term step in the first kernel, compare `1` with `k32_front` or `k32
 | `k32` | 16 | 32 |
 | `k32_front` | 32 | 16 |
 | `k32_both` | 32 | 32 |
+| `k32_right` | 16 | 32 with inline right V |
 
-For inline V alone, set `LUMINE_GDN_RAW_V=1` and `LUMINE_PACKED_PREFILL=1` before startup. Leave `LUMINE_SPLIT_Z` unset. Each four-tap convolution result is rounded to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane.
+To test the final 16 value heads, compare `k32` and `k32_right` with the same `LUMINE_GDN_RAW_V` setting. The latter uses the raw right projection for the four-tap convolution during recurrence. The separate convolution kernel produces only Q and K. At 896 rows this avoids a temporary array of 1,835,008 BF16 values. The history still contains the raw channels from both projections. If the split is eligible but the inline conditions fail, the tail uses ordinary `k32` with materialized V.
 
-To combine inline V with split Z on 895- and 896-row frames, also select a split mode from the table above. Both projections need current packed weights. The first recurrent kernel computes V while projecting the other heads and the first half of Z. The second keeps its original state and history writes. If only split Z is eligible, the first kernel reads separately computed V values. Check both new and retained recurrent states on identical frames before comparing timings.
+For inline left V alone, set `LUMINE_GDN_RAW_V=1` and `LUMINE_PACKED_PREFILL=1` before startup. Leave `LUMINE_SPLIT_Z` unset. Each four-tap convolution result is rounded to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane.
+
+To combine inline V with split Z on 895- and 896-row frames, also select a split mode from the table above. Both projections need current packed weights. The first recurrent kernel computes V while projecting the other heads and the first half of Z. The second keeps its original state and history writes, including in `k32_right` mode. If only split Z is eligible, the first kernel reads separately computed V values. Check both new and retained recurrent states on identical frames before comparing timings.
 
 This example combines the depth32 gate, shared Z tiles and joint query projection.
 
