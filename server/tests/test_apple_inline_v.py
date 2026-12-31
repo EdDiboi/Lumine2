@@ -72,7 +72,7 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
             gdn.in_proj_z.weight = _Array((4096, 4096))
         if stale:
             gdn.in_proj_qkv.weight = _Array((8192, 4096))
-        tm = 3 if 897 <= rows <= 912 else 4
+        tm = 3 if 897 <= rows <= 912 or 1793 <= rows <= 1808 else 4
         panel = _Array(((rows + 16 * tm - 1) // (16 * tm), 256, tm, 32, 8))
         schedule = dense["PanelSchedule"]()
         schedule.wide = wide
@@ -164,6 +164,44 @@ class JointRecurrenceTests(unittest.TestCase):
                             self.assertIn("[(first + h) * T + t + lane]", source)
                         self.assertEqual("uint4*)pairs" in source, mode != "head")
 
+    def test_packet_projection_and_update(self):
+        for n in (895, 896):
+            for full, side in (("", "original"), ("1", "depth")):
+                with self.subTest(rows=n, full=full):
+                    calls, (y, state, z, tail) = _run(n, setting=None, full=full, joint="packet")
+                    front, body = calls
+                    self.assertEqual(front.name, "prefill_panel_dense_qkv_packet")
+                    self.assertEqual(front.template, [("K", 4096), ("N", 8192), ("TM", 2)])
+                    self.assertEqual(front.grid, (118272, 1, 1))
+                    self.assertEqual(front.threadgroup, (64, 1, 1))
+                    self.assertEqual(front.spec["output_names"], ["y", "control"])
+                    self.assertEqual(front.output_shapes, [(1, n, 8192), (1, 32, n, 2)])
+                    self.assertEqual(front.output_dtypes, ["bf16", "fp32"])
+                    self.assertIn("control[index+i*uint(src_shape[1])*2u+1u] = float(val[i])", front.spec["source"])
+                    self.assertIn("control[index+i*uint(src_shape[1])*2u] = result[i]", front.spec["source"])
+                    raw, control = front.outputs
+                    self.assertEqual(body.name, f"local_recurrence_{side}_packet")
+                    self.assertEqual(body.spec["input_names"],
+                                     ["x", "w", "vprev", "vweight", "vlut", "control", "initial", "raw"])
+                    self.assertIs(body.inputs[0], front.inputs[0])
+                    self.assertIs(body.inputs[5], control)
+                    self.assertIs(body.inputs[-1], raw)
+                    self.assertEqual(body.grid, (75264, 1, 1))
+                    self.assertEqual(body.threadgroup, (256, 1, 1))
+                    self.assertEqual(list(y), body.outputs[:2])
+                    self.assertIs(state, body.outputs[2])
+                    self.assertEqual(z.shape, (1, n, 32, 128))
+                    self.assertIs(tail, body.outputs[4])
+                    source = body.spec["source"]
+                    self.assertIn("uint T = raw_shape[1]", source)
+                    self.assertIn("t0 = t + 2u * sg", source)
+                    self.assertIn("min(tx - 3u, T - 1u)", source)
+                    self.assertIn("packed_qk[slot + 32u] = t0 + 1u < T ? word1 : word0", source)
+                    self.assertEqual(source.count("threadgroup_barrier("), 2)
+                    self.assertLess(source.index("packet[dt][j] = y"), source.index("if (t) threadgroup_barrier"))
+                    self.assertLess(source.index("packed_qk[slot + 32u]"), source.rindex("threadgroup_barrier("))
+                    self.assertEqual(source.count("simd_shuffle(ctrl_reg."), 2)
+
     def test_control_refills_across_qk_windows(self):
         for n in (895, 896):
             for width in (16, 32):
@@ -218,12 +256,13 @@ class JointRecurrenceTests(unittest.TestCase):
                  {"bias": "in_proj_qkv"}, {"bias": "in_proj_z"}, {"bias": "in_proj_a"},
                  {"bias": "in_proj_b"}, {"setting": "1"}, {"right": "quartet"}, {"split": "1"},
                  {"split": "k32_right"}, {"split": "unknown"}]
-        for n, choices in ((895, cases), (896, cases), (897, [{}]), (1792, [{}])):
+        for n, choices in ((895, cases), (896, cases), (897, [{}]), (1792, [{}]), (1793, [{}])):
             for options in choices:
                 with self.subTest(rows=n, options=options):
                     kwargs = {"setting": None, **options}
                     old, _ = _run(n, **kwargs)
-                    for mode in ("shared", "span16", "packed16", "xor16", "head", "zip", "decay", "ctrl16", "ctrl32"):
+                    for mode in ("shared", "span16", "packed16", "xor16", "head", "zip", "decay",
+                                 "ctrl16", "ctrl32", "packet"):
                         new, _ = _run(n, joint=mode, **kwargs)
                         self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in old],
                                          [(c.name, c.spec, c.template, c.grid) for c in new], mode)

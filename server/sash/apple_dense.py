@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from os import getenv
 from string import Template
 from time import perf_counter
@@ -1377,7 +1378,7 @@ _output_layouts = ("fixed", "depth32", "depth32_rolling", "rolling_square")
 # Append one SIMD group per 16 rows and 32 gate channels to QKV.
 # MLX thin NAX uses four interleaved streams of 64 products, reducing
 # the four FP32 partials in order before the single BF16 rounding.
-_qkv_source = """
+_qkv_template = Template("""
     #define GDN_QKV
     uint tid = thread_position_in_grid.x;
     if (tid >= uint(x_shape[0]) * N) {
@@ -1386,7 +1387,7 @@ _qkv_source = """
         uint slab = id / 2;
         auto gate = (id & 1) ? aw : bw;
 #ifndef ACTIVATE_GATES
-        auto dst = (id & 1) ? out_a : out_b;
+        $destination
 #endif
         constexpr uint height = TM == 2 ? 4 : TM;
         auto src_tile = (const device BF*)x + ((slab / height * 256 * height + slab % height)*32 + lane);
@@ -1420,16 +1421,16 @@ _qkv_source = """
                 bfloat4 val;
                 for (uint i = 0; i < 4; ++i) val[i] = bfloat(total[n][4*h+i]);
 #ifdef ACTIVATE_GATES
-                uint ch = n*16+c, index = rr*32+ch;
+                uint ch = n*16+c, index = $index;
                 if ((id & 1) == 0) {
                     for (uint i = 0; i < 4; ++i) val[i] = activate_beta(val[i]);
-                    *(device bfloat4*)(out_b + index) = val;
+                    $store_beta
                 } else {
                     bfloat4 z = val + *(const device bfloat4*)(bias + ch);
                     float4 decay = -metal::precise::exp(float4(*(const device bfloat4*)(alog + ch)));
                     float4 step;
                     for (uint i = 0; i < 4; ++i) step[i] = float(positive_step(z[i]));
-                    *(device float4*)(out_a + index) = metal::precise::exp(decay * step);
+                    $store_decay
                 }
 #else
                 *(device bfloat4*)(dst + rr*32 + n*16 + c) = val;
@@ -1438,7 +1439,14 @@ _qkv_source = """
         }
         return;
     }
-    """ + _linear_source
+    """ + _linear_source)
+
+_qkv_source = _qkv_template.substitute(
+    destination="auto dst = (id & 1) ? out_a : out_b;",
+    index="rr*32+ch",
+    store_beta="*(device bfloat4*)(out_b + index) = val;",
+    store_decay="*(device float4*)(out_a + index) = metal::precise::exp(decay * step);",
+)
 
 _qkv_gates = mx.fast.metal_kernel(
     name="prefill_panel_dense_qkv_gates",
@@ -1466,6 +1474,24 @@ _qkv_activated = mx.fast.metal_kernel(
     input_names=["x", "w", "src", "bw", "aw", "alog", "bias"], output_names=["y", "out_b", "out_a"],
     header=_header + _activation_header, source="#define ACTIVATE_GATES\n" + _qkv_source,
 )
+
+
+@lru_cache(maxsize=1)
+def _qkv_packet():
+    # Separate SIMD groups write the even (decay) and odd (beta) words of
+    # each head's control pairs. Widen beta only after its BF16 activation.
+    source = _qkv_template.substitute(
+        destination="#error Unactivated gates have a separate kernel",
+        index="(ch*uint(src_shape[1])+rr)*2u",
+        store_beta="for (uint i = 0; i < 4; ++i) control[index+i*uint(src_shape[1])*2u+1u] = float(val[i]);",
+        store_decay="""float4 result = metal::precise::exp(decay * step);
+                    for (uint i = 0; i < 4; ++i) control[index+i*uint(src_shape[1])*2u] = result[i];""",
+    )
+    return mx.fast.metal_kernel(
+        name="prefill_panel_dense_qkv_packet",
+        input_names=["x", "w", "src", "bw", "aw", "alog", "bias"], output_names=["y", "control"],
+        header=_header + _activation_header, source="#define ACTIVATE_GATES\n" + source,
+    )
 
 
 def _panel_rows(packed, rows):
@@ -1536,8 +1562,8 @@ def _gdn_image_panel(rows, panel):
     return False
 
 
-def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False, joint=False):
-    """Return QKV and the raw (b, a) or activated (beta, g) gates."""
+def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False, joint=False, packet=False):
+    """Return QKV and raw (b, a), activated (beta, g) or per-head (g, beta) pairs."""
     tiles, _, tm, _, _ = packed.shape
     rows = x.shape[1]
     width = 4096 if half else 8192
@@ -1545,7 +1571,7 @@ def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False, joint=False):
     full = (joint and activate and not half and rows in (895, 896) and _panel_threads(rows, 64) == 64
             and not getattr(gdn, "training", True) and _dense(gdn.in_proj_qkv, 4096, 8192)
             and _dense(gdn.in_proj_b, 4096, 32) and _dense(gdn.in_proj_a, 4096, 32))
-    if joint and not full:
+    if (joint or packet) and not full:
         raise ValueError("Joint recurrence requires a full activated panel")
     active = full or (half and rows in (895, 896, 1791, 1792) and tm == 4)
     shape_only = 895 <= rows <= 912 or (half and 1791 <= rows <= 1808)
@@ -1557,13 +1583,19 @@ def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False, joint=False):
                 or gdn.A_log.dtype != mx.bfloat16 or gdn.dt_bias.dtype != mx.bfloat16):
             raise ValueError("Gate activation requires an eligible BF16 image panel")
         inputs.extend((gdn.A_log, gdn.dt_bias))
-    op = _qkv_activated if activate else _qkv_gates
+    if packet:
+        op = _qkv_packet()
+        shapes = [(1, rows, width), (1, 32, rows, 2)]
+        types = [mx.bfloat16, mx.float32]
+    else:
+        op = _qkv_activated if activate else _qkv_gates
+        shapes = [(1, rows, width), (1, rows, 32), (1, rows, 32)]
+        types = [mx.bfloat16, mx.bfloat16, mx.float32 if activate else mx.bfloat16]
     return op(
         inputs=inputs,
         template=[("K", 4096), ("N", width), ("TM", 2 if active else tm)],
         grid=(tiles * (width + tm * 64), 1, 1), threadgroup=(_panel_threads(rows, 64), 1, 1),
-        output_shapes=[(1, rows, width), (1, rows, 32), (1, rows, 32)],
-        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32 if activate else mx.bfloat16],
+        output_shapes=shapes, output_dtypes=types,
     )
 
 

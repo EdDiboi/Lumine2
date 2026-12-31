@@ -1290,7 +1290,7 @@ def _finish_recurrence(mode):
     )
 
 
-_CONTROL_WIDTH = {"ctrl16": 16, "ctrl32": 32}
+_CONTROL_WIDTH = {"ctrl16": 16, "ctrl32": 32, "packet": 16}
 _JOINT_MODES = {"1": "single", "pair": "pair", "shared": "shared",
                 "span16": "span16", "packed16": "packed16", "xor16": "xor16",
                 **{layout: layout for layout in (*_HEAD_ORDER, *_CONTROL_WIDTH)}}
@@ -1322,7 +1322,60 @@ _packed_slots = """
 """
 
 
-def _window_load(mode, width=None):
+# Each SIMD group computes two consecutive Q/K rows from five input
+# rows. All lanes participate in each norm, including the final padded
+# row. Finish the private calculations before retiring the previous tile.
+_packet_load = """            const uint t0 = t + 2u * sg;
+            auto xq = reinterpret_cast<const device bfloat4*>(raw);
+            auto hq = reinterpret_cast<const device bfloat4*>(vprev);
+            auto wq = reinterpret_cast<const device bfloat4*>(vweight);
+            bfloat4 packet[2][2];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                const uint col = (h >> 1) * 32u + lane + 512u * j;
+                bfloat4 input[5];
+                float4 wt[4];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i)
+                    wt[i] = float4(wq[i * 2048u + col]);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 5; ++i) {
+                    const uint tx = t0 + i;
+                    input[i] = tx < 3u ? hq[tx * 2048u + col]
+                                       : xq[min(tx - 3u, T - 1u) * 2048u + col];
+                }
+                #pragma clang loop unroll(full)
+                for (uint dt = 0; dt < 2; ++dt) {
+                    bfloat4 y;
+                    float4 acc = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 4; ++i)
+                        acc += float4(input[dt + i]) * wt[i];
+                    float sum = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 4; ++i) {
+                        y[i] = vlut[as_type<ushort>(bfloat(acc[i]))];
+                        sum += float(y[i]) * float(y[i]);
+                    }
+                    {
+                        float rstd = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1.e-6f / 128.0f);
+                        bfloat scale = j ? bfloat(0.08838834764831845f) : bfloat(1.0f/128.0f);
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0; i < 4; ++i)
+                            y[i] = bfloat(float(y[i]) * rstd) * scale;
+                    }
+                    packet[dt][j] = y;
+                }
+            }
+            const uint slot = 64u * sg + lane;
+            const uint4 word0 = uint4(as_type<uint2>(packet[0][1]), as_type<uint2>(packet[0][0]));
+            const uint4 word1 = uint4(as_type<uint2>(packet[1][1]), as_type<uint2>(packet[1][0]));
+            if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
+            packed_qk[slot] = word0;
+            packed_qk[slot + 32u] = t0 + 1u < T ? word1 : word0;"""
+
+
+def _window_copy(mode):
     word = "(ch * 2u + ((lane >> 2) & 1u))" if mode == "xor16" else "lane"
     address = f"at * 512u + (h >> 1) * 32u + {word}"
     if mode in _HEAD_ORDER:
@@ -1336,6 +1389,18 @@ def _window_load(mode, width=None):
         write = """                const uint2 key_word = as_type<uint2>(((const device bfloat4*)k)[src]);
                 const uint2 query_word = as_type<uint2>(((const device bfloat4*)q)[src]);
                 packed_qk[dst] = uint4(key_word, query_word);"""
+    return f"""            if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint tid = sg * 32u + lane;
+            #pragma clang loop unroll(full)
+            for (uint copy = 0; copy < 2; ++copy) {{
+                const uint dst = tid + 256u*copy;
+                const uint at = min(t + (dst >> 5), T - 1u);
+                const uint src = {address};
+{write}
+            }}"""
+
+
+def _window_load(mode, width=None, *, packet=False):
     # Each sender keeps one gate and beta pair until the next refill. The
     # larger window reuses the same registers across two QK tiles.
     refill = ""
@@ -1346,15 +1411,7 @@ def _window_load(mode, width=None):
                 ctrl_reg = ((const device float2*)control)[(first + h) * T + t + lane];"""
     return f"""
         if ((t & 15u) == 0u) {{{refill}
-            if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint tid = sg * 32u + lane;
-            #pragma clang loop unroll(full)
-            for (uint copy = 0; copy < 2; ++copy) {{
-                const uint dst = tid + 256u*copy;
-                const uint at = min(t + (dst >> 5), T - 1u);
-                const uint src = {address};
-{write}
-            }}
+{_packet_load if packet else _window_copy(mode)}
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }}
 """
@@ -1379,7 +1436,7 @@ def _packed_read(mode):
         qq[1] = as_type<bfloat4>(uint2(last_pair.zw));"""
 
 
-def _joint_body(mode, width=None):
+def _joint_body(mode, width=None, *, packet=False):
     """Read canonical QKV. Keep both recurrent outputs in their existing layout."""
     # The full projection has all V channels after the 2,048 Q and 2,048 K channels.
     code = (_quartet_body(True)
@@ -1392,7 +1449,7 @@ def _joint_body(mode, width=None):
     code = prefix + store.split("#else\n")[1].replace("#endif\n", "")
     if mode in ("single", "pair"):
         return code
-    load = _shared_load if mode == "shared" else _window_load(mode, width)
+    load = _shared_load if mode == "shared" else _window_load(mode, width, packet=packet)
     group = "        if ((t & 3u) == 0u)"
     code = code.replace(group, load + group)
     offset = "uint off = t * (8 * heads) + key;"
@@ -1418,7 +1475,7 @@ def _joint_body(mode, width=None):
             .replace("(const device bfloat4*)q + 2 * off", "shared_query + 2 * off"))
 
 
-@lru_cache(maxsize=22)
+@lru_cache(maxsize=24)
 def _joint_z_kernel(mode, depth):
     """Update all 32 heads, save three full history rows and project Z."""
     from sash.apple_affine import _header
@@ -1426,6 +1483,7 @@ def _joint_z_kernel(mode, depth):
     if mode not in _JOINT_MODES.values():
         raise ValueError("Invalid joint recurrence schedule")
     schedule = mode
+    packet = mode == "packet"
     width = _CONTROL_WIDTH.get(mode)
     if width:
         mode = "decay"
@@ -1445,11 +1503,13 @@ def _joint_z_kernel(mode, depth):
     gates = ["g", "beta"]
     if mode in _HEAD_ORDER:
         name = "local_recurrence"
-        if mode in _PAIRED_QK:
+        if packet:
+            qk = []
+        elif mode in _PAIRED_QK:
             qk = ["pairs"]
         if mode == "decay":
             gates = ["control"]
-        start = start.replace("q_shape[1]", f"{qk[0]}_shape[2]")
+        start = start.replace("q_shape[1]", "raw_shape[1]" if packet else f"{qk[0]}_shape[2]")
     if mode == "shared":
         start += _shared_slots
     elif mode == "span16":
@@ -1468,7 +1528,7 @@ def _joint_z_kernel(mode, depth):
     if (gid < nrec) {{
         uint h = {head};
         uint group = (gid & 3u) * 4u + (sg & 3u);
-    """ + _joint_body(mode, width) + f"""
+    """ + _joint_body(mode, width, packet=packet) + f"""
         return;
     }}
     if (gid < nrec + copies) {{
@@ -1484,35 +1544,14 @@ def _joint_z_kernel(mode, depth):
     )
 
 
-def _joint_update(gdn, x, panel, initial, prev, lut):
-    """Return None before any dispatch if a full active projection is unavailable."""
-    from sash.apple_affine import _dense
-    from sash.apple_dense import _panel_threads, dense_gdn_qkv
+def _joint_operands(gdn, x, panel, prev, weight, lut):
+    from sash.apple_dense import dense_gdn_qkv
+
+    if _JOINT == "packet":
+        raw, control = dense_gdn_qkv(gdn, x, panel, activate=True, joint=True, packet=True)
+        return raw, [], [control]
 
     length = x.shape[1]
-    if (length not in (895, 896) or _panel_threads(length, 64) != 64 or getattr(gdn, "training", True)
-            or panel.shape != (14, 256, 4, 32, 8) or x.shape != (1, length, 4096)
-            or x.dtype != mx.bfloat16 or panel.dtype != mx.bfloat16
-            or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
-            or not _dense(gdn.in_proj_a, 4096, 32) or not _dense(gdn.in_proj_b, 4096, 32)
-            or lut.shape != (65536,) or lut.dtype != mx.bfloat16
-            or gdn.conv1d.weight.shape != (8192, 4, 1) or gdn.conv1d.weight.dtype != mx.bfloat16
-            or (prev is not None and (prev.shape != (1, 3, 8192) or prev.dtype != mx.bfloat16))
-            or (initial is not None and (initial.shape != (1, 32, 128, 128) or initial.dtype != mx.float32))):
-        return None
-    for proj, channels in ((gdn.in_proj_qkv, 8192), (gdn.in_proj_z, 4096)):
-        tiles = vars(proj).get("_mixed_prefill_tiles")
-        if (not _dense(proj, 4096, channels) or not isinstance(tiles, tuple) or len(tiles) != 2
-                or tiles[0] is not proj.weight or tiles[1].shape != (4096, 4096)
-                or tiles[1].dtype != mx.bfloat16):
-            return None
-    weight = _conv_weight(gdn)
-    if weight.shape != (4, 8192) or weight.dtype != mx.bfloat16:
-        return None
-    if initial is None:
-        initial = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
-    if prev is None:
-        prev = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
     raw, beta, g = dense_gdn_qkv(gdn, x, panel, activate=True, joint=True)
     layout = _JOINT if _JOINT in _HEAD_ORDER else None
     if _JOINT in _CONTROL_WIDTH:
@@ -1539,6 +1578,39 @@ def _joint_update(gdn, x, panel, initial, prev, lut):
     )
     if layout == "decay":
         qk, controls = qk[:1], qk[1:]
+    return raw, qk, controls
+
+
+def _joint_update(gdn, x, panel, initial, prev, lut):
+    """Return None before any dispatch if a full active projection is unavailable."""
+    from sash.apple_affine import _dense
+    from sash.apple_dense import _panel_threads
+
+    length = x.shape[1]
+    if (length not in (895, 896) or _panel_threads(length, 64) != 64 or getattr(gdn, "training", True)
+            or panel.shape != (14, 256, 4, 32, 8) or x.shape != (1, length, 4096)
+            or x.dtype != mx.bfloat16 or panel.dtype != mx.bfloat16
+            or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
+            or not _dense(gdn.in_proj_a, 4096, 32) or not _dense(gdn.in_proj_b, 4096, 32)
+            or lut.shape != (65536,) or lut.dtype != mx.bfloat16
+            or gdn.conv1d.weight.shape != (8192, 4, 1) or gdn.conv1d.weight.dtype != mx.bfloat16
+            or (prev is not None and (prev.shape != (1, 3, 8192) or prev.dtype != mx.bfloat16))
+            or (initial is not None and (initial.shape != (1, 32, 128, 128) or initial.dtype != mx.float32))):
+        return None
+    for proj, channels in ((gdn.in_proj_qkv, 8192), (gdn.in_proj_z, 4096)):
+        tiles = vars(proj).get("_mixed_prefill_tiles")
+        if (not _dense(proj, 4096, channels) or not isinstance(tiles, tuple) or len(tiles) != 2
+                or tiles[0] is not proj.weight or tiles[1].shape != (4096, 4096)
+                or tiles[1].dtype != mx.bfloat16):
+            return None
+    weight = _conv_weight(gdn)
+    if weight.shape != (4, 8192) or weight.dtype != mx.bfloat16:
+        return None
+    if initial is None:
+        initial = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+    if prev is None:
+        prev = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
+    raw, qk, controls = _joint_operands(gdn, x, panel, prev, weight, lut)
     # 512 recurrent groups, 48 history groups and 28 * 64 Z groups.
     y0, y1, state, z, tail = _joint_z_kernel(_JOINT, _FULL_K32)(
         inputs=[panel, gdn.in_proj_z._mixed_prefill_tiles[1], *qk, prev, weight, lut, *controls, initial, raw],

@@ -60,13 +60,13 @@ class PrefillOptionTests(unittest.TestCase):
 
     def test_joint_request(self):
         for mode in ("1", "pair", "shared", "span16", "packed16", "xor16", "head", "zip", "decay",
-                     "ctrl16", "ctrl32",
+                     "ctrl16", "ctrl32", "packet",
                      "", "0", "unknown", "xor8", "span32"):
             with self.subTest(mode=mode), patch.dict(os.environ, clear=True, LUMINE_GDN_JOINT=mode):
                 expected = {"1": "single", "pair": "pair", "shared": "shared",
                             "span16": "span16", "packed16": "packed16", "xor16": "xor16",
                             "head": "head", "zip": "zip", "decay": "decay",
-                            "ctrl16": "ctrl16", "ctrl32": "ctrl32"}.get(mode)
+                            "ctrl16": "ctrl16", "ctrl32": "ctrl32", "packet": "packet"}.get(mode)
                 self.assertEqual(requested_prefill().get("joint"), expected)
 
     def test_right_v_request(self):
@@ -143,7 +143,8 @@ class JointVerificationTests(unittest.TestCase):
                     joint_request(requested_prefill())
 
     def test_every_full_panel_is_checked(self):
-        for mode in ("single", "pair", "shared", "span16", "packed16", "xor16", "head", "zip", "decay", "ctrl16", "ctrl32"):
+        for mode in ("single", "pair", "shared", "span16", "packed16", "xor16", "head", "zip", "decay",
+                     "ctrl16", "ctrl32", "packet"):
             a = dict(rows=895, joint={mode: 23})
             b = dict(a, rows=896)
             turns = [dict(index=1, prefill_calls=[dict(rows=901), a]), dict(index=2, prefill_calls=[b])]
@@ -247,30 +248,35 @@ class PrefillTraceTests(unittest.TestCase):
             self.assertIs(self.gdn._full_z_kernel, build)
 
     def test_joint_trace_counts_one_full_z_and_no_left_projection(self):
+        for mode in ("pair", "packet"):
+            with self.subTest(mode=mode):
+                self._check_joint_trace(mode)
+
+    def _check_joint_trace(self, mode):
         def build(mode, depth):
             return lambda **kwargs: kwargs
 
         def run(*args):
             self.gdn._joint_z_kernel("single", True)
-            return self.gdn._joint_z_kernel("pair", True)(inputs=[42])
+            return self.gdn._joint_z_kernel(mode, True)(inputs=[42])
 
         with patch.object(self.gdn, "_FULL_K32", True, create=True), \
                 patch.object(self.gdn, "_full_z_kernel", self.gdn._finish_recurrence, create=True), \
-                patch.object(self.gdn, "_JOINT", "pair", create=True), \
+                patch.object(self.gdn, "_JOINT", mode, create=True), \
                 patch.object(self.gdn, "_joint_z_kernel", build, create=True):
             self.work = run
             backend = trace_prefill(self.base, self.dense, self.gdn)()
             backend.prefill_calls = []
             self.assertEqual(backend._prefill_chunks(*self.args), {"inputs": [42]})
-            self.assertEqual(backend.prefill_calls[0]["joint"], {"pair": 1})
+            self.assertEqual(backend.prefill_calls[0]["joint"], {mode: 1})
             self.assertEqual(backend.prefill_calls[0]["full_k32"], {"right": 1})
             self.work = lambda *args: None
             backend._prefill_chunks(*self.args)
             self.assertEqual(backend.prefill_calls[1]["joint"], {})
             self.assertEqual(backend.prefill_calls[1]["full_k32"], {})
-            self.work = lambda *args: self.gdn._joint_z_kernel("pair", False)(inputs=[])
+            self.work = lambda *args: self.gdn._joint_z_kernel(mode, False)(inputs=[])
             backend._prefill_chunks(*self.args)
-            self.assertEqual(backend.prefill_calls[2]["joint"], {"pair": 1})
+            self.assertEqual(backend.prefill_calls[2]["joint"], {mode: 1})
             self.assertEqual(backend.prefill_calls[2]["full_k32"], {})
             self.assertIs(self.gdn._joint_z_kernel, build)
 
