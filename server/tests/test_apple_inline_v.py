@@ -23,7 +23,7 @@ class _Linear(dict):
         self._mixed_prefill_tiles = self.weight, _Array((4096, 4096))
 
 
-def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None):
+def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None, warm=()):
     calls = []
 
     def kernel(*, name, **spec):
@@ -54,6 +54,8 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
         dense["_panel_rows"] = lambda packed, n: _Array((1, n))
         sys.modules["sash.apple_dense"] = SimpleNamespace(**dense)
         ops = runpy.run_module("sash.apple_gdn")
+        for mode in warm:
+            ops["_finish_recurrence"](mode)
         ops["split_tail"] = lambda left, right: _Array((1, 3, 8192))
 
         conv = _Array((8192, 4, 1))
@@ -115,7 +117,8 @@ class InlineVTests(unittest.TestCase):
 
     def test_split_z_together_and_alone(self):
         for rows in (895, 896):
-            for split, mode in (("1", "split"), ("shared", "shared")):
+            modes = (("1", "split", "split"), ("shared", "shared", "shared"), ("k32", "split", "k32"))
+            for split, front_mode, tail_mode in modes:
                 for setting, bias in ((None, None), ("1", "in_proj_qkv"), ("1", "in_proj_z"), ("1", None)):
                     with self.subTest(rows=rows, split=split, raw=setting, bias=bias):
                         calls, (_, final, z, history) = _run(rows, split=split, setting=setting, bias=bias)
@@ -123,8 +126,11 @@ class InlineVTests(unittest.TestCase):
                         inline = setting == "1" and not bias
                         suffix = "_raw_v" if inline else ""
                         self.assertEqual(conv.name, "lumine_gdn_left_qk" if inline else "lumine_gdn_head_conv")
-                        self.assertEqual(left.name, f"prefill_{mode}_z_front{suffix}")
-                        self.assertEqual(tail.name, f"prefill_{mode}_z_tail")
+                        self.assertEqual(left.name, f"prefill_{front_mode}_z_front{suffix}")
+                        self.assertEqual(tail.name, f"prefill_{tail_mode}_z_tail")
+                        self.assertEqual(tail.threadgroup, (128, 1, 1))
+                        self.assertIs(tail.inputs[0], left.inputs[0])
+                        self.assertIs(tail.inputs[1], left.inputs[2])
                         self.assertEqual((left.grid[0], tail.grid[0]), (65536, 45056))
                         self.assertEqual(left.inputs[3:5], conv.outputs[:2])
                         if inline:
@@ -140,10 +146,22 @@ class InlineVTests(unittest.TestCase):
                         self.assertEqual(z, (left.outputs[3], tail.outputs[3]))
                         self.assertEqual([part.shape for part in z], [(1, rows, 16, 128)] * 2)
 
+    def test_tail_cache_distinguishes_modes(self):
+        for mode, label in (("1", "split"), ("shared", "shared"), ("k32", "k32")):
+            with self.subTest(mode=mode):
+                calls, _ = _run(895, split=mode, wide=True, warm=("1", "shared", "k32"))
+                self.assertEqual(calls[-1].name, f"prefill_{label}_z_tail")
+
+    def test_k32_fallback(self):
+        for rows, split in ((895, "K32"), (896, "k32 "), (897, "k32"), (912, "k32"), (1792, "k32")):
+            with self.subTest(rows=rows, split=split):
+                calls, (_, _, z, _) = _run(rows, split=split)
+                self.assertNotIn("prefill_k32_z_tail", [call.name for call in calls])
+                self.assertEqual(z.shape, (1, rows, 32, 128))
 
     def test_split_z_requires_both_current_weights(self):
         for rows in (895, 896):
-            for mode in ("1", "shared"):
+            for mode in ("1", "shared", "k32"):
                 for stale, stale_z in ((True, False), (False, True), (True, True)):
                     with self.subTest(rows=rows, mode=mode, stale=stale, stale_z=stale_z):
                         calls, (_, _, z, _) = _run(rows, split=mode, stale=stale, stale_z=stale_z)

@@ -57,7 +57,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 | Variable | Values | Effect |
 |---|---|---|
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `strided`, `paired`, `square`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
-| `LUMINE_SPLIT_Z` | `1`, `shared` | Divide the recurrent Z projection into two halves. Read the weights directly or share each pair of tiles across four SIMD groups. Requires the BF16 prefill cache and matching packed weights. |
+| `LUMINE_SPLIT_Z` | `1`, `shared`, `k32` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use a 32-term step for the second half (`k32`). Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
@@ -67,9 +67,11 @@ For the 895- and 896-row schedules, compare `paired` and `square` with `depth32`
 
 To compare shared weights, run the same frames with `depth64_shared` and `depth32`. Both compute 64 rows and 16 output channels per SIMD group. With `depth64_shared`, adjacent groups in a 64-thread block load the gate and up weights together. Two alternating 4 KiB banks hold 64 terms per step. This saves duplicate device reads and adds a barrier at each step. Check the output bits and measure the full prefill before choosing a setting.
 
+To compare direct Z schedules on 895- and 896-row frames, set `LUMINE_PACKED_PREFILL=1` and start a fresh process for each of `LUMINE_SPLIT_Z=1` and `LUMINE_SPLIT_Z=k32`. Both use the same first kernel. In the second kernel, `k32` reuses a 32-row activation tile for two adjacent 32-channel products. Compare both BF16 Z halves, the FP32 recurrent state and the saved history bit for bit before measuring full prefill latency.
+
 For inline V alone, set `LUMINE_GDN_RAW_V=1` and `LUMINE_PACKED_PREFILL=1` before startup. Leave `LUMINE_SPLIT_Z` unset. Each four-tap convolution result is rounded to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane.
 
-To combine inline V with split Z on 895- and 896-row frames, also set `LUMINE_SPLIT_Z=1` or `LUMINE_SPLIT_Z=shared`. Both projections need current packed weights. The first recurrent kernel computes V while projecting the other heads and the first half of Z. The second keeps its original state and history writes. If only split Z is eligible, the first kernel reads separately computed V values. Check both new and retained recurrent states on identical frames before comparing timings.
+To combine inline V with split Z on 895- and 896-row frames, also set `LUMINE_SPLIT_Z` to `1`, `shared` or `k32`. Both projections need current packed weights. The first recurrent kernel computes V while projecting the other heads and the first half of Z. The second keeps its original state and history writes. If only split Z is eligible, the first kernel reads separately computed V values. Check both new and retained recurrent states on identical frames before comparing timings.
 
 This example combines the depth32 gate, shared Z tiles and joint query projection.
 

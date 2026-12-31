@@ -311,8 +311,8 @@ class PairedZTests(unittest.TestCase):
                                 check("inline history", next_history, src[:, -3:])
                                 check("inline Z", raw_z, z)
 
-                                for mode, raw in (("1", False), ("shared", False),
-                                                  ("1", True), ("shared", True)):
+                                for mode, raw in (("1", False), ("shared", False), ("k32", False),
+                                                  ("1", True), ("shared", True), ("k32", True)):
                                     with (patch.dict(vars(qkv), _mixed_prefill_tiles=(qkv.weight, tiles[0])),
                                           patch.dict(vars(gate), _mixed_prefill_tiles=(gate.weight, tiles[1])),
                                           patch.object(apple_gdn, "_split_z", mode),
@@ -327,7 +327,7 @@ class PairedZTests(unittest.TestCase):
                                     self.assertEqual(tail.call_count, front.call_count)
                                     if rows != 897:
                                         front.assert_called_once_with(mode == "shared", raw_v=raw)
-                                        tail.assert_called_once_with(mode == "shared")
+                                        tail.assert_called_once_with(mode)
                                     check("projection state", next_state, final)
                                     check("projection history", next_history, src[:, -3:])
                                     check("projection recurrence", mx.concatenate(parts, axis=2), y)
@@ -415,6 +415,20 @@ class SplitProjectionLayoutTests(unittest.TestCase):
             slots = [(step // 2) & 1 for step in range(0, 256, 2)]
             self.assertTrue(all(a != b for a, b in zip(slots, slots[1:])))
             self.assertEqual(2 * 2 * columns * 32 * 16, 12288 if columns == 6 else 8192)
+
+    def test_k32_fragment_order(self):
+        # A is row-major in 16x16 fragments. The transposed weight operand
+        # advances the column first. Both products reuse the same A fragments.
+        seen = {(m, n): [] for m in range(2) for n in range(4)}
+        for step in range(128):
+            act = [(2 * step + d) * 4 + m for m in range(2) for d in range(2)]
+            for pair in range(2):
+                coeff = [(2 * step + d) * 4 + pair * 2 + n for d in range(2) for n in range(2)]
+                for m in range(2):
+                    for n in range(2):
+                        seen[m, pair * 2 + n].extend((act[m * 2 + d], coeff[d * 2 + n]) for d in range(2))
+        for (m, n), fragments in seen.items():
+            self.assertEqual(fragments, [(p * 4 + m, p * 4 + n) for p in range(256)])
 
     def test_second_weight_panel(self):
         # Adjacent 32-channel projections share one 64-channel weight tile.

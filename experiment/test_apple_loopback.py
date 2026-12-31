@@ -12,17 +12,19 @@ class PrefillOptionTests(unittest.TestCase):
     def test_requested_schedules(self):
         for gate, split, label in (("rectangular", "1", "direct"), ("depth32", "shared", "shared"),
                                    ("strided", "1", "direct"), ("paired", "1", "direct"),
-                                   ("square", "shared", "shared"), ("depth64_shared", "1", "direct")):
+                                   ("square", "shared", "shared"), ("depth64_shared", "1", "direct"),
+                                   ("depth32", "k32", "k32")):
             with self.subTest(gate=gate, split=split), patch.dict(
                     os.environ, clear=True, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
                 self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True,
                                                           compact_gate=False, inline_v=False))
 
     def test_inline_v_request_with_split_z(self):
-        with patch.dict(os.environ, LUMINE_GDN_RAW_V="1", LUMINE_SPLIT_Z="shared", clear=True):
-            options = requested_prefill()
-            self.assertTrue(options["inline_v"])
-            self.assertEqual(options["split_z"], "shared")
+        for mode in ("shared", "k32"):
+            with self.subTest(mode=mode), patch.dict(os.environ, LUMINE_GDN_RAW_V="1", LUMINE_SPLIT_Z=mode, clear=True):
+                options = requested_prefill()
+                self.assertTrue(options["inline_v"])
+                self.assertEqual(options["split_z"], mode)
 
     def test_compact_gate_requests_joint_projection(self):
         with patch.dict(os.environ, LUMINE_QUERY_PANELS="compact", clear=True):
