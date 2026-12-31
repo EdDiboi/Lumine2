@@ -50,7 +50,7 @@ def requested_prefill():
     if right in ("1", "quartet", "quartet16"):
         options["right_v"] = "right" if right == "1" else right
     joint = os.environ.get("LUMINE_GDN_JOINT")
-    if joint in ("1", "pair", "shared", "span16", "packed16", "xor16"):
+    if joint in ("1", "pair", "shared", "span16", "packed16", "xor16", "head", "zip", "decay"):
         options["joint"] = "single" if joint == "1" else joint
     if down in DOWN_LAYOUTS:
         options["down"] = down

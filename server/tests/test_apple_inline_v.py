@@ -118,6 +118,44 @@ class JointRecurrenceTests(unittest.TestCase):
                         self.assertEqual(z.shape, (1, n, 32, 128))
                         self.assertIs(history, body.outputs[4])
 
+    def test_head_order_operands(self):
+        for n in (895, 896):
+            for full, side in (("", "original"), ("1", "depth")):
+                for mode in ("head", "zip", "decay"):
+                    with self.subTest(rows=n, full=full, mode=mode):
+                        calls, (y, state, z, tail) = _run(n, setting=None, full=full, joint=mode)
+                        front, qk, body = calls
+                        raw, beta, g = front.outputs
+                        self.assertEqual(qk.name, "prepare_recurrence_" + mode)
+                        self.assertIs(qk.inputs[1], raw)
+                        self.assertEqual(qk.grid, (114688, 1, 1))
+                        self.assertEqual(qk.threadgroup, (128, 1, 1))
+                        self.assertEqual(qk.inputs[4:], [g, beta] if mode == "decay" else [])
+                        shapes = [(1, 16, n, 128)] * 2 if mode == "head" else [(1, 16, n, 32, 2, 4)]
+                        types = ["bf16"] * len(shapes)
+                        vectors = qk.outputs[:len(shapes)]
+                        controls = [g, beta]
+                        if mode == "decay":
+                            controls = qk.outputs[1:]
+                            shapes.append((1, 32, n, 2))
+                            types.append("fp32")
+                        self.assertEqual(qk.output_shapes, shapes)
+                        self.assertEqual(qk.output_dtypes, types)
+                        self.assertEqual(body.name, f"local_recurrence_{side}_{mode}")
+                        self.assertEqual(body.grid, (75264, 1, 1))
+                        self.assertEqual(body.threadgroup, (256, 1, 1))
+                        self.assertEqual(body.inputs[2:-2],
+                                         [*vectors, qk.inputs[0], *qk.inputs[2:4], *controls])
+                        self.assertIs(body.inputs[-1], raw)
+                        self.assertEqual(list(y), body.outputs[:2])
+                        self.assertIs(state, body.outputs[2])
+                        self.assertEqual(z.shape, (1, n, 32, 128))
+                        self.assertIs(tail, body.outputs[4])
+                        source = body.spec["source"]
+                        self.assertIn("((h >> 1) * T + at) * 32u + lane", source)
+                        self.assertEqual("float2 controls" in source, mode == "decay")
+                        self.assertEqual("uint4*)pairs" in source, mode != "head")
+
     def test_joint_query_windows(self):
         for mode in ("pair", "shared", "span16", "packed16", "xor16"):
             with self.subTest(mode=mode):
@@ -151,7 +189,7 @@ class JointRecurrenceTests(unittest.TestCase):
                 with self.subTest(rows=n, options=options):
                     kwargs = {"setting": None, **options}
                     old, _ = _run(n, **kwargs)
-                    for mode in ("shared", "span16", "packed16", "xor16"):
+                    for mode in ("shared", "span16", "packed16", "xor16", "head", "zip", "decay"):
                         new, _ = _run(n, joint=mode, **kwargs)
                         self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in old],
                                          [(c.name, c.spec, c.template, c.grid) for c in new], mode)

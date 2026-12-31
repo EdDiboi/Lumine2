@@ -74,7 +74,7 @@ _head_conv_prefix = """
 #endif
 """
 
-_head_conv_math = """    uint local0 = (qk ? head : head * 2) * 32 + lane;
+_head_conv_body = """    uint local0 = (qk ? head : head * 2) * 32 + lane;
     uint full0 = local0 + (qk ? FIRST * 16 : (32 - H + FIRST) * 32);
     auto w = reinterpret_cast<const device bfloat4*>(weight);
     auto x = reinterpret_cast<const device bfloat4*>(src);
@@ -133,7 +133,8 @@ _head_conv_math = """    uint local0 = (qk ? head : head * 2) * 32 + lane;
             }
         }
         if (qk) {
-            reinterpret_cast<device bfloat4*>(q)[t * (16 * H) + local0] = y[0];
+"""
+_head_conv_math = _head_conv_body + """            reinterpret_cast<device bfloat4*>(q)[t * (16 * H) + local0] = y[0];
             reinterpret_cast<device bfloat4*>(k)[t * (16 * H) + local0] = y[1];
         }"""
 
@@ -163,18 +164,54 @@ _image_conv = mx.fast.metal_kernel(
 )
 
 
-@lru_cache(maxsize=2)
-def _left_qk_kernel(full=False):
+_HEAD_ORDER = ("head", "zip", "decay")
+_PAIRED_QK = ("zip", "decay")
+
+
+def _head_store(mode):
+    """One SIMD group owns a query head and the corresponding two value heads."""
+    position = """            const uint pos = (head * T + t) * 32u + lane;
+"""
+    if mode == "head":
+        return position + """            reinterpret_cast<device bfloat4*>(q)[pos] = y[0];
+            reinterpret_cast<device bfloat4*>(k)[pos] = y[1];"""
+    pairs = """            reinterpret_cast<device uint4*>(pairs)[pos] =
+                uint4(as_type<uint2>(y[1]), as_type<uint2>(y[0]));"""
+    if mode == "decay":
+        pairs += """
+            if (lane < 2u) {
+                const uint value_head = 2u * head + lane;
+                const uint input_pos = t * 32u + value_head;
+                reinterpret_cast<device float2*>(control)[value_head * T + t] =
+                    float2(g[input_pos], float(beta[input_pos]));
+            }"""
+    return position + pairs
+
+
+@lru_cache(maxsize=5)
+def _left_qk_kernel(full=False, layout=None):
     # H controls the input stride and K displacement. Only launch Q/K groups.
     groups = 16 if full else 8
+    name = "lumine_gdn_full_qk" if full else "lumine_gdn_left_qk"
+    inputs = ["prev", "src", "weight", "lut"]
+    outputs = ["q", "k"]
+    body = _head_conv_math
+    if layout is not None:
+        if not full or layout not in _HEAD_ORDER:
+            raise ValueError("Per-head operands require a full Q/K projection")
+        name = "prepare_recurrence_" + layout
+        body = _head_conv_body + _head_store(layout) + "\n        }"
+        if layout in _PAIRED_QK:
+            outputs = ["pairs"]
+        if layout == "decay":
+            inputs.extend(("g", "beta"))
+            outputs.append("control")
     return mx.fast.metal_kernel(
-        name="lumine_gdn_full_qk" if full else "lumine_gdn_left_qk",
-        input_names=["prev", "src", "weight", "lut"],
-        output_names=["q", "k"],
+        name=name, input_names=inputs, output_names=outputs,
         source=_head_conv_prefix + f"""    uint t0 = (row / {groups}) * D;
     uint head = row % {groups};
     constexpr bool qk = true;
-""" + _head_conv_math + """
+""" + body + """
     }
     """,
     )
@@ -1254,7 +1291,8 @@ def _finish_recurrence(mode):
 
 
 _JOINT_MODES = {"1": "single", "pair": "pair", "shared": "shared",
-                "span16": "span16", "packed16": "packed16", "xor16": "xor16"}
+                "span16": "span16", "packed16": "packed16", "xor16": "xor16",
+                **{layout: layout for layout in _HEAD_ORDER}}
 _JOINT = _JOINT_MODES.get(getenv("LUMINE_GDN_JOINT"))
 
 
@@ -1285,7 +1323,12 @@ _packed_slots = """
 
 def _window_load(mode):
     word = "(ch * 2u + ((lane >> 2) & 1u))" if mode == "xor16" else "lane"
-    if mode == "span16":
+    address = f"at * 512u + (h >> 1) * 32u + {word}"
+    if mode in _HEAD_ORDER:
+        address = "((h >> 1) * T + at) * 32u + lane"
+    if mode in _PAIRED_QK:
+        write = "                packed_qk[dst] = ((const device uint4*)pairs)[src];"
+    elif mode == "span16":
         write = """                shared_key[dst] = ((const device bfloat4*)k)[src];
                 shared_query[dst] = ((const device bfloat4*)q)[src];"""
     else:
@@ -1300,7 +1343,7 @@ def _window_load(mode):
             for (uint copy = 0; copy < 2; ++copy) {{
                 const uint dst = tid + 256u*copy;
                 const uint at = min(t + (dst >> 5), T - 1u);
-                const uint src = at * 512u + (h >> 1) * 32u + {word};
+                const uint src = {address};
 {write}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1344,7 +1387,12 @@ def _joint_body(mode):
     group = "        if ((t & 3u) == 0u)"
     code = code.replace(group, load + group)
     offset = "uint off = t * (8 * heads) + key;"
-    if mode in ("packed16", "xor16"):
+    if mode == "decay":
+        code = code.replace("float gate = g[t * 32 + first + h];",
+                            "float2 controls = ((const device float2*)control)[(first + h) * T + t];\n"
+                            "        float gate = controls.x;")
+        code = code.replace("float(beta[t * 32 + first + h])", "controls.y")
+    if mode in ("packed16", "xor16", *_HEAD_ORDER):
         read = ("        auto kk = (const device bfloat4*)k + 2 * off;\n"
                 "        auto qq = (const device bfloat4*)q + 2 * off;")
         return code.replace(f"        {offset}\n", "").replace(read, _packed_read(mode))
@@ -1354,7 +1402,7 @@ def _joint_body(mode):
             .replace("(const device bfloat4*)q + 2 * off", "shared_query + 2 * off"))
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=18)
 def _joint_z_kernel(mode, depth):
     """Update all 32 heads, save three full history rows and project Z."""
     from sash.apple_affine import _header
@@ -1365,7 +1413,7 @@ def _joint_z_kernel(mode, depth):
     # SIMD groups per head to each block, with eight groups for a pair.
     simds = 4 if mode == "single" else 8
     head = "gid >> 2" if simds == 4 else "((gid >> 2) << 1) + (sg >> 2)"
-    window = mode in ("span16", "packed16", "xor16")
+    window = mode in ("span16", "packed16", "xor16", *_HEAD_ORDER)
     name = "prefill_window" if window else "prefill_full_heads"
     side = "depth" if depth else "original"
     start = _z_coordinates.lstrip("\n") + """
@@ -1373,6 +1421,15 @@ def _joint_z_kernel(mode, depth):
     uint sg = simdgroup_index_in_threadgroup;
     uint T = q_shape[1];
 """
+    qk = ["q", "k"]
+    gates = ["g", "beta"]
+    if mode in _HEAD_ORDER:
+        name = "local_recurrence"
+        if mode in _PAIRED_QK:
+            qk = ["pairs"]
+        if mode == "decay":
+            gates = ["control"]
+        start = start.replace("q_shape[1]", f"{qk[0]}_shape[2]")
     if mode == "shared":
         start += _shared_slots
     elif mode == "span16":
@@ -1381,7 +1438,7 @@ def _joint_z_kernel(mode, depth):
         start += _packed_slots
     return mx.fast.metal_kernel(
         name=f"{name}_{side}_{mode}",
-        input_names=["x", "w", "q", "k", "vprev", "vweight", "vlut", "g", "beta", "initial", "raw"],
+        input_names=["x", "w", *qk, "vprev", "vweight", "vlut", *gates, "initial", "raw"],
         output_names=["y0", "y1", "final", "z", "history"], header=_header,
         source=start + f"""
     constexpr uint first = 0;
@@ -1437,16 +1494,32 @@ def _joint_update(gdn, x, panel, initial, prev, lut):
     if prev is None:
         prev = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
     raw, beta, g = dense_gdn_qkv(gdn, x, panel, activate=True, joint=True)
-    q, k = _left_qk_kernel(full=True)(
-        inputs=[prev, raw, weight, lut],
+    layout = _JOINT if _JOINT in _HEAD_ORDER else None
+    controls = [g, beta]
+    inputs = [prev, raw, weight, lut]
+    shapes = [(1, length, 16, 128)] * 2
+    types = [mx.bfloat16] * 2
+    if layout == "head":
+        shapes = [(1, 16, length, 128)] * 2
+    if layout in _PAIRED_QK:
+        # Each vector contains four K channels followed by four Q channels.
+        shapes = [(1, 16, length, 32, 2, 4)]
+        types = [mx.bfloat16]
+    if layout == "decay":
+        inputs.extend(controls)
+        shapes.append((1, 32, length, 2))
+        types.append(mx.float32)
+    qk = _left_qk_kernel(full=True, layout=layout)(
+        inputs=inputs,
         template=[("FIRST", 0), ("H", 32), ("D", 4)],
         grid=(114688, 1, 1), threadgroup=(128, 1, 1),
-        output_shapes=[(1, length, 16, 128)] * 2,
-        output_dtypes=[mx.bfloat16] * 2,
+        output_shapes=shapes, output_dtypes=types,
     )
+    if layout == "decay":
+        qk, controls = qk[:1], qk[1:]
     # 512 recurrent groups, 48 history groups and 28 * 64 Z groups.
     y0, y1, state, z, tail = _joint_z_kernel(_JOINT, _FULL_K32)(
-        inputs=[panel, gdn.in_proj_z._mixed_prefill_tiles[1], q, k, prev, weight, lut, g, beta, initial, raw],
+        inputs=[panel, gdn.in_proj_z._mixed_prefill_tiles[1], *qk, prev, weight, lut, *controls, initial, raw],
         template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2), ("PANEL", True), ("ROW_TILES", 28)],
         grid=(75264, 1, 1), threadgroup=(128 if _JOINT == "single" else 256, 1, 1),
         output_shapes=[(1, length, 16, 128)] * 2 + [(1, 32, 128, 128), x.shape, (1, 3, 8192)],
