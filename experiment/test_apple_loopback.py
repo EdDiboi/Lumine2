@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from experiment.benchmark_apple_loopback import (
-    check, gpu_interval, gpu_sample, requested_prefill, summarize, trace_prefill,
+    arguments, check, check_joint, gpu_interval, gpu_sample, joint_request, requested_prefill, summarize, trace_prefill,
 )
 
 
@@ -31,6 +31,12 @@ class PrefillOptionTests(unittest.TestCase):
                     os.environ, clear=True, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
                 self.assertEqual(requested_prefill(), dict(gate=gate, output="default", split_z=label, query_panels=True,
                                                           compact_gate=False, inline_v=False))
+
+    def test_joint_request(self):
+        for mode in ("1", "pair", "shared", "", "0", "unknown"):
+            with self.subTest(mode=mode), patch.dict(os.environ, clear=True, LUMINE_GDN_JOINT=mode):
+                expected = {"1": "single", "pair": "pair", "shared": "shared"}.get(mode)
+                self.assertEqual(requested_prefill().get("joint"), expected)
 
     def test_right_v_request(self):
         for mode in ("1", "quartet", "quartet16", "", "0", "unknown"):
@@ -85,6 +91,45 @@ class PrefillOptionTests(unittest.TestCase):
                 self.assertEqual(requested_prefill(), dict(gate="default", output="default", split_z="default",
                                                           query_panels=False,
                                                           compact_gate=False, inline_v=False))
+
+
+class JointVerificationTests(unittest.TestCase):
+    def test_diagnostic_enables_tracing(self):
+        argv = ["loopback", "--model-path", ".", "--frames-dir", ".", "--output", "unused.json", "--require-joint"]
+        env = {"LUMINE_PACKED_PREFILL": "1", "LUMINE_GDN_JOINT": "pair"}
+        with patch("sys.argv", argv), patch.dict(os.environ, env, clear=True), patch("pathlib.Path.exists", return_value=False):
+            args = arguments()
+            self.assertTrue(args.require_joint)
+            self.assertTrue(args.trace_prefill)
+
+    def test_reject_unavailable_combinations(self):
+        env = {"LUMINE_PACKED_PREFILL": "1", "LUMINE_GDN_JOINT": "shared"}
+        for key, value in (("LUMINE_PACKED_PREFILL", "0"), ("LUMINE_GDN_JOINT", "single"),
+                           ("LUMINE_SPLIT_Z", "0"), ("LUMINE_SPLIT_Z", "k32"), ("LUMINE_GDN_RAW_V", "1"),
+                           ("LUMINE_GDN_RIGHT_V", "quartet")):
+            with self.subTest(key=key, value=value), patch.dict(os.environ, dict(env, **{key: value}), clear=True):
+                with self.assertRaises(ValueError):
+                    joint_request(requested_prefill())
+
+    def test_every_full_panel_is_checked(self):
+        for mode in ("single", "pair", "shared"):
+            a = dict(rows=895, joint={mode: 23})
+            b = dict(a, rows=896)
+            turns = [dict(index=1, prefill_calls=[dict(rows=901), a]), dict(index=2, prefill_calls=[b])]
+            self.assertEqual(check_joint(turns, mode, False), 2)
+            with self.assertRaises(ValueError):
+                check_joint(turns, mode, True)
+            a["full_k32"] = b["full_k32"] = {"right": 23}
+            self.assertEqual(check_joint(turns, mode, True), 2)
+            for wrong in ({}, {mode: 22}, {mode: 24}, {mode: 23, "other": 1}, {"other": 23}):
+                b["joint"] = wrong
+                with self.assertRaisesRegex(ValueError, "frame 2"):
+                    check_joint(turns, mode, True)
+
+    def test_reject_empty_diagnostic(self):
+        for calls in ([], [dict(rows=894)], [dict(rows=896)], [dict(rows=895, joint={})]):
+            with self.assertRaises(ValueError):
+                check_joint([dict(index=1, prefill_calls=calls)], "pair", False)
 
 
 class PrefillTraceTests(unittest.TestCase):
@@ -169,6 +214,34 @@ class PrefillTraceTests(unittest.TestCase):
             backend._prefill_chunks(*self.args)
             self.assertEqual(backend.prefill_calls[1]["full_k32"], {})
             self.assertIs(self.gdn._full_z_kernel, build)
+
+    def test_joint_trace_counts_one_full_z_and_no_left_projection(self):
+        def build(mode, depth):
+            return lambda **kwargs: kwargs
+
+        def run(*args):
+            self.gdn._joint_z_kernel("single", True)
+            return self.gdn._joint_z_kernel("pair", True)(inputs=[42])
+
+        with patch.object(self.gdn, "_FULL_K32", True, create=True), \
+                patch.object(self.gdn, "_full_z_kernel", self.gdn._finish_recurrence, create=True), \
+                patch.object(self.gdn, "_JOINT", "pair", create=True), \
+                patch.object(self.gdn, "_joint_z_kernel", build, create=True):
+            self.work = run
+            backend = trace_prefill(self.base, self.dense, self.gdn)()
+            backend.prefill_calls = []
+            self.assertEqual(backend._prefill_chunks(*self.args), {"inputs": [42]})
+            self.assertEqual(backend.prefill_calls[0]["joint"], {"pair": 1})
+            self.assertEqual(backend.prefill_calls[0]["full_k32"], {"right": 1})
+            self.work = lambda *args: None
+            backend._prefill_chunks(*self.args)
+            self.assertEqual(backend.prefill_calls[1]["joint"], {})
+            self.assertEqual(backend.prefill_calls[1]["full_k32"], {})
+            self.work = lambda *args: self.gdn._joint_z_kernel("pair", False)(inputs=[])
+            backend._prefill_chunks(*self.args)
+            self.assertEqual(backend.prefill_calls[2]["joint"], {"pair": 1})
+            self.assertEqual(backend.prefill_calls[2]["full_k32"], {})
+            self.assertIs(self.gdn._joint_z_kernel, build)
 
     def test_right_v_counts_only_calls_and_reports_depth(self):
         def build(mode, depth):

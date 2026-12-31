@@ -23,7 +23,8 @@ class _Linear(dict):
         self._mixed_prefill_tiles = self.weight, _Array((4096, 4096))
 
 
-def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None, warm=(), full="", right=""):
+def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None, warm=(), full="", right="",
+         joint="", training=False):
     calls = []
 
     def kernel(*, name, **spec):
@@ -45,6 +46,7 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
                "mlx_vlm.models.qwen3_5.gated_delta": delta}
     with patch.dict(sys.modules, modules), patch.dict(os.environ, LUMINE_SPLIT_Z=split, LUMINE_GDN_FULL_K32=full):
         os.environ["LUMINE_GDN_RIGHT_V"] = right
+        os.environ["LUMINE_GDN_JOINT"] = joint
         os.environ.pop("LUMINE_GDN_RAW_V", None)
         if setting is not None:
             os.environ["LUMINE_GDN_RAW_V"] = setting
@@ -60,8 +62,8 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
         ops["split_tail"] = lambda left, right: _Array((1, 3, 8192))
 
         conv = _Array((8192, 4, 1))
-        gate = SimpleNamespace(weight=_Array((32, 4096)))
-        gdn = SimpleNamespace(in_proj_qkv=_Linear(8192), in_proj_z=_Linear(4096),
+        gate = _Linear(32)
+        gdn = SimpleNamespace(in_proj_qkv=_Linear(8192), in_proj_z=_Linear(4096), training=training,
                               in_proj_a=gate, in_proj_b=gate, A_log=_Array((32,)), dt_bias=_Array((32,)),
                               conv1d=SimpleNamespace(weight=conv), _lumine_conv=(conv, _Array((4, 8192))))
         if bias:
@@ -79,6 +81,55 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False,
                                          _Array((1, 32, 128, 128), mx.float32),
                                          _Array((1, 3, 8192)), _Array((65536,)))
     return calls, result
+
+
+class JointRecurrenceTests(unittest.TestCase):
+    def test_canonical_qkv_and_cache(self):
+        for n in (895, 896):
+            for full, side in (("", "original"), ("1", "depth")):
+                for mode, label in (("1", "single"), ("pair", "pair"), ("shared", "shared")):
+                    with self.subTest(rows=n, full=full, mode=mode):
+                        calls, (y, state, z, history) = _run(n, setting=None, full=full, joint=mode)
+                        front, qk, body = calls
+                        self.assertEqual(front.name, "prefill_panel_dense_qkv_activated")
+                        self.assertEqual(dict(front.template), {"K": 4096, "N": 8192, "TM": 2})
+                        self.assertEqual(front.grid, (118272, 1, 1))
+                        self.assertEqual(front.threadgroup, (64, 1, 1))
+                        raw, beta, g = front.outputs
+                        self.assertEqual(raw.shape, (1, n, 8192))
+                        self.assertEqual(qk.name, "lumine_gdn_full_qk")
+                        self.assertEqual(dict(qk.template), {"FIRST": 0, "H": 32, "D": 4})
+                        self.assertEqual(qk.grid, (114688, 1, 1))
+                        self.assertEqual(qk.output_shapes, [(1, n, 16, 128)] * 2)
+                        self.assertIs(qk.inputs[1], raw)
+                        self.assertEqual(body.name, f"prefill_full_heads_{side}_{label}")
+                        self.assertEqual(body.grid, (75264, 1, 1))
+                        self.assertEqual(body.threadgroup, (128 if mode == "1" else 256, 1, 1))
+                        self.assertEqual(body.inputs[2:9],
+                                         [*qk.outputs, qk.inputs[0], *qk.inputs[2:], g, beta])
+                        self.assertIs(body.inputs[-1], raw)
+                        self.assertEqual(body.output_shapes, [(1, n, 16, 128)] * 2 +
+                                         [(1, 32, 128, 128), (1, n, 4096), (1, 3, 8192)])
+                        self.assertEqual(body.output_dtypes, ["bf16", "bf16", "fp32", "bf16", "bf16"])
+                        self.assertEqual(list(y), body.outputs[:2])
+                        self.assertIs(state, body.outputs[2])
+                        self.assertEqual(z.shape, (1, n, 32, 128))
+                        self.assertIs(history, body.outputs[4])
+
+    def test_joint_falls_back_before_projection(self):
+        cases = [{"wide": True}, {"training": True}, {"stale": True}, {"stale_z": True},
+                 {"bias": "in_proj_qkv"}, {"bias": "in_proj_z"}, {"bias": "in_proj_a"},
+                 {"bias": "in_proj_b"}, {"setting": "1"}, {"right": "quartet"}, {"split": "1"},
+                 {"split": "k32_right"}, {"split": "unknown"}]
+        for n, choices in ((895, cases), (896, cases), (897, [{}]), (1792, [{}])):
+            for options in choices:
+                with self.subTest(rows=n, options=options):
+                    kwargs = {"setting": None, **options}
+                    old, _ = _run(n, **kwargs)
+                    new, _ = _run(n, joint="shared", **kwargs)
+                    self.assertEqual([(c.name, c.spec, c.template, c.grid) for c in old],
+                                     [(c.name, c.spec, c.template, c.grid) for c in new])
+        self.assertEqual(len(_run(896, setting=None, joint="unknown")[0]), 5)
 
 
 class FullProjectionTests(unittest.TestCase):

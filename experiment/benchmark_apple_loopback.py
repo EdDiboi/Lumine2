@@ -49,9 +49,39 @@ def requested_prefill():
     right = os.environ.get("LUMINE_GDN_RIGHT_V")
     if right in ("1", "quartet", "quartet16"):
         options["right_v"] = "right" if right == "1" else right
+    joint = os.environ.get("LUMINE_GDN_JOINT")
+    if joint in ("1", "pair", "shared"):
+        options["joint"] = "single" if joint == "1" else joint
     if down in DOWN_LAYOUTS:
         options["down"] = down
     return options
+
+
+def joint_request(options):
+    """Check a diagnostic request before loading the checkpoint."""
+    if "joint" not in options or os.environ.get("LUMINE_PACKED_PREFILL") != "1":
+        raise ValueError("Joint verification needs LUMINE_PACKED_PREFILL=1 and LUMINE_GDN_JOINT=1, pair or shared")
+    if os.environ.get("LUMINE_SPLIT_Z") or options["inline_v"] or "right_v" in options:
+        raise ValueError("Unset LUMINE_SPLIT_Z and the inline V settings for joint verification")
+    return options["joint"]
+
+
+def check_joint(turns, mode, full_k32):
+    """Check graph selection on every full active panel in this diagnostic replay."""
+    panels = 0
+    for turn in turns:
+        for call in turn["prefill_calls"]:
+            if call["rows"] not in (895, 896):
+                continue
+            # The first of 24 recurrent layers retains its image path.
+            counts = call.get("joint", {})
+            if (counts != {mode: 23} or type(counts[mode]) is not int
+                    or call.get("full_k32", {}) != ({"right": 23} if full_k32 else {})):
+                raise ValueError(f"Unexpected joint selection at frame {turn['index']} with {call['rows']} rows")
+            panels += 1
+    if not panels:
+        raise ValueError("Joint verification needs an active panel of 895 or 896 rows")
+    return panels
 
 
 def arguments():
@@ -67,11 +97,19 @@ def arguments():
     parser.add_argument("--prepare-next-frame", action="store_true")
     parser.add_argument("--trace-prefill", action="store_true",
                         help="Count projection and split-Z graph calls per prefill. Diagnostic runs affect timings.")
+    parser.add_argument("--require-joint", action="store_true",
+                        help="Enable tracing and require 23 joint calls on every full active panel")
     parser.add_argument("--gpu-accounting", action="store_true",
                         help="Report GPU time for this process and other clients during the replay")
     parser.add_argument("--output", type=Path, required=True, help="New JSON report")
     parser.add_argument("--reference", type=Path, help="Check exact agreement with a previous run")
     args = parser.parse_args()
+    if args.require_joint:
+        args.trace_prefill = True
+        try:
+            joint_request(requested_prefill())
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.frames < 3 or args.offset < 0:
         parser.error("Supply at least three frames and a nonnegative offset")
     if not 0 <= args.gap_ms < 60000:
@@ -246,6 +284,7 @@ def trace_prefill(backend, dense, gdn):
     trace_down = getattr(dense, "_prefill_down", None) in DOWN_LAYOUTS
     trace_full = getattr(gdn, "_FULL_K32", False)
     trace_right = getattr(gdn, "_RIGHT_V", None) is not None
+    trace_joint = getattr(gdn, "_JOINT", None) is not None
 
     def counted(kernel, counts, label):
         def call(*args, **kwargs):
@@ -321,6 +360,14 @@ def trace_prefill(backend, dense, gdn):
                     full = {}
                     wrapped = factory(gdn._full_z_kernel, full, lambda stage: stage)
                     stack.enter_context(patch.object(gdn, "_full_z_kernel", wrapped))
+                if trace_joint:
+                    joint = {}
+                    build = gdn._joint_z_kernel
+                    if trace_full:
+                        # Only the Z projection can use K32 in this path.
+                        build = factory(build, full, lambda mode, depth: "right" if depth else None)
+                    wrapped = factory(build, joint, lambda mode, depth: mode)
+                    stack.enter_context(patch.object(gdn, "_joint_z_kernel", wrapped))
                 if trace_right:
                     right = {}
                     wrapped = factory(gdn._right_z_kernel, right, lambda mode, depth: mode)
@@ -334,6 +381,8 @@ def trace_prefill(backend, dense, gdn):
                     stack.enter_context(patch.object(gdn, attr, wrapped))
                 result = super()._prefill_chunks(*args)
             calls = dict(rows=stop - start, gate=gates, output=outputs, split_front=fronts, split_tail=tails)
+            if trace_joint:
+                calls["joint"] = joint
             if trace_right:
                 calls["right_v"] = right
                 if trace_full and right:
@@ -450,6 +499,10 @@ def replay(args):
         if calls is not None:
             turns[-1]["prefill_calls"] = calls
     summary = summarize(turns)
+    if getattr(args, "require_joint", False):
+        if runtime.get("packed_prefill") is not True:
+            raise ValueError("Packed recurrent weights were unavailable during joint verification")
+        summary["joint_panels"] = check_joint(turns, joint_request(requested), requested.get("full_k32", False))
     if getattr(args, "trace_prefill", False):
         summary["trace_prefill"] = True
     if getattr(args, "gpu_accounting", False):

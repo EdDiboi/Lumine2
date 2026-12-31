@@ -1183,20 +1183,26 @@ def _gdn_image_panel(rows, panel):
     return False
 
 
-def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False):
+def dense_gdn_qkv(gdn, x, packed, *, half=False, activate=False, joint=False):
     """Return QKV and the raw (b, a) or activated (beta, g) gates."""
     tiles, _, tm, _, _ = packed.shape
     rows = x.shape[1]
     width = 4096 if half else 8192
-    active = half and rows in (895, 896, 1791, 1792) and tm == 4
+    # Specialize an active full panel to the original 32-row product.
+    full = (joint and activate and not half and rows in (895, 896) and _panel_threads(rows, 64) == 64
+            and not getattr(gdn, "training", True) and _dense(gdn.in_proj_qkv, 4096, 8192)
+            and _dense(gdn.in_proj_b, 4096, 32) and _dense(gdn.in_proj_a, 4096, 32))
+    if joint and not full:
+        raise ValueError("Joint recurrence requires a full activated panel")
+    active = full or (half and rows in (895, 896, 1791, 1792) and tm == 4)
     shape_only = 895 <= rows <= 912 or (half and 1791 <= rows <= 1808)
     inputs = [packed, gdn.in_proj_qkv.weight, _panel_rows(packed, rows) if shape_only else x,
               gdn.in_proj_b.weight, gdn.in_proj_a.weight]
     if activate:
-        if (not half or not _gdn_image_panel(rows, packed) or packed.dtype != mx.bfloat16
+        if (not (half or full) or not _gdn_image_panel(rows, packed) or packed.dtype != mx.bfloat16
                 or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
                 or gdn.A_log.dtype != mx.bfloat16 or gdn.dt_bias.dtype != mx.bfloat16):
-            raise ValueError("Gate activation requires a split BF16 image panel")
+            raise ValueError("Gate activation requires an eligible BF16 image panel")
         inputs.extend((gdn.A_log, gdn.dt_bias))
     op = _qkv_activated if activate else _qkv_gates
     return op(

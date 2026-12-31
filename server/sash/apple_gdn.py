@@ -163,16 +163,16 @@ _image_conv = mx.fast.metal_kernel(
 )
 
 
-@lru_cache(maxsize=1)
-def _left_qk_kernel():
-    # Remove the V groups and output entirely. H=16 still controls both
-    # input stride and K displacement, even with only eight groups per tile.
+@lru_cache(maxsize=2)
+def _left_qk_kernel(full=False):
+    # H controls the input stride and K displacement. Only launch Q/K groups.
+    groups = 16 if full else 8
     return mx.fast.metal_kernel(
-        name="lumine_gdn_left_qk",
+        name="lumine_gdn_full_qk" if full else "lumine_gdn_left_qk",
         input_names=["prev", "src", "weight", "lut"],
         output_names=["q", "k"],
-        source=_head_conv_prefix + """    uint t0 = (row / 8) * D;
-    uint head = row % 8;
+        source=_head_conv_prefix + f"""    uint t0 = (row / {groups}) * D;
+    uint head = row % {groups};
     constexpr bool qk = true;
 """ + _head_conv_math + """
     }
@@ -782,7 +782,12 @@ def _make_z_kernel(*, store_cache, raw_v=False, full_stage=None, right_mode=None
 """ + recurrence + """        return;
     }
     uint tile = gid * 4 + sg - min(gid + 1, split) * nrec;
-    if constexpr (Z_START > 0) {
+""" + _z_product_source(full_stage),
+    )
+
+
+def _z_product_source(full_stage):
+    return """    if constexpr (Z_START > 0) {
         T -= Z_START;
         if (tile >= 64 * ((T + 31) / 32)) return;
     }
@@ -876,8 +881,7 @@ def _make_z_kernel(*, store_cache, raw_v=False, full_stage=None, right_mode=None
                 for (uint i = 0; i < 4; ++i) v4[i] = bfloat(acc[m][n][4 * h + i]);
                 *(device bfloat4*)(z + row * 4096 + tc * 64 + n * 16 + c) = v4;
             }
-    """,
-    )
+    """
 
 
 def paired_z(gdn, x, q, k, v, a, b, state, *, z_start=0):
@@ -1249,6 +1253,141 @@ def _finish_recurrence(mode):
     )
 
 
+_JOINT = {"1": "single", "pair": "pair", "shared": "shared"}.get(getenv("LUMINE_GDN_JOINT"))
+
+
+_shared_slots = """
+    threadgroup bfloat4 shared_query[256];
+    threadgroup bfloat4 shared_key[256];
+"""
+
+_shared_load = """
+        if ((t & 7u) == 0u) {
+            if (t) threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint src = min(t + (tid >> 5), T - 1u) * 512u + (h / 2u) * 32u + (tid & 31u);
+            shared_key[tid] = ((const device bfloat4*)k)[src];
+            shared_query[tid] = ((const device bfloat4*)q)[src];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+"""
+
+
+def _joint_body(shared):
+    """Read canonical QKV. Keep both recurrent outputs in their existing layout."""
+    # The full projection has all V channels after the 2,048 Q and 2,048 K channels.
+    code = (_quartet_body(True)
+            .replace("8192u + 6144u + row", "8192u + 4096u + row")
+            .replace("raw_right[tv * 4096u + 2048u + row]", "raw[tv * 8192u + 4096u + row]")
+            .replace("uint addr = t * (128 * heads) + row;", "uint addr = t * 2048u + (row & 2047u);")
+            .replace("if (ch < 4) y[addr]", "if (ch < 4) (h < 16u ? y0 : y1)[addr]"))
+    # The state is complete here. Each lane writes its own rows directly.
+    prefix, store = code.split("#ifdef STORE_CACHE")
+    code = prefix + store.split("#else\n")[1].replace("#endif\n", "")
+    if shared:
+        code = (code.replace("        if ((t & 3u) == 0u)", _shared_load + "        if ((t & 3u) == 0u)")
+                .replace("uint off = t * (8 * heads) + key;", "uint off = (t & 7u) * 16u + ch;")
+                .replace("(const device bfloat4*)k + 2 * off", "shared_key + 2 * off")
+                .replace("(const device bfloat4*)q + 2 * off", "shared_query + 2 * off"))
+    return code
+
+
+@lru_cache(maxsize=6)
+def _joint_z_kernel(mode, depth):
+    """Update all 32 heads, save three full history rows and project Z."""
+    from sash.apple_affine import _header
+
+    if mode not in ("single", "pair", "shared"):
+        raise ValueError("Invalid joint recurrence schedule")
+    # A pair of consecutive value heads uses the same Q and K. Assign four
+    # SIMD groups per head to each block, with eight groups for a pair.
+    simds = 4 if mode == "single" else 8
+    head = "gid >> 2" if simds == 4 else "((gid >> 2) << 1) + (sg >> 2)"
+    shared = mode == "shared"
+    side = "depth" if depth else "original"
+    start = _z_coordinates.lstrip("\n") + """
+    uint gid = threadgroup_position_in_grid.x;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint T = q_shape[1];
+"""
+    if shared:
+        start += _shared_slots
+    return mx.fast.metal_kernel(
+        name=f"prefill_full_heads_{side}_{mode}",
+        input_names=["x", "w", "q", "k", "vprev", "vweight", "vlut", "g", "beta", "initial", "raw"],
+        output_names=["y0", "y1", "final", "z", "history"], header=_header,
+        source=start + f"""
+    constexpr uint first = 0;
+    constexpr uint heads = 32;
+    constexpr uint nrec = {512 // simds};
+    constexpr uint copies = {48 // simds};
+    if (gid < nrec) {{
+        uint h = {head};
+        uint group = (gid & 3u) * 4u + (sg & 3u);
+    """ + _joint_body(shared) + f"""
+        return;
+    }}
+    if (gid < nrec + copies) {{
+        uint tid = (gid - nrec) * {simds * 32} + thread_position_in_threadgroup.x;
+        auto src = (const device uint4*)raw + (T - 3u) * 1024u;
+        auto dst = (device uint4*)history;
+        dst[tid] = src[tid];
+        dst[tid + 1536u] = src[tid + 1536u];
+        return;
+    }}
+    uint tile = (gid - nrec - copies) * {simds} + sg;
+""" + _z_product_source(depth),
+    )
+
+
+def _joint_update(gdn, x, panel, initial, prev, lut):
+    """Return None before any dispatch if a full active projection is unavailable."""
+    from sash.apple_affine import _dense
+    from sash.apple_dense import _panel_threads, dense_gdn_qkv
+
+    length = x.shape[1]
+    if (length not in (895, 896) or _panel_threads(length, 64) != 64 or getattr(gdn, "training", True)
+            or panel.shape != (14, 256, 4, 32, 8) or x.shape != (1, length, 4096)
+            or x.dtype != mx.bfloat16 or panel.dtype != mx.bfloat16
+            or gdn.A_log.shape != (32,) or gdn.dt_bias.shape != (32,)
+            or not _dense(gdn.in_proj_a, 4096, 32) or not _dense(gdn.in_proj_b, 4096, 32)
+            or lut.shape != (65536,) or lut.dtype != mx.bfloat16
+            or gdn.conv1d.weight.shape != (8192, 4, 1) or gdn.conv1d.weight.dtype != mx.bfloat16
+            or (prev is not None and (prev.shape != (1, 3, 8192) or prev.dtype != mx.bfloat16))
+            or (initial is not None and (initial.shape != (1, 32, 128, 128) or initial.dtype != mx.float32))):
+        return None
+    for proj, channels in ((gdn.in_proj_qkv, 8192), (gdn.in_proj_z, 4096)):
+        tiles = vars(proj).get("_mixed_prefill_tiles")
+        if (not _dense(proj, 4096, channels) or not isinstance(tiles, tuple) or len(tiles) != 2
+                or tiles[0] is not proj.weight or tiles[1].shape != (4096, 4096)
+                or tiles[1].dtype != mx.bfloat16):
+            return None
+    weight = _conv_weight(gdn)
+    if weight.shape != (4, 8192) or weight.dtype != mx.bfloat16:
+        return None
+    if initial is None:
+        initial = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+    if prev is None:
+        prev = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
+    raw, beta, g = dense_gdn_qkv(gdn, x, panel, activate=True, joint=True)
+    q, k = _left_qk_kernel(full=True)(
+        inputs=[prev, raw, weight, lut],
+        template=[("FIRST", 0), ("H", 32), ("D", 4)],
+        grid=(114688, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(1, length, 16, 128)] * 2,
+        output_dtypes=[mx.bfloat16] * 2,
+    )
+    # 512 recurrent groups, 48 history groups and 28 * 64 Z groups.
+    y0, y1, state, z, tail = _joint_z_kernel(_JOINT, _FULL_K32)(
+        inputs=[panel, gdn.in_proj_z._mixed_prefill_tiles[1], q, k, prev, weight, lut, g, beta, initial, raw],
+        template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 2), ("PANEL", True), ("ROW_TILES", 28)],
+        grid=(75264, 1, 1), threadgroup=(128 if _JOINT == "single" else 256, 1, 1),
+        output_shapes=[(1, length, 16, 128)] * 2 + [(1, 32, 128, 128), x.shape, (1, 3, 8192)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
+    )
+    return (y0, y1), state, z.reshape(1, length, 32, 128), tail
+
+
 def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     """Project QKV in two independent head groups and overlap both updates."""
     length = x.shape[1]
@@ -1265,6 +1404,10 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
         if not packed and (895 <= length <= 912 or 1791 <= length <= 1808):
             raise ValueError("Unexpected split image panel shape")
         activate = packed and gdn.A_log.dtype == gdn.dt_bias.dtype == mx.bfloat16
+        if _JOINT and activate and image is None and not _split_z and not _RAW_LEFT_V and not _RIGHT_V:
+            result = _joint_update(gdn, x, panel, initial, prev, lut)
+            if result is not None:
+                return result
         if activate and length <= 912 and image is not None and getattr(image, "front", None) is not None:
             src, beta, g = image.front
             image.front = None
