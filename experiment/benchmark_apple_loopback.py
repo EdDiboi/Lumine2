@@ -26,7 +26,8 @@ from xml.parsers.expat import ExpatError
 
 
 DOWN_LAYOUTS = ("fixed", "depth32_rolling", "strip1", "strip4", "strip8")
-MLP_LAYOUTS = ("transpose", "transpose_rolling")
+MLP_THREADS = {"transpose": 128, "transpose_rolling": 128, "feed2": 64, "feed4": 128}
+MLP_LAYOUTS = tuple(MLP_THREADS)
 
 
 def requested_prefill():
@@ -90,7 +91,7 @@ def check_joint(turns, mode, full_k32):
 
 def mlp_request(options):
     if options.get("mlp") not in MLP_LAYOUTS:
-        raise ValueError("Set LUMINE_PREFILL_MLP to transpose or transpose_rolling")
+        raise ValueError("Set LUMINE_PREFILL_MLP to one of " + ", ".join(MLP_LAYOUTS))
     if os.environ.get("LUMINE_PREFILL_GATE") or os.environ.get("LUMINE_PREFILL_DOWN"):
         raise ValueError("Unset LUMINE_PREFILL_GATE and LUMINE_PREFILL_DOWN for paired MLP verification")
     return options["mlp"]
@@ -103,7 +104,7 @@ def check_mlp(turns, mode):
         for call in turn["prefill_calls"]:
             if call["rows"] not in (895, 896):
                 continue
-            for stage, key in (("gate", f"{mode}/128"), ("down", "transpose/64")):
+            for stage, key in (("gate", f"{mode}/{MLP_THREADS[mode]}"), ("down", "transpose/64")):
                 counts = call.get(stage, {})
                 if counts != {key: 32} or type(counts[key]) is not int:
                     raise ValueError(f"Unexpected {stage} selection at frame {turn['index']} with {call['rows']} rows")

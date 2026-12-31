@@ -48,6 +48,40 @@ def _load(setting, *, down=None, paired=None):
 
 
 class GateDispatchTests(unittest.TestCase):
+    def test_cooperative_gate_requires_matching_normalization_and_down(self):
+        for mode, threads in (("feed2", 64), ("feed4", 128)):
+            for gate, down in ((None, None), ("unknown", None), (None, "fixed")):
+                ops, mlp, calls = _load(gate, down=down, paired=mode)
+                bf = ops.mx.bfloat16
+                lut = SimpleNamespace(shape=(65536,), dtype=bf)
+                norm = SimpleNamespace(weight=SimpleNamespace(shape=(4096,), dtype=bf), eps=1e-6)
+                for rows in (894, 895, 896, 897):
+                    x = SimpleNamespace(shape=(1, rows, 4096), dtype=bf, ndim=3)
+                    for wide, fused in ((False, True), (True, True), (False, False)):
+                        schedule = ops.PanelSchedule()
+                        schedule.wide = wide
+                        calls.clear()
+                        with self.subTest(mode=mode, gate=gate, down=down, rows=rows, wide=wide, fused=fused):
+                            with schedule.measure(rows):
+                                result = ops.dense_mlp(mlp, x, lut, x, norm=norm if fused else None)
+                            self.assertEqual(result.shape, x.shape)
+                            (prepare, p), (left, a), (right, b) = calls
+                            active = fused and not wide and rows in (895, 896) and not gate and not down
+                            self.assertEqual(prepare == "prefill_dense_residual_rows", active)
+                            self.assertEqual(left.startswith("prefill_tensor_"), active)
+                            self.assertEqual(right == "prefill_ordered_directdown", active)
+                            if active:
+                                self.assertEqual(left, "prefill_tensor_" + mode)
+                                self.assertEqual(p["template"], [])
+                                self.assertEqual(p["output_shapes"], [x.shape, (896, 4096)])
+                                self.assertEqual(p["grid"], (458752, 1, 1))
+                                self.assertEqual(a["inputs"][0].shape, (896, 4096))
+                                self.assertEqual(a["template"], [])
+                                self.assertEqual(a["grid"], (344064, 1, 1))
+                                self.assertEqual(a["threadgroup"], (threads, 1, 1))
+                                self.assertEqual(b["inputs"][0].shape, (14, 768, 4, 32, 8))
+                                self.assertEqual(b["threadgroup"], (64, 1, 1))
+
     def test_transposed_tiles_stay_inside_the_pair(self):
         for mode, label in (("transpose", "swap32"), ("transpose_rolling", "swaphead")):
             for gate, down in ((None, None), ("dual32", None), (None, "fixed"), (None, "unknown")):

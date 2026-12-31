@@ -1047,6 +1047,58 @@ _transpose_gates = {
         ("transpose_rolling", "prefill_ordered_swaphead"),
     )
 }
+
+# The cooperative gate takes contiguous RMS output. A threadgroup multiplies
+# a 32- or 64-channel weight panel by all 4096 features of 64 tokens, twice.
+# Store the result in the same fragment order as the transposed gate above.
+_feed_source = Template("""
+    using namespace mpp::tensor_ops;
+    constexpr auto d = matmul2d_descriptor($width, 64, dynamic_length_v<int>, false, true, true,
+                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, metal::execution_simdgroups<$groups>> op;
+    const uint gid = threadgroup_position_in_grid.x;
+    const uint tile = (gid / 4u) % 7u * 2u + gid % 2u;
+    const uint chunk = (gid / 28u) * 2u + ((gid >> 1u) & 1u);
+    const uint lane = thread_index_in_simdgroup;
+    auto tokens = tensor((device bfloat*)x + tile*262144u, extents<int,4096,64>(), array<int,2>{1,4096});
+    auto w0 = tensor((device bfloat*)gate + chunk*$width*4096u, extents<int,4096,$width>(), array<int,2>{1,4096});
+    auto w1 = tensor((device bfloat*)up + chunk*$width*4096u, extents<int,4096,$width>(), array<int,2>{1,4096});
+    using L = metal::remove_addrspace_t<decltype(w0)>;
+    using R = metal::remove_addrspace_t<decltype(tokens)>;
+    auto d0 = op.get_destination_cooperative_tensor<L, R, float>();
+    auto d1 = op.get_destination_cooperative_tensor<L, R, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i=0; i<d0.get_capacity(); ++i) {
+        d0[i] = 0.0f;
+        d1[i] = 0.0f;
+    }
+    op.run(w0,tokens,d0);
+    op.run(w1,tokens,d1);
+    #pragma clang loop unroll(full)
+    for (ushort j=0; j<d0.get_capacity(); j+=8) {
+        auto xy = d0.get_multidimensional_index(j);
+        const uint col = chunk*($width/16u)+xy[1]/16u;
+        const uint m = xy[0]/16u;
+        BF v;
+        #pragma clang loop unroll(full)
+        for (ushort i=0;i<8;++i) {
+            bfloat g = bfloat(d0[j+i]);
+            bfloat u = bfloat(d1[j+i]);
+            v[i] = lut[as_type<ushort>(g)] * u;
+        }
+        const uint slot = (tile*768u+col)*4u+m;
+        ((device BF*)y)[slot*32u+lane]=v;
+    }
+""")
+_feed_groups = {"feed2": 2, "feed4": 4}
+_transpose_gates.update({
+    mode: mx.fast.metal_kernel(
+        name="prefill_tensor_" + mode, input_names=["x", "gate", "up", "lut"], output_names=["y"],
+        header=_header, source=_feed_source.substitute(width=16 * count, groups=count),
+    )
+    for mode, count in _feed_groups.items()
+})
+
 _transpose_down = mx.fast.metal_kernel(
     name="prefill_ordered_directdown",
     input_names=["x", "w", "src"], output_names=["y"], header=_header,
@@ -1325,7 +1377,7 @@ def _linear_output(packed, weight, src, threads):
 
 # One group reads two rows eight apart. They share an eight-value output
 # fragment in _pack's layout. Keep the same two SIMD sums as residual_norm.
-_norm_source = """
+_norm_input = """
     uint lane = thread_index_in_simdgroup;
     uint col = thread_position_in_threadgroup.x;
     uint gid = threadgroup_position_in_grid.x;
@@ -1348,11 +1400,12 @@ _norm_source = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     bfloat4 w = ((const device bfloat4*)weight)[col];
-    BF result;
-    for (uint h = 0; h < 2; ++h) {
+"""
+_norm_rows = """    for (uint h = 0; h < 2; ++h) {
         float inv = metal::precise::rsqrt(simd_sum(sums[h][lane]) / 4096.0f + 1.e-6f);
         bfloat4 y = w * bfloat4(float4(v[h]) * inv);
-#ifdef WRITE_NORMALIZED
+"""
+_norm_source = _norm_input + "    BF result;\n" + _norm_rows + """#ifdef WRITE_NORMALIZED
         if (row+8*h < rows) ((device bfloat4*)hidden)[(row+8*h)*1024+col] = y;
 #endif
         for (uint i = 0; i < 4; ++i) result[4*h+i] = y[i];
@@ -1366,6 +1419,14 @@ _residual_pack = mx.fast.metal_kernel(
     name="prefill_dense_residual_pack",
     input_names=["x", "dx", "weight"], output_names=["hidden", "packed"], header=_header,
     source="#define ADD_RESIDUAL\n" + _norm_source,
+)
+
+_residual_rows = mx.fast.metal_kernel(
+    name="prefill_dense_residual_rows",
+    input_names=["x", "dx", "weight"], output_names=["hidden", "packed"], header=_header,
+    source="#define ADD_RESIDUAL\n" + _norm_input + _norm_rows + """        ((device bfloat4*)packed)[(row+8*h)*1024+col] = y;
+    }
+    """,
 )
 
 _input_pack = mx.fast.metal_kernel(
@@ -1499,15 +1560,23 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     small_gate = partial_gate or rows in (895, 896) or (gate_tm == 4 and rows <= 1024)
     gate_threads = _panel_threads(rows, 64 if small_gate else 128)
     down_threads = _panel_threads(rows, 128 if tm == 4 and rows > 1024 else 64)
+    narrow = rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14
+    feed = _feed_groups.get(_prefill_mlp)
+    paired = (narrow and tm == 4 and down_threads == 64 and _prefill_mlp in _transpose_gates
+              and not _prefill_gate and not _prefill_down and (not feed or norm is not None))
     if norm is None:
         packed = _pack_input(x, tiles, tm)
     else:
         if norm.weight.shape != (4096,) or norm.weight.dtype != mx.bfloat16 or norm.eps != 1.e-6:
             return None
-        residual, packed = _residual_pack(
-            inputs=[residual, x, norm.weight], template=[("TM", tm)],
+        # Select all three layouts together, before emitting the first buffer.
+        contiguous = paired and feed
+        pack = _residual_rows if contiguous else _residual_pack
+        shape = (896, 4096) if contiguous else (tiles, 256, tm, 32, 8)
+        residual, packed = pack(
+            inputs=[residual, x, norm.weight], template=[] if contiguous else [("TM", tm)],
             grid=(tiles * tm * 8 * 1024, 1, 1), threadgroup=(1024, 1, 1),
-            output_shapes=[x.shape, (tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16, mx.bfloat16],
+            output_shapes=[x.shape, shape], output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
     pipeline = rows in (895, 896) or partial_gate
     gate_weight, up_weight = mlp.gate_proj.weight, mlp.up_proj.weight
@@ -1516,12 +1585,12 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     if pipeline:
         template.append(("TILES", tiles))
     groups = tiles * 768
-    if rows in (895, 896) and gate_threads == 64 and gate_tm == 2 and tiles == 14:
-        if (tm == 4 and down_threads == 64 and _prefill_mlp in _transpose_gates
-                and not _prefill_gate and not _prefill_down):
+    if narrow:
+        if paired:
             act = _transpose_gates[_prefill_mlp](
-                inputs=[packed, gate_weight, up_weight, lut], template=[("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
-                grid=(groups * 32, 1, 1), threadgroup=(128, 1, 1),
+                inputs=[packed, gate_weight, up_weight, lut],
+                template=[] if feed else [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
+                grid=(groups * 32, 1, 1), threadgroup=(32 * (feed or 4), 1, 1),
                 output_shapes=[(14, 768, 4, 32, 8)], output_dtypes=[mx.bfloat16],
             )[0]
             return _transpose_down(
