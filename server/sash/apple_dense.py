@@ -298,6 +298,116 @@ struct GateSlice {
 _prefill_gate = getenv("LUMINE_PREFILL_GATE")
 _depth_layouts = {"depth32": (1, 1), "paired": (1, 2), "square": (2, 2)}
 
+# Reuse each K32 weight tile across two 32-row products. Start reading
+# the next activation tile between the two products.
+_rolling_depth32 = mx.fast.metal_kernel(
+    name="prefill_refill_depth32",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_layout + """
+    static_assert(TM == 4 && TILES == 14, "64-row panels");
+    constexpr uint pairs = 1, packed_tm = 4, subtiles = 1;
+    uint idx = thread_position_in_grid.x / 32;
+    uint tile = idx % TILES, col = idx / TILES;
+    auto a = (const device BF*)x + tile*1024*32 + lane;
+    uint offset = (col*16 + r)*4096 + c;
+    auto left = gate + offset;
+    auto right = up + offset;
+    Acc total[TM][2] = {};
+    using namespace mpp::tensor_ops;
+    constexpr auto shape = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, metal::execution_simdgroup> op;
+    auto acts0 = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto acts1 = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto coeff = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    using L = metal::remove_addrspace_t<decltype(acts0)>;
+    using R = metal::remove_addrspace_t<decltype(coeff)>;
+    auto out0 = op.get_destination_cooperative_tensor<L, R, float>();
+    auto out1 = op.get_destination_cooperative_tensor<L, R, float>();
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        out0[i] = 0.0f;
+        out1[i] = 0.0f;
+    }
+
+    // Load the first 32 rows before entering the K loop.
+    BF head[4], tail[4];
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < 2; ++m) {
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 2; ++d)
+            head[2*m+d] = a[(d*4+m)*32];
+    }
+    #pragma clang loop unroll(disable)
+    for (uint step = 0; ; ++step) {
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 2; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 2; ++n) {
+                auto w = (n ? right : left) + step*32+d*16;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; ++h) {
+                    bfloat4 word = *(const device bfloat4*)(w + h*8*4096);
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; ++j)
+                        coeff[d*16+n*8+h*4+j] = word[j];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d)
+                tail[2*m+d] = a[(step*8+d*4+2+m)*32];
+        }
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < 4; ++q) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j)
+                acts0[8*q+j] = head[q][j];
+        }
+        op.run(acts0, coeff, out0);
+
+        // Refill the top half while the bottom half still uses these weights.
+        // Stop before fetching beyond the last 32 columns.
+        if (step == 127) break;
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < 2; ++m) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 2; ++d)
+                head[2*m+d] = a[((step+1)*8+d*4+m)*32];
+        }
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < 4; ++q) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j)
+                acts1[8*q+j] = tail[q][j];
+        }
+        op.run(acts1, coeff, out1);
+    }
+    // Finish the bottom half with the final weights.
+    #pragma clang loop unroll(full)
+    for (uint q = 0; q < 4; ++q) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; ++j)
+            acts1[8*q+j] = tail[q][j];
+    }
+    op.run(acts1, coeff, out1);
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < 2; ++m) {
+        #pragma clang loop unroll(full)
+        for (uint n = 0; n < 2; ++n) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j) {
+                total[m][n][j] = out0[m*16+n*8+j];
+                total[m+2][n][j] = out1[m*16+n*8+j];
+            }
+        }
+    }
+    """ + _gate_store,
+)
+
+
 # Pair adjacent 64-row panels so they can reuse gate and up weights.
 # This kernel needs a 64-thread group and an even number of panels.
 _shared_depth64 = mx.fast.metal_kernel(
@@ -1022,6 +1132,9 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             gate = _depth_gate
             template = [("BLOCK_ROWS", height), ("BLOCK_COLS", width)]
             gate_threads = max(64, 32 * height * width)
+        elif _prefill_gate == "depth32_rolling" and tm == 4:
+            gate = _rolling_depth32
+            template = [("TM", tm), ("TILES", tiles)]
         elif _prefill_gate == "depth64_shared" and tm == 4:
             gate = _shared_depth64
             template = [("TM", tm), ("TILES", tiles)]

@@ -56,12 +56,14 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `strided`, `paired`, `square`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
+| `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `strided`, `paired`, `square`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared`, `k32` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use a 32-term step for the second half (`k32`). Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
 Use `rectangular` for 48-row tiles or `strided` for 32-row tiles with strided weights. The `depth32` path processes 64 rows with 32 terms per step.
+
+The `depth32_rolling` option uses the same 32-term order as `depth32`. It reads the upper half of the next activation tile before finishing the lower half of the current tile. The final lower half runs separately to keep reads within the 4,096 terms. Compare both settings with the same 64-thread schedule and frames. Check the selected kernel, scores and cache contents at both lengths before interpreting latency.
 
 For the 895- and 896-row schedules, compare `paired` and `square` with `depth32` using the same inputs. Each SIMD group still computes 64 rows by 16 gate and up channels. `paired` groups two neighboring channel blocks on one panel with 64 threads. `square` groups two channel blocks on two adjacent panels with 128 threads. Only the gate uses this larger threadgroup. Check the packed BF16 outputs and full replay before choosing a layout.
 

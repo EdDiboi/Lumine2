@@ -89,7 +89,8 @@ def _gate_launches(dense):
         return run
 
     with ExitStack() as stack:
-        for name in ("_gate_pipeline", "_rect_gate", "_depth_gate", "_strided_gate", "_shared_depth64"):
+        for name in ("_gate_pipeline", "_rect_gate", "_depth_gate", "_strided_gate",
+                     "_rolling_depth32", "_shared_depth64"):
             stack.enter_context(patch.object(dense, name, observe(name, getattr(dense, name))))
         yield calls
 
@@ -113,6 +114,9 @@ class DenseGateRoundingTests(unittest.TestCase):
 
     def test_adjacent_panels_and_wide_fallback(self):
         self._check_layout("square")
+
+    def test_rolling_activations_and_wide_fallback(self):
+        self._check_layout("depth32_rolling")
 
     def test_shared_weights_and_wide_fallback(self):
         self._check_layout("depth64_shared")
@@ -174,6 +178,7 @@ class DenseGateRoundingTests(unittest.TestCase):
                         name = {None: "_gate_pipeline", "rectangular": "_rect_gate",
                                 "depth32": "_depth_gate", "strided": "_strided_gate",
                                 "paired": "_depth_gate", "square": "_depth_gate",
+                                "depth32_rolling": "_rolling_depth32",
                                 "depth64_shared": "_shared_depth64"}[selected]
                         groups = 56 * 128 if rectangular else 14 * 768
                         gate_threads = 128 if selected == "square" else threads
