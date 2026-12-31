@@ -63,7 +63,9 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 
 For the 895- and 896-row schedules, compare `paired` and `square` with `depth32` using the same inputs. Each SIMD group still computes 64 rows by 16 gate and up channels. `paired` groups two neighboring channel blocks on one panel with 64 threads. `square` groups two channel blocks on two adjacent panels with 128 threads. Only the gate uses this larger threadgroup. Check the packed BF16 outputs and full replay before choosing a layout.
 
-To test inline V, set LUMINE_GDN_RAW_V=1 and LUMINE_PACKED_PREFILL=1 before startup. Leave LUMINE_SPLIT_Z unset. When both options are requested, a valid split Z launch takes precedence. The inline path keeps three history rows and rounds each of the four-tap convolution results to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane. Check both new and retained recurrent states on identical frames before comparing timings.
+For inline V alone, set `LUMINE_GDN_RAW_V=1` and `LUMINE_PACKED_PREFILL=1` before startup. Leave `LUMINE_SPLIT_Z` unset. Each four-tap convolution result is rounded to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane.
+
+To combine inline V with split Z on 895- and 896-row frames, also set `LUMINE_SPLIT_Z=1` or `LUMINE_SPLIT_Z=shared`. Both projections need current packed weights. The first recurrent kernel computes V while projecting the other heads and the first half of Z. The second keeps its original state and history writes. If only split Z is eligible, the first kernel reads separately computed V values. Check both new and retained recurrent states on identical frames before comparing timings.
 
 This example combines the depth32 gate, shared Z tiles and joint query projection.
 

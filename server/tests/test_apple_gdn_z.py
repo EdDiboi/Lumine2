@@ -311,10 +311,12 @@ class PairedZTests(unittest.TestCase):
                                 check("inline history", next_history, src[:, -3:])
                                 check("inline Z", raw_z, z)
 
-                                for mode in ("1", "shared"):
+                                for mode, raw in (("1", False), ("shared", False),
+                                                  ("1", True), ("shared", True)):
                                     with (patch.dict(vars(qkv), _mixed_prefill_tiles=(qkv.weight, tiles[0])),
                                           patch.dict(vars(gate), _mixed_prefill_tiles=(gate.weight, tiles[1])),
                                           patch.object(apple_gdn, "_split_z", mode),
+                                          patch.object(apple_gdn, "_RAW_LEFT_V", raw),
                                           patch.object(apple_gdn, "_coupled_projection",
                                                        wraps=apple_gdn._coupled_projection) as front,
                                           patch.object(apple_gdn, "_finish_recurrence",
@@ -324,7 +326,7 @@ class PairedZTests(unittest.TestCase):
                                     self.assertEqual(front.call_count, int(rows != 897))
                                     self.assertEqual(tail.call_count, front.call_count)
                                     if rows != 897:
-                                        front.assert_called_once_with(mode == "shared")
+                                        front.assert_called_once_with(mode == "shared", raw_v=raw)
                                         tail.assert_called_once_with(mode == "shared")
                                     check("projection state", next_state, final)
                                     check("projection history", next_history, src[:, -3:])

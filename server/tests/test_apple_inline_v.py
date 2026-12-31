@@ -23,7 +23,7 @@ class _Linear(dict):
         self._mixed_prefill_tiles = self.weight, _Array((4096, 4096))
 
 
-def _run(rows, *, setting="1", split="", wide=False, stale=False):
+def _run(rows, *, setting="1", split="", wide=False, stale=False, stale_z=False, bias=None):
     calls = []
 
     def kernel(*, name, **spec):
@@ -61,6 +61,10 @@ def _run(rows, *, setting="1", split="", wide=False, stale=False):
         gdn = SimpleNamespace(in_proj_qkv=_Linear(8192), in_proj_z=_Linear(4096),
                               in_proj_a=gate, in_proj_b=gate, A_log=_Array((32,)), dt_bias=_Array((32,)),
                               conv1d=SimpleNamespace(weight=conv), _lumine_conv=(conv, _Array((4, 8192))))
+        if bias:
+            getattr(gdn, bias)["bias"] = None
+        if stale_z:
+            gdn.in_proj_z.weight = _Array((4096, 4096))
         if stale:
             gdn.in_proj_qkv.weight = _Array((8192, 4096))
         tm = 3 if 897 <= rows <= 912 else 4
@@ -109,11 +113,42 @@ class InlineVTests(unittest.TestCase):
                 if stale:
                     self.assertEqual(dict(calls[2].template)["ROW_TILES"], 0)
 
-    def test_split_z_takes_precedence(self):
-        for setting, mode in (("1", "split"), ("shared", "shared")):
-            with self.subTest(split=setting):
-                calls, (_, _, z, _) = _run(896, split=setting)
-                self.assertEqual([c.name for c in calls[1:]], [
-                    "lumine_gdn_head_conv", f"prefill_{mode}_z_front",
-                    "lumine_gdn_head_conv", f"prefill_{mode}_z_tail"])
-                self.assertEqual([part.shape for part in z], [(1, 896, 16, 128)] * 2)
+    def test_split_z_together_and_alone(self):
+        for rows in (895, 896):
+            for split, mode in (("1", "split"), ("shared", "shared")):
+                for setting, bias in ((None, None), ("1", "in_proj_qkv"), ("1", "in_proj_z"), ("1", None)):
+                    with self.subTest(rows=rows, split=split, raw=setting, bias=bias):
+                        calls, (_, final, z, history) = _run(rows, split=split, setting=setting, bias=bias)
+                        _, conv, left, right, tail = calls
+                        inline = setting == "1" and not bias
+                        suffix = "_raw_v" if inline else ""
+                        self.assertEqual(conv.name, "lumine_gdn_left_qk" if inline else "lumine_gdn_head_conv")
+                        self.assertEqual(left.name, f"prefill_{mode}_z_front{suffix}")
+                        self.assertEqual(tail.name, f"prefill_{mode}_z_tail")
+                        self.assertEqual((left.grid[0], tail.grid[0]), (65536, 45056))
+                        self.assertEqual(left.inputs[3:5], conv.outputs[:2])
+                        if inline:
+                            prev, raw, weight, lut = conv.inputs
+                            self.assertEqual(left.inputs[5:9], [raw, prev, weight, lut])
+                            self.assertEqual(len(conv.outputs), 2)
+                        else:
+                            self.assertIs(left.inputs[5], conv.outputs[2])
+                        self.assertIs(right.inputs[1], left.outputs[2])
+                        self.assertEqual(tail.inputs[-3:], [left.outputs[1], conv.inputs[1], left.outputs[2]])
+                        self.assertIs(final, tail.outputs[1])
+                        self.assertIs(history, tail.outputs[2])
+                        self.assertEqual(z, (left.outputs[3], tail.outputs[3]))
+                        self.assertEqual([part.shape for part in z], [(1, rows, 16, 128)] * 2)
+
+
+    def test_split_z_requires_both_current_weights(self):
+        for rows in (895, 896):
+            for mode in ("1", "shared"):
+                for stale, stale_z in ((True, False), (False, True), (True, True)):
+                    with self.subTest(rows=rows, mode=mode, stale=stale, stale_z=stale_z):
+                        calls, (_, _, z, _) = _run(rows, split=mode, stale=stale, stale_z=stale_z)
+                        self.assertEqual(calls[2].name, "prefill_mixed_z" if stale else "prefill_mixed_z_raw_left_v")
+                        self.assertEqual(calls[-1].name, "prefill_mixed_z" if stale_z else "prefill_mixed_z_cache")
+                        self.assertEqual(z.shape, (1, rows, 32, 128))
+                        if stale_z:
+                            self.assertEqual(dict(calls[-1].template)["ROW_TILES"], 0)

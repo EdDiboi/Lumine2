@@ -570,6 +570,9 @@ _raw_v_step = """
         float vt = simd_shuffle(vtile, ushort((lane & 28u) | (t & 3u)));
 """
 
+_raw_split_body = (_split_row + _raw_v_setup + _split_init + _raw_v_step
+                   + _split_dot + _split_finish.replace("v[addr]", "vt"))
+
 
 def _tile_projection(weight):
     # Stage one projects Q1, K1 and V1. Stage two uses all the Z rows.
@@ -638,8 +641,7 @@ def _make_z_kernel(*, store_cache, raw_v=False):
         name = "prefill_mixed_z_raw_left_v"
         values = ["vsrc", "vprev", "vweight", "vlut"]
         # Omit the alternative consumer entirely. It requires a materialized V.
-        recurrence = (_split_row + _raw_v_setup + _split_init + _raw_v_step
-                      + _split_dot + _split_finish.replace("v[addr]", "vt"))
+        recurrence = _raw_split_body
     else:
         name = "prefill_mixed_z_cache" if store_cache else "prefill_mixed_z"
         values = ["v"]
@@ -846,7 +848,10 @@ def split_tail(src, other):
 # With LUMINE_PACKED_PREFILL=1, set LUMINE_SPLIT_Z to 1 for direct
 # reads or shared to stage each weight tile once per threadgroup.
 _split_z = getenv("LUMINE_SPLIT_Z")
-_split_z_source = _z_coordinates + """
+
+
+def _split_z_source(recurrence):
+    return _z_coordinates + """
     uint gid = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint T = q_shape[1];
@@ -880,7 +885,7 @@ _split_z_source = _z_coordinates + """
     if (gid < 64u) {
         uint h = (gid * 4 + sg) / 16;
         uint group = (gid * 4 + sg) % 16;
-    """ + _split_body + """
+    """ + recurrence + """
         return;
     }
     // Each 64-row activation tile holds four 16-row fragments per step.
@@ -980,15 +985,18 @@ _split_z_source = _z_coordinates + """
 """
 
 
-@lru_cache(maxsize=2)
-def _coupled_projection(shared=False):
+@lru_cache(maxsize=4)
+def _coupled_projection(shared=False, *, raw_v=False):
     from sash.apple_affine import _header
 
+    name = "prefill_shared_z_front" if shared else "prefill_split_z_front"
+    values = ["vsrc", "vprev", "vweight", "vlut"] if raw_v else ["v"]
+    source = _split_z_source(_raw_split_body if raw_v else _split_body)
     return mx.fast.metal_kernel(
-        name="prefill_shared_z_front" if shared else "prefill_split_z_front",
-        input_names=["x", "w", "second", "q", "k", "v", "g", "beta", "initial"],
+        name=name + "_raw_v" if raw_v else name,
+        input_names=["x", "w", "second", "q", "k", *values, "g", "beta", "initial"],
         output_names=["y", "final", "other", "z"], header=_header,
-        source=("#define SHARE_Z_WEIGHTS\n" if shared else "") + _split_z_source,
+        source=("#define SHARE_Z_WEIGHTS\n" if shared else "") + source,
     )
 
 
@@ -996,11 +1004,12 @@ def _coupled_projection(shared=False):
 def _finish_recurrence(shared=False):
     from sash.apple_affine import _header
 
+    source = _split_z_source(_split_body)
     return mx.fast.metal_kernel(
         name="prefill_shared_z_tail" if shared else "prefill_split_z_tail",
         input_names=["x", "w", "q", "k", "v", "g", "beta", "initial", "state_left", "raw_left", "raw_right"],
         output_names=["y", "final", "history", "z"], header=_header,
-        source="#define STORE_CACHE\n" + ("#define SHARE_Z_WEIGHTS\n" if shared else "") + _split_z_source,
+        source="#define STORE_CACHE\n" + ("#define SHARE_Z_WEIGHTS\n" if shared else "") + source,
     )
 
 
@@ -1049,6 +1058,33 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
 
     panel_layout = 3 if packed and panel.shape[2] == 3 else packed
 
+    # Only full, freshly projected left panels can replace the materialized
+    # value tensor. The same Q/K kernel feeds both projection layouts.
+    raw_left = None
+    if (_RAW_LEFT_V and dense and packed and activate and image is None and not start
+            and length in (895, 896) and groups == 28 and panel.shape == (14, 256, 4, 32, 8)
+            and src.shape == x.shape == (1, length, 4096)
+            and type(gdn.in_proj_qkv) is nn.Linear and "bias" not in gdn.in_proj_qkv
+            and isinstance(tile := vars(gdn.in_proj_qkv).get("_mixed_prefill_tiles"), tuple)
+            and len(tile) == 2 and tile[0] is gdn.in_proj_qkv.weight
+            and tile[1].shape == (4096, 4096) and tile[0].shape == (8192, 4096)
+            and prev.shape == (1, 3, 8192) and weight.shape == (4, 8192)
+            and lut.shape == (65536,) and initial.shape == (1, 32, 128, 128)
+            and g.shape == beta.shape == (1, length, 32)
+            and initial.dtype == g.dtype == mx.float32
+            and src.dtype == prev.dtype == weight.dtype == lut.dtype == mx.bfloat16
+            and panel.dtype == tile[1].dtype == tile[0].dtype == x.dtype == beta.dtype == mx.bfloat16):
+        raw_left = tile[1]
+
+    def left_qk():
+        return _left_qk_kernel()(
+            inputs=[prev, src, weight, lut],
+            template=[("FIRST", 0), ("H", 16), ("D", 4)],
+            grid=(((length + 3) // 4) * 8 * 32, 1, 1), threadgroup=(128, 1, 1),
+            output_shapes=[(1, length, 8, 128)] * 2,
+            output_dtypes=[mx.bfloat16] * 2,
+        )
+
     if (_split_z in ("1", "shared") and dense and activate and image is None and not start
             and packed and panel_layout == 1
             and length in (895, 896) and panel.shape == (14, 256, 4, 32, 8)
@@ -1059,12 +1095,21 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 and a[0] is gdn.in_proj_qkv.weight and b[0] is gdn.in_proj_z.weight
                 and a[1].shape == b[1].shape == (4096, 4096)
                 and a[1].dtype == b[1].dtype == mx.bfloat16):
-            q, k, v = _conv_heads(prev, src, weight, lut, 0, 16)
             shared = _split_z == "shared"
-            y0, f0, other, z0 = _coupled_projection(shared)(
-                inputs=[panel, a[1], b[1], q, k, v, g, beta, initial], template=[],
+            inline = (raw_left is not None and type(gdn.in_proj_z) is nn.Linear
+                      and "bias" not in gdn.in_proj_z
+                      and b[0].shape == (4096, 4096) and b[0].dtype == mx.bfloat16)
+            if inline:
+                q, k = left_qk()
+                values = [src, prev, weight, lut]
+            else:
+                q, k, v = _conv_heads(prev, src, weight, lut, 0, 16)
+                values = [v]
+            half = (1, length, 16, 128)
+            y0, f0, other, z0 = _coupled_projection(shared, raw_v=inline)(
+                inputs=[panel, a[1], b[1], q, k, *values, g, beta, initial], template=[],
                 grid=(65536, 1, 1), threadgroup=(128, 1, 1),
-                output_shapes=[v.shape, (1, 16, 128, 128), src.shape, v.shape],
+                output_shapes=[half, (1, 16, 128, 128), src.shape, half],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
             )
             q, k, v = _conv_heads(prev, other, weight, lut, 16, 16)
@@ -1079,28 +1124,10 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     def stage(which, rows, projection, left_state=None):
         if start:
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
-        if (_RAW_LEFT_V and which == 1 and dense and packed and activate
-                and image is None and start == 0 and length in (895, 896) and groups == 28
-                and (tile := vars(projection).get("_mixed_prefill_tiles")) is not None
-                and tile[0] is projection.weight and type(projection) is nn.Linear and "bias" not in projection
-                and panel.shape == (14, 256, 4, 32, 8)
-                and rows.shape == x.shape == (1, length, 4096)
-                and tile[1].shape == (4096, 4096) and projection.weight.shape == (8192, 4096)
-                and prev.shape == (1, 3, 8192) and weight.shape == (4, 8192)
-                and lut.shape == (65536,) and initial.shape == (1, 32, 128, 128)
-                and g.shape == beta.shape == (1, length, 32)
-                and initial.dtype == g.dtype == mx.float32
-                and rows.dtype == prev.dtype == weight.dtype == lut.dtype == mx.bfloat16
-                and panel.dtype == tile[1].dtype == projection.weight.dtype == x.dtype == beta.dtype == mx.bfloat16):
-            q, k = _left_qk_kernel()(
-                inputs=[prev, rows, weight, lut],
-                template=[("FIRST", 0), ("H", 16), ("D", 4)],
-                grid=(((length + 3) // 4) * 8 * 32, 1, 1), threadgroup=(128, 1, 1),
-                output_shapes=[(1, length, 8, 128)] * 2,
-                output_dtypes=[mx.bfloat16] * 2,
-            )
+        if raw_left is not None and which == 1:
+            q, k = left_qk()
             return _raw_left_z_kernel()(
-                inputs=[panel, tile[1], q, k, rows, prev, weight, lut, g, beta, initial],
+                inputs=[panel, raw_left, q, k, rows, prev, weight, lut, g, beta, initial],
                 template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 1),
                           ("PANEL", panel_layout), ("ROW_TILES", groups)],
                 grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
