@@ -90,7 +90,8 @@ def _gate_launches(dense):
 
     with ExitStack() as stack:
         for name in ("_gate_pipeline", "_rect_gate", "_depth_gate", "_strided_gate",
-                     "_rolling_depth32", "_shared_depth64"):
+                     "_rolling_depth32", "_shared_depth64", "_reverse_gate", "_packed_gate",
+                     "_packed_reverse_gate"):
             stack.enter_context(patch.object(dense, name, observe(name, getattr(dense, name))))
         yield calls
 
@@ -120,6 +121,15 @@ class DenseGateRoundingTests(unittest.TestCase):
 
     def test_rolling_square_and_wide_fallback(self):
         self._check_layout("rolling_square")
+
+    def test_rolling_reverse_and_wide_fallback(self):
+        self._check_layout("rolling_reverse")
+
+    def test_packed_square_and_wide_fallback(self):
+        self._check_layout("packed_square")
+
+    def test_packed_reverse_and_wide_fallback(self):
+        self._check_layout("packed_reverse")
 
     def test_shared_weights_and_wide_fallback(self):
         self._check_layout("depth64_shared")
@@ -153,6 +163,13 @@ class DenseGateRoundingTests(unittest.TestCase):
         # Shape and dtype are validated by dense_mlp. The patched down call only
         # exposes the packed gate, so this transpose never needs materialization.
         mlp.down_proj = linear(mlp.up_proj.weight.T)
+        if setting in ("packed_square", "packed_reverse"):
+            mlp.gate_proj.eval()
+            mlp.up_proj.eval()
+            originals = mlp.gate_proj.weight, mlp.up_proj.weight
+            tiled = tuple(apple_dense._tile_gate_weight(w) for w in originals)
+            mx.eval(*tiled)
+            mlp._prefill_gate_tiles = (*originals, *tiled)
         identity = mx.array(np.arange(65536, dtype=np.uint16), dtype=mx.uint16).view(mx.bfloat16)
         silu = silu_table()
         self.assertEqual(silu.shape, (65536,))
@@ -182,9 +199,12 @@ class DenseGateRoundingTests(unittest.TestCase):
                                 "depth32": "_depth_gate", "strided": "_strided_gate",
                                 "paired": "_depth_gate", "square": "_depth_gate",
                                 "depth32_rolling": "_rolling_depth32", "rolling_square": "_rolling_depth32",
+                                "rolling_reverse": "_reverse_gate", "packed_square": "_packed_gate",
+                                "packed_reverse": "_packed_reverse_gate",
                                 "depth64_shared": "_shared_depth64"}[selected]
                         groups = 56 * 128 if rectangular else 14 * 768
-                        gate_threads = 128 if selected in ("square", "rolling_square") else threads
+                        large = ("square", "rolling_square", "rolling_reverse", "packed_square", "packed_reverse")
+                        gate_threads = 128 if selected in large else threads
                         self.assertEqual(launches, [(name, (groups * 32, 1, 1), (gate_threads, 1, 1))])
                         self.assertEqual(down.call_args.args[3], threads)
                         self.assertEqual(result.shape, (14, 768, 4, 32, 8))

@@ -115,6 +115,118 @@ class GateDispatchTests(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+class PackedGateTests(unittest.TestCase):
+    def setUp(self):
+        self.ops, self.mlp, self.calls = _load("packed_reverse")
+        self.mx = self.ops.mx
+        self.mx.gpu = object()
+        self.mx.default_device = lambda: self.mx.gpu
+        self.mx.eval = lambda *args: None
+        self.layers = [SimpleNamespace(mlp=self.mlp)]
+        self.model = SimpleNamespace(execution_layers=self.layers)
+        self.costs = []
+
+        def fits(cost):
+            self.costs.append(cost)
+            return True
+
+        self.compact = SimpleNamespace(_supported=lambda: True, _fits=fits)
+        loaded = patch.dict(sys.modules, {"sash": ModuleType("sash"), "sash.apple_compact": self.compact})
+        loaded.start()
+        self.addCleanup(loaded.stop)
+        linear = type(self.mlp.gate_proj)
+        self.layers.extend(SimpleNamespace(mlp=SimpleNamespace(
+            gate_proj=linear(12288, 4096), up_proj=linear(12288, 4096))) for _ in range(31))
+        for layer in self.layers:
+            for proj in (layer.mlp.gate_proj, layer.mlp.up_proj):
+                proj.training = False
+                proj.weight.nbytes = 96 << 20
+        self.settings = self.ops.dense_mlp.__globals__
+
+        def tile(weight):
+            return SimpleNamespace(source=weight, shape=weight.shape, dtype=weight.dtype)
+
+        self.settings["_tile_gate_weight"] = tile
+
+    def project(self, mode, rows=895, wide=False):
+        self.settings["_prefill_gate"] = mode
+        self.calls.clear()
+        x = SimpleNamespace(shape=(1, rows, 4096), dtype=self.mx.bfloat16, ndim=3)
+        lut = SimpleNamespace(shape=(65536,), dtype=x.dtype)
+        schedule = self.ops.PanelSchedule()
+        schedule.wide = wide
+        with schedule.measure(rows):
+            self.ops.dense_mlp(self.mlp, x, lut, x)
+        _, (kernel, gate), (down, linear) = self.calls
+        self.assertEqual(down, "prefill_panel_dense_linear")
+        self.assertIs(linear["inputs"][1], self.mlp.down_proj.weight)
+        self.assertEqual(linear["threadgroup"], (256 if wide else 64, 1, 1))
+        return kernel, gate
+
+    def test_pack_and_select(self):
+        self.assertEqual(self.project("packed_reverse")[0], "prefill_panel_dense_gate_pipeline")
+        self.assertTrue(self.ops.initialize_gate_tiles(self.model))
+        self.assertTrue(self.ops.initialize_gate_tiles(self.model))
+        self.assertEqual(self.costs, [6 << 30])
+        for rows in (895, 896):
+            for mode, name in (("packed_square", "prefill_square_pack"),
+                               ("packed_reverse", "prefill_square_pack_reverse"),
+                               ("rolling_reverse", "prefill_square_reverse")):
+                for wide in (False, True):
+                    kernel, gate = self.project(mode, rows, wide)
+                    self.assertEqual(kernel, "prefill_panel_dense_gate_pipeline" if wide else name)
+                    self.assertEqual(gate["grid"], (344064, 1, 1))
+                    self.assertEqual(gate["threadgroup"], (256 if wide else 128, 1, 1))
+                    if not wide:
+                        self.assertEqual(gate["template"], [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)])
+                    for projection, value in zip((self.mlp.gate_proj, self.mlp.up_proj), gate["inputs"][1:3]):
+                        if wide or mode == "rolling_reverse":
+                            self.assertIs(value, projection.weight)
+                        else:
+                            self.assertIs(value.source, projection.weight)
+        for rows_outside in (894, 897):
+            self.assertNotIn(self.project("packed_reverse", rows_outside)[0],
+                             ("prefill_square_pack", "prefill_square_pack_reverse"))
+
+    def test_replaced_weights_and_training(self):
+        for projection in (self.mlp.gate_proj, self.mlp.up_proj):
+            self.assertTrue(self.ops.initialize_gate_tiles(self.model))
+            projection.weight = SimpleNamespace(**vars(projection.weight))
+            kernel, args = self.project("packed_square")
+            self.assertEqual(kernel, "prefill_panel_dense_gate_pipeline")
+            self.assertIs(args["inputs"][1], self.mlp.gate_proj.weight)
+            self.assertIs(args["inputs"][2], self.mlp.up_proj.weight)
+            self.assertNotIn("_prefill_gate_tiles", vars(self.mlp))
+            self.assertTrue(self.ops.initialize_gate_tiles(self.model))
+            projection.training = True
+            self.assertEqual(self.project("packed_square")[0], "prefill_panel_dense_gate_pipeline")
+            self.assertFalse(self.ops.initialize_gate_tiles(self.model))
+            projection.training = False
+        self.assertEqual(self.costs, [6 << 30] + [192 << 20] * 3)
+
+    def test_startup_guards_and_allocation_failure(self):
+        self.settings["_prefill_gate"] = "rolling_reverse"
+        self.assertFalse(self.ops.initialize_gate_tiles(self.model))
+        self.settings["_prefill_gate"] = "packed_square"
+        self.assertFalse(self.ops.initialize_gate_tiles(SimpleNamespace(execution_layers=self.layers[:-1])))
+        self.assertFalse(self.costs)
+        self.compact._fits = lambda cost: False
+        self.assertFalse(self.ops.initialize_gate_tiles(self.model))
+        self.compact._fits = lambda cost: True
+        count = 0
+
+        def fail(*weights):
+            nonlocal count
+            count += 1
+            if count == 16:
+                raise MemoryError
+
+        self.mx.eval = fail
+        self.assertFalse(self.ops.initialize_gate_tiles(self.model))
+        self.assertEqual(count, 16)
+        self.assertTrue(all("_prefill_gate_tiles" not in vars(layer.mlp) for layer in self.layers))
+
+
 class OutputDispatchTests(unittest.TestCase):
     def test_full_output_tiles(self):
         kernels = {"fixed": "prefill_fixed_output", "depth32": "prefill_depth32_output",

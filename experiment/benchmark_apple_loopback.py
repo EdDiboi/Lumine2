@@ -31,7 +31,7 @@ def requested_prefill():
     split = os.environ.get("LUMINE_SPLIT_Z")
     query = os.environ.get("LUMINE_QUERY_PANELS")
     layouts = ("rectangular", "depth32", "strided", "paired", "square", "depth32_rolling",
-               "rolling_square", "depth64_shared")
+               "rolling_square", "depth64_shared", "rolling_reverse", "packed_square", "packed_reverse")
     split_modes = ("shared", "k32", "k32_front", "k32_both", "k32_right", "k32_quartet", "k32_quartet16")
     split_label = "direct" if split == "1" else split if split in split_modes else "default"
     output = os.environ.get("LUMINE_PREFILL_OUTPUT")
@@ -282,7 +282,8 @@ def trace_prefill(backend, dense, gdn):
                 for attr, name in (("_gate", "normal"), ("_gate_pipeline", "pipeline"),
                                    ("_depth_gate", "depth"), ("_rolling_depth32", "rolling"),
                                    ("_shared_depth64", "depth64_shared"), ("_strided_gate", "strided"),
-                                   ("_rect_gate", "rectangular")):
+                                   ("_reverse_gate", "rolling_reverse"), ("_packed_gate", "packed_square"),
+                                   ("_packed_reverse_gate", "packed_reverse"), ("_rect_gate", "rectangular")):
                     wrapped = counted(getattr(dense, attr), gates, gate(name))
                     stack.enter_context(patch.object(dense, attr, wrapped))
                 for attr, label in (("_linear", output), ("_output_fixed", gate("fixed")),

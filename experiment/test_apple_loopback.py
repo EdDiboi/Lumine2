@@ -21,6 +21,9 @@ class PrefillOptionTests(unittest.TestCase):
                                    ("depth32_rolling", "k32_both", "k32_both"),
                                    ("depth32_rolling", "k32_right", "k32_right"),
                                    ("rolling_square", "k32_right", "k32_right"),
+                                   ("rolling_reverse", "k32_right", "k32_right"),
+                                   ("packed_square", "k32_right", "k32_right"),
+                                   ("packed_reverse", "k32_right", "k32_right"),
                                    ("rolling_square", "k32_quartet", "k32_quartet"),
                                    ("rolling_square", "k32_quartet16", "k32_quartet16")):
             with self.subTest(gate=gate, split=split), patch.dict(
@@ -69,6 +72,7 @@ class PrefillTraceTests(unittest.TestCase):
 
         self.dense = SimpleNamespace(_gate=kernel, _gate_pipeline=kernel, _depth_gate=kernel,
                                      _rolling_depth32=kernel, _shared_depth64=kernel,
+                                     _reverse_gate=kernel, _packed_gate=kernel, _packed_reverse_gate=kernel,
                                      _strided_gate=kernel, _rect_gate=kernel, _linear=kernel,
                                      _output_fixed=kernel, _output_depth32=kernel, _output_rolling=kernel)
         self.gdn = SimpleNamespace(_coupled_projection=build, _coupled_projection_k32=build,
@@ -92,6 +96,9 @@ class PrefillTraceTests(unittest.TestCase):
                 self.dense._rolling_depth32(template=[("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)],
                                             threadgroup=(128, 1, 1))
             self.dense._gate_pipeline(template=[], threadgroup=(256, 1, 1))
+            self.dense._packed_gate(template=[], threadgroup=(128, 1, 1))
+            self.dense._packed_reverse_gate(template=[], threadgroup=(128, 1, 1))
+            self.dense._reverse_gate(template=[], threadgroup=(128, 1, 1))
             self.dense._output_rolling(template=[("BLOCK_ROWS", 1), ("BLOCK_COLS", 1)],
                                        threadgroup=(64, 1, 1))
             for k, n in ((4096, 4096), (12288, 4096), (4096, 8192)):
@@ -109,7 +116,8 @@ class PrefillTraceTests(unittest.TestCase):
         result = self.backend._prefill_chunks(*self.args)
         self.assertEqual(result["threadgroup"], (64, 1, 1))
         self.assertEqual(self.backend.prefill_calls, [
-            dict(rows=895, gate={"rolling_square/128": 2, "pipeline/256": 1, "paired/64": 1},
+            dict(rows=895, gate={"rolling_square/128": 2, "pipeline/256": 1, "paired/64": 1,
+                                 "packed_square/128": 1, "packed_reverse/128": 1, "rolling_reverse/128": 1},
                  output={"depth32_rolling/64": 1, "normal/256": 1},
                  split_front={"direct_raw_v": 1, "k32": 1}, split_tail={"direct": 1, "k32_quartet16": 1})])
         self.work = lambda *args: None

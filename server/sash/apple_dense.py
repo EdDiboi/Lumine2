@@ -304,26 +304,39 @@ _depth_layouts = {
     "depth32": (1, 1), "paired": (1, 2), "square": (2, 2),
     "depth32_rolling": (1, 1), "rolling_square": (2, 2),
 }
-_depth_tiles = _layout + """
+_depth_start = _layout + """
     constexpr uint TM = 4, packed_tm = 4, subtiles = 1, pairs = 1;
     uint idx = thread_position_in_grid.x / 32;
     // Group adjacent 64-row panels and 16-channel blocks without changing
     // the packed output addresses or the order of its 4096 terms.
     constexpr uint row_blocks = 14 / BLOCK_ROWS;
-    uint block = idx / (BLOCK_ROWS * BLOCK_COLS);
-    uint tile = block % row_blocks * BLOCK_ROWS + idx % BLOCK_ROWS;
+"""
+_depth_block = """    uint block = idx / (BLOCK_ROWS * BLOCK_COLS);
+"""
+_reverse_block = """    uint block = 2687u - idx / (BLOCK_ROWS * BLOCK_COLS);
+"""
+_depth_finish = """    uint tile = block % row_blocks * BLOCK_ROWS + idx % BLOCK_ROWS;
     uint col = block / row_blocks * BLOCK_COLS + idx / BLOCK_ROWS % BLOCK_COLS;
     auto a = (const device BF*)x + tile*1024*32 + lane;"""
 
-_depth_panel = _depth_tiles + """
+_depth_tiles = _depth_start + _depth_block + _depth_finish
+_reverse_tiles = _depth_start + _reverse_block + _depth_finish
+_gate_offset = """
     uint offset = (col*16 + r)*4096 + c;
     auto left = gate + offset;
     auto right = up + offset;
 """
 
+_packed_offset = """
+    uint offset = col*16*4096;
+    auto left = gate + offset;
+    auto right = up + offset;
+"""
+_depth_panel = _depth_tiles + _gate_offset
+
 # Reuse each K32 weight tile across two 32-row products. Start reading
 # the next activation tile between the two products.
-_rolling_product = """
+_rolling_start = """
     Acc total[TM][2] = {};
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(
@@ -351,7 +364,8 @@ _rolling_product = """
             head[2*m+d] = a[(d*4+m)*32];
     }
     #pragma clang loop unroll(disable)
-    for (uint step = 0; ; ++step) {
+    for (uint step = 0; ; ++step) {"""
+_dense_coefficients = """
         #pragma clang loop unroll(full)
         for (uint d = 0; d < 2; ++d) {
             #pragma clang loop unroll(full)
@@ -365,7 +379,20 @@ _rolling_product = """
                         coeff[d*16+n*8+h*4+j] = word[j];
                 }
             }
+        }"""
+_packed_coefficients = """
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 2; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint n = 0; n < 2; ++n) {
+                BF word = ((const device BF*)(n ? right : left))[(step*2+d)*32+lane];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; ++j)
+                    coeff[d*16+n*8+j] = word[j];
+            }
         }
+"""
+_rolling_finish = """
         #pragma clang loop unroll(full)
         for (uint m = 0; m < 2; ++m) {
             #pragma clang loop unroll(full)
@@ -418,11 +445,33 @@ _rolling_product = """
     }
     """
 
+_rolling_product = _rolling_start + _dense_coefficients + _rolling_finish
+_packed_product = _rolling_start + _packed_coefficients + _rolling_finish
+
 _rolling_depth32 = mx.fast.metal_kernel(
     name="prefill_refill_depth32",
     input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
     source=_depth_panel + _rolling_product + _gate_store,
 )
+
+# The 14 by 768 panel grid has 2,688 two-by-two groups. Reverse the
+# assignment of whole groups while keeping the four SIMD groups in order.
+_reverse_gate = mx.fast.metal_kernel(
+    name="prefill_square_reverse",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_reverse_tiles + _gate_offset + _rolling_product + _gate_store,
+)
+_packed_gate = mx.fast.metal_kernel(
+    name="prefill_square_pack",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_depth_tiles + _packed_offset + _packed_product + _gate_store,
+)
+_packed_reverse_gate = mx.fast.metal_kernel(
+    name="prefill_square_pack_reverse",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"], header=_header,
+    source=_reverse_tiles + _packed_offset + _packed_product + _gate_store,
+)
+
 
 
 # Pair adjacent 64-row panels so they can reuse gate and up weights.
@@ -1153,6 +1202,64 @@ def _row_blocks(rows):
                  or (1280 <= rows < 1536 and (rows + 47) // 48 * 48 < (rows + 63) // 64 * 64)) else 4
 
 
+_PACKED_GATES = ("packed_square", "packed_reverse")
+
+
+def _tile_gate_weight(weight):
+    # One 16 by 16 fragment per step. Each lane reads the two quads
+    # eight rows apart as a single vector of eight contiguous coefficients.
+    tiles = weight.reshape(768, 2, 2, 4, 256, 2, 2, 4)
+    return mx.contiguous(tiles.transpose(0, 4, 2, 5, 3, 6, 1, 7)).reshape(weight.shape)
+
+
+def _gate_tiles(mlp):
+    entry = vars(mlp).get("_prefill_gate_tiles")
+    if entry is None:
+        return None
+    if (entry[0] is not mlp.gate_proj.weight or entry[1] is not mlp.up_proj.weight
+            or mlp.gate_proj.training or mlp.up_proj.training):
+        vars(mlp).pop("_prefill_gate_tiles", None)
+        return None
+    return entry[2:]
+
+
+def initialize_gate_tiles(model):
+    """Prepare optional gate weights for frozen models. Keep the originals for decode and fallback."""
+    if _prefill_gate not in _PACKED_GATES:
+        return False
+    from sash.apple_compact import _fits, _supported
+
+    if mx.default_device() != mx.gpu or not _supported():
+        return False
+    blocks = [layer.mlp for layer in model.execution_layers]
+    if len(blocks) != 32 or any(
+            not _dense(p, 4096, 12288) or p.training
+            for block in blocks for p in (block.gate_proj, block.up_proj)):
+        return False
+    pending = [block for block in blocks if _gate_tiles(block) is None]
+    if not pending:
+        return True
+    cost = sum(block.gate_proj.weight.nbytes + block.up_proj.weight.nbytes for block in pending)
+    if not _fits(cost):
+        return False
+    entries = []
+    try:
+        for block in pending:
+            gate, up = block.gate_proj.weight, block.up_proj.weight
+            pair = _tile_gate_weight(gate), _tile_gate_weight(up)
+            mx.eval(*pair)
+            entries.append((block, (gate, up, *pair)))
+    except (RuntimeError, MemoryError, ValueError):
+        return False
+    # Publish only completed pairs. Keep them outside the model state.
+    if any(entry[0] is not block.gate_proj.weight or entry[1] is not block.up_proj.weight
+           for block, entry in entries):
+        return False
+    for block, entry in entries:
+        object.__setattr__(block, "_prefill_gate_tiles", entry)
+    return True
+
+
 def dense_mlp(mlp, x, lut, residual, *, norm=None):
     """Return None for unsupported layouts. Caller selects the M5 prefill path."""
     if (not _prefill(x) or x.shape[2] != 4096 or residual is None
@@ -1181,6 +1288,7 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             output_shapes=[x.shape, (tiles, 256, tm, 32, 8)], output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
     pipeline = rows in (895, 896) or partial_gate
+    gate_weight, up_weight = mlp.gate_proj.weight, mlp.up_proj.weight
     gate = _gate_pipeline if pipeline else _gate
     template = [("TM", gate_tm)]
     if pipeline:
@@ -1192,6 +1300,16 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             gate = _rolling_depth32 if _prefill_gate in ("depth32_rolling", "rolling_square") else _depth_gate
             template = [("BLOCK_ROWS", height), ("BLOCK_COLS", width)]
             gate_threads = max(64, 32 * height * width)
+        elif _prefill_gate == "rolling_reverse" and tm == 4:
+            gate, gate_threads = _reverse_gate, 128
+            template = [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)]
+        elif _prefill_gate in _PACKED_GATES and tm == 4:
+            weights = _gate_tiles(mlp)
+            if weights is not None:
+                gate_weight, up_weight = weights
+                gate = _packed_reverse_gate if _prefill_gate == "packed_reverse" else _packed_gate
+                gate_threads = 128
+                template = [("BLOCK_ROWS", 2), ("BLOCK_COLS", 2)]
         elif _prefill_gate == "depth64_shared" and tm == 4:
             gate = _shared_depth64
             template = [("TM", tm), ("TILES", tiles)]
@@ -1201,7 +1319,7 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
             gate, template = _rect_gate, []
             groups = 56 * (768 // 6)
     act = gate(
-        inputs=[packed, mlp.gate_proj.weight, mlp.up_proj.weight, lut], template=template,
+        inputs=[packed, gate_weight, up_weight, lut], template=template,
         grid=(groups * 32, 1, 1), threadgroup=(gate_threads, 1, 1),
         output_shapes=[(tiles, 768, tm, 32, 8)], output_dtypes=[mx.bfloat16],
     )[0]
