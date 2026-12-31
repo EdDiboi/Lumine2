@@ -261,6 +261,7 @@ class PairedZTests(unittest.TestCase):
                                          for p, ok in zip((qkv, gate), fresh, strict=True)]
                             with (patch.dict(vars(qkv), _mixed_prefill_tiles=(originals[0], tiles[0])),
                                   patch.dict(vars(gate), _mixed_prefill_tiles=(originals[1], tiles[1])),
+                                  patch.object(apple_gdn, "_RAW_LEFT_V", False),
                                   patch.object(apple_gdn, "_split_z", None if all(fresh) else "1"),
                                   patch.object(apple_gdn, "_paired_z_kernel") as factory,
                                   patch.object(apple_gdn, "_cached_z_kernel") as cache_factory,
@@ -296,6 +297,20 @@ class PairedZTests(unittest.TestCase):
                             check("tiled state", state_out, final)
                             check("tiled Z", raw_z, z)
                             if all(fresh) and rows in (895, 896, 897):
+                                with (patch.dict(vars(qkv), _mixed_prefill_tiles=(qkv.weight, tiles[0])),
+                                      patch.dict(vars(gate), _mixed_prefill_tiles=(gate.weight, tiles[1])),
+                                      patch.object(apple_gdn, "_split_z", None),
+                                      patch.object(apple_gdn, "_RAW_LEFT_V", True),
+                                      patch.object(apple_gdn, "_raw_left_z_kernel",
+                                                   wraps=apple_gdn._raw_left_z_kernel) as inline):
+                                    parts, next_state, raw_z, next_history = split_update(
+                                        gdn, inputs, panel, initial, prev, lut)
+                                self.assertEqual(inline.call_count, int(rows != 897))
+                                check("inline recurrence", mx.concatenate(parts, axis=2), y)
+                                check("inline state", next_state, final)
+                                check("inline history", next_history, src[:, -3:])
+                                check("inline Z", raw_z, z)
+
                                 for mode in ("1", "shared"):
                                     with (patch.dict(vars(qkv), _mixed_prefill_tiles=(qkv.weight, tiles[0])),
                                           patch.dict(vars(gate), _mixed_prefill_tiles=(gate.weight, tiles[1])),

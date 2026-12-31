@@ -8,6 +8,10 @@ import mlx.nn as nn
 from mlx_vlm.models.qwen3_5.gated_delta import _compute_g_beta, gated_delta_update
 
 
+# Reconstruct the first 16 value heads in the recurrent kernel on packed frames.
+_RAW_LEFT_V = getenv("LUMINE_GDN_RAW_V") == "1"
+
+
 @lru_cache(maxsize=1)
 def silu_table():
     # Use MLX's own rounded result for each possible BF16 convolution output.
@@ -59,17 +63,16 @@ _kernel = mx.fast.metal_kernel(
 # Each SIMD group handles one Q/K pair or two V heads. Source and outputs
 # are local to the selected heads. The history and the transposed convolution
 # weights retain the full channel layout across turns.
-_head_conv_source = """
+_head_conv_prefix = """
     uint lane = thread_index_in_simdgroup;
     uint row = thread_position_in_grid.x / 32;
     uint T = src_shape[1];
 #ifdef IMAGE_PREFIX
     T += 880;
 #endif
-    uint t0 = (row / H) * D;
-    uint head = row % H;
-    bool qk = head < H / 2;
-    uint local0 = (qk ? head : head * 2) * 32 + lane;
+"""
+
+_head_conv_math = """    uint local0 = (qk ? head : head * 2) * 32 + lane;
     uint full0 = local0 + (qk ? FIRST * 16 : (32 - H + FIRST) * 32);
     auto w = reinterpret_cast<const device bfloat4*>(weight);
     auto x = reinterpret_cast<const device bfloat4*>(src);
@@ -130,7 +133,12 @@ _head_conv_source = """
         if (qk) {
             reinterpret_cast<device bfloat4*>(q)[t * (16 * H) + local0] = y[0];
             reinterpret_cast<device bfloat4*>(k)[t * (16 * H) + local0] = y[1];
-        } else {
+        }"""
+
+_head_conv_source = _head_conv_prefix + """    uint t0 = (row / H) * D;
+    uint head = row % H;
+    bool qk = head < H / 2;
+""" + _head_conv_math + """ else {
             uint offset = t * (32 * H) + local0 - 32 * H;
             reinterpret_cast<device bfloat4*>(v)[offset] = y[0];
             reinterpret_cast<device bfloat4*>(v)[offset + 32] = y[1];
@@ -151,6 +159,23 @@ _image_conv = mx.fast.metal_kernel(
     output_names=["q", "k", "v"],
     source="#define IMAGE_PREFIX\n" + _head_conv_source,
 )
+
+
+@lru_cache(maxsize=1)
+def _left_qk_kernel():
+    # Remove the V groups and output entirely. H=16 still controls both
+    # input stride and K displacement, even with only eight groups per tile.
+    return mx.fast.metal_kernel(
+        name="lumine_gdn_left_qk",
+        input_names=["prev", "src", "weight", "lut"],
+        output_names=["q", "k"],
+        source=_head_conv_prefix + """    uint t0 = (row / 8) * D;
+    uint head = row % 8;
+    constexpr bool qk = true;
+""" + _head_conv_math + """
+    }
+    """,
+    )
 
 
 def _conv_heads(prev, src, packed, lut, first, heads, rows=4, prefix=()):
@@ -436,11 +461,13 @@ def _packed_z(proj):
 # the row bank. The row order flips with the two low channel bits,
 # so the first two shuffles halve the number of row sums each time.
 # Both dots preserve the four-term chains and ascending binary tree.
-_split_body = """
+_split_row = """
     uint ch = ((lane >> 3) & 3) | ((lane << 2) & 12);
     uint row = h * 128 + group * 8 + (lane & 4) + (ch & 3);
     uint key = h / 2 * 16 + ch;
-    float4 s[2][4];
+"""
+
+_split_init = """    float4 s[2][4];
     for (uint r = 0; r < 4; ++r) {
         for (uint p = 0; p < 2; ++p) {
             uint start = (row ^ r) * 32 + ch * 2 + p;
@@ -450,7 +477,9 @@ _split_body = """
     }
     #pragma clang loop unroll(disable)
     for (uint t = 0; t < T; ++t) {
-        uint off = t * (8 * heads) + key;
+"""
+
+_split_dot = """        uint off = t * (8 * heads) + key;
         uint addr = t * (128 * heads) + row;
         float gate = g[t * 32 + first + h];
         auto kk = (const device bfloat4*)k + 2 * off;
@@ -472,7 +501,9 @@ _split_body = """
             sum += simd_shuffle_xor(sum, 1);
             sum += simd_shuffle_xor(sum, 2);
             // Recover the four deltas in the same row order as the state.
-            float u = (float(v[addr]) - sum) * float(beta[t * 32 + first + h]);
+"""
+
+_split_finish = """            float u = (float(v[addr]) - sum) * float(beta[t * 32 + first + h]);
             float2 uv = float2(u, simd_shuffle_xor(u, 8));
             delta = float4(uv, simd_shuffle_xor(uv, 16));
         }
@@ -506,6 +537,37 @@ _split_body = """
 #endif
         }
     }
+"""
+
+
+_split_body = _split_row + _split_init + _split_dot + _split_finish
+
+# Each four adjacent lanes share a V row. Assign one time per replica, then
+# broadcast the current value inside that quartet. The recurrent state still
+# advances in single-row order. Offsets here count scalar BF16 elements.
+_raw_v_setup = """
+    bfloat4 taps;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i)
+        taps[i] = vweight[i * 8192u + 4096u + row];
+    float vtile = 0.0f;
+"""
+
+_raw_v_step = """
+        if ((t & 3u) == 0u) {
+            // For T=895 the last replica recomputes row 894, never selected.
+            uint tv = min(t + (lane & 3u), T - 1u);
+            float vacc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; ++i) {
+                uint vr = tv + i;
+                bfloat xi = vr < 3u ? vprev[vr * 8192u + 4096u + row]
+                                    : vsrc[(vr - 3u) * 4096u + 2048u + row];
+                vacc += float(xi) * float(taps[i]);
+            }
+            vtile = float(vlut[as_type<ushort>(bfloat(vacc))]);
+        }
+        float vt = simd_shuffle(vtile, ushort((lane & 28u) | (t & 3u)));
 """
 
 
@@ -562,12 +624,34 @@ def _cached_z_kernel():
     return _make_z_kernel(store_cache=True)
 
 
-def _make_z_kernel(*, store_cache):
+@lru_cache(maxsize=1)
+def _raw_left_z_kernel():
+    return _make_z_kernel(store_cache=False, raw_v=True)
+
+
+def _make_z_kernel(*, store_cache, raw_v=False):
     from sash.apple_affine import _header
 
+    if raw_v:
+        if store_cache:
+            raise ValueError("Raw V is only valid for stage 1")
+        name = "prefill_mixed_z_raw_left_v"
+        values = ["vsrc", "vprev", "vweight", "vlut"]
+        # Omit the alternative consumer entirely. It requires a materialized V.
+        recurrence = (_split_row + _raw_v_setup + _split_init + _raw_v_step
+                      + _split_dot + _split_finish.replace("v[addr]", "vt"))
+    else:
+        name = "prefill_mixed_z_cache" if store_cache else "prefill_mixed_z"
+        values = ["v"]
+        recurrence = """        if constexpr (STAGE && DENSE_Z) {
+    """ + _split_body + """
+        } else {
+    """ + _paired_body + """
+        }
+"""
     return mx.fast.metal_kernel(
-        name="prefill_mixed_z_cache" if store_cache else "prefill_mixed_z",
-        input_names=["x", "w", "q", "k", "v", "g", "beta", "initial"]
+        name=name,
+        input_names=["x", "w", "q", "k"] + values + ["g", "beta", "initial"]
                     + (["state_left", "raw_left", "raw_right"] if store_cache else []),
         output_names=["y", "final", "z"] + (["history"] if store_cache else []), header=_header,
         source=("#define STORE_CACHE\n" if store_cache else "") + _z_coordinates + """
@@ -618,12 +702,7 @@ def _make_z_kernel(*, store_cache):
     if (gid < split && sg < nrec) {
         uint h = (gid * nrec + sg) / 16;
         uint group = (gid * nrec + sg) % 16;
-        if constexpr (STAGE && DENSE_Z) {
-    """ + _split_body + """
-        } else {
-    """ + _paired_body + """
-        }
-        return;
+""" + recurrence + """        return;
     }
     uint tile = gid * 4 + sg - min(gid + 1, split) * nrec;
     if constexpr (Z_START > 0) {
@@ -1000,6 +1079,34 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
     def stage(which, rows, projection, left_state=None):
         if start:
             rows = mx.concatenate((saved[which - 1], rows), axis=1)
+        if (_RAW_LEFT_V and which == 1 and dense and packed and activate
+                and image is None and start == 0 and length in (895, 896) and groups == 28
+                and (tile := vars(projection).get("_mixed_prefill_tiles")) is not None
+                and tile[0] is projection.weight and type(projection) is nn.Linear and "bias" not in projection
+                and panel.shape == (14, 256, 4, 32, 8)
+                and rows.shape == x.shape == (1, length, 4096)
+                and tile[1].shape == (4096, 4096) and projection.weight.shape == (8192, 4096)
+                and prev.shape == (1, 3, 8192) and weight.shape == (4, 8192)
+                and lut.shape == (65536,) and initial.shape == (1, 32, 128, 128)
+                and g.shape == beta.shape == (1, length, 32)
+                and initial.dtype == g.dtype == mx.float32
+                and rows.dtype == prev.dtype == weight.dtype == lut.dtype == mx.bfloat16
+                and panel.dtype == tile[1].dtype == projection.weight.dtype == x.dtype == beta.dtype == mx.bfloat16):
+            q, k = _left_qk_kernel()(
+                inputs=[prev, rows, weight, lut],
+                template=[("FIRST", 0), ("H", 16), ("D", 4)],
+                grid=(((length + 3) // 4) * 8 * 32, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(1, length, 8, 128)] * 2,
+                output_dtypes=[mx.bfloat16] * 2,
+            )
+            return _raw_left_z_kernel()(
+                inputs=[panel, tile[1], q, k, rows, prev, weight, lut, g, beta, initial],
+                template=[("DENSE_Z", True), ("Z_START", 0), ("STAGE", 1),
+                          ("PANEL", panel_layout), ("ROW_TILES", groups)],
+                grid=((256 + tiles) * 32, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(1, length, 16, 128), (1, 16, 128, 128), src.shape],
+                output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16],
+            )
         q, k, v = _conv_heads(prev, rows, weight, lut, (which - 1) * 16, 16)
         coeff = projection.weight if dense else _packed_z(projection)
         row_tiles = 0

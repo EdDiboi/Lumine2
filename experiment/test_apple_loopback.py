@@ -14,23 +14,29 @@ class PrefillOptionTests(unittest.TestCase):
                                    ("strided", "1", "direct"), ("paired", "1", "direct"),
                                    ("square", "shared", "shared")):
             with self.subTest(gate=gate, split=split), patch.dict(
-                    os.environ, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
+                    os.environ, clear=True, LUMINE_PREFILL_GATE=gate, LUMINE_SPLIT_Z=split, LUMINE_QUERY_PANELS="1"):
                 self.assertEqual(requested_prefill(), dict(gate=gate, split_z=label, query_panels=True,
-                                                          compact_gate=False))
+                                                          compact_gate=False, inline_v=False))
+
+    def test_inline_v_request_with_split_z(self):
+        with patch.dict(os.environ, LUMINE_GDN_RAW_V="1", LUMINE_SPLIT_Z="shared", clear=True):
+            options = requested_prefill()
+            self.assertTrue(options["inline_v"])
+            self.assertEqual(options["split_z"], "shared")
 
     def test_compact_gate_requests_joint_projection(self):
         with patch.dict(os.environ, LUMINE_QUERY_PANELS="compact", clear=True):
             self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=True,
-                                                      compact_gate=True))
+                                                      compact_gate=True, inline_v=False))
 
     def test_unknown_values_are_omitted(self):
         for value in (None, "", "0", "unrecognized"):
             with self.subTest(value=value), patch.dict(os.environ, clear=True):
                 if value is not None:
-                    for key in ("LUMINE_PREFILL_GATE", "LUMINE_SPLIT_Z", "LUMINE_QUERY_PANELS"):
+                    for key in ("LUMINE_PREFILL_GATE", "LUMINE_SPLIT_Z", "LUMINE_QUERY_PANELS", "LUMINE_GDN_RAW_V"):
                         os.environ[key] = value
                 self.assertEqual(requested_prefill(), dict(gate="default", split_z="default", query_panels=False,
-                                                          compact_gate=False))
+                                                          compact_gate=False, inline_v=False))
 
 
 class GPUAccountingTests(unittest.TestCase):

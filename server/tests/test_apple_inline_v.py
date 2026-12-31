@@ -1,0 +1,119 @@
+"""Check inline V dispatch with shape-only arrays and recorded kernel calls."""
+
+import os
+import runpy
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+class _Array:
+    def __init__(self, shape, dtype="bf16"):
+        self.shape, self.dtype = shape, dtype
+
+    def reshape(self, *shape):
+        return _Array(shape, self.dtype)
+
+
+class _Linear(dict):
+    def __init__(self, channels):
+        super().__init__()
+        self.weight = _Array((channels, 4096))
+        self._mixed_prefill_tiles = self.weight, _Array((4096, 4096))
+
+
+def _run(rows, *, setting="1", split="", wide=False, stale=False):
+    calls = []
+
+    def kernel(*, name, **spec):
+        def launch(**options):
+            outputs = [_Array(shape, dtype)
+                       for shape, dtype in zip(options["output_shapes"], options["output_dtypes"])]
+            calls.append(SimpleNamespace(name=name, outputs=outputs, **options))
+            return outputs
+        return launch
+
+    mx, nn = ModuleType("mlx.core"), ModuleType("mlx.nn")
+    mx.bfloat16, mx.float32 = "bf16", "fp32"
+    mx.fast = SimpleNamespace(metal_kernel=kernel)
+    mx.depends = lambda values, deps: values
+    mx.concatenate = lambda halves, axis: _Array((1, 32, 128, 128), mx.float32)
+    nn.Linear = _Linear
+    delta = SimpleNamespace(_compute_g_beta=None, gated_delta_update=None)
+    modules = {"mlx": ModuleType("mlx"), "mlx.core": mx, "mlx.nn": nn,
+               "mlx_vlm.models.qwen3_5.gated_delta": delta}
+    with patch.dict(sys.modules, modules), patch.dict(os.environ, LUMINE_SPLIT_Z=split):
+        os.environ.pop("LUMINE_GDN_RAW_V", None)
+        if setting is not None:
+            os.environ["LUMINE_GDN_RAW_V"] = setting
+        for name in ("sash.apple_affine", "sash.apple_dense", "sash.apple_gdn"):
+            sys.modules.pop(name, None)
+        sys.modules["sash.apple_affine"] = SimpleNamespace(**runpy.run_module("sash.apple_affine"))
+        dense = runpy.run_module("sash.apple_dense")
+        dense["_panel_rows"] = lambda packed, n: _Array((1, n))
+        sys.modules["sash.apple_dense"] = SimpleNamespace(**dense)
+        ops = runpy.run_module("sash.apple_gdn")
+        ops["split_tail"] = lambda left, right: _Array((1, 3, 8192))
+
+        conv = _Array((8192, 4, 1))
+        gate = SimpleNamespace(weight=_Array((32, 4096)))
+        gdn = SimpleNamespace(in_proj_qkv=_Linear(8192), in_proj_z=_Linear(4096),
+                              in_proj_a=gate, in_proj_b=gate, A_log=_Array((32,)), dt_bias=_Array((32,)),
+                              conv1d=SimpleNamespace(weight=conv), _lumine_conv=(conv, _Array((4, 8192))))
+        if stale:
+            gdn.in_proj_qkv.weight = _Array((8192, 4096))
+        tm = 3 if 897 <= rows <= 912 else 4
+        panel = _Array(((rows + 16 * tm - 1) // (16 * tm), 256, tm, 32, 8))
+        schedule = dense["PanelSchedule"]()
+        schedule.wide = wide
+        with schedule.measure(rows):
+            result = ops["split_update"](gdn, _Array((1, rows, 4096)), panel,
+                                         _Array((1, 32, 128, 128), mx.float32),
+                                         _Array((1, 3, 8192)), _Array((65536,)))
+    return calls, result
+
+
+class InlineVTests(unittest.TestCase):
+    def test_left_only_and_cache_inputs(self):
+        for rows in (895, 896):
+            for wide in (False, True):
+                with self.subTest(rows=rows, wide=wide):
+                    calls, (y, final, z, tail) = _run(rows, wide=wide)
+                    front, qk, left, right, cache = calls
+                    self.assertEqual(front.threadgroup, (256 if wide else 64, 1, 1))
+                    self.assertEqual([c.name for c in calls[1:]], [
+                        "lumine_gdn_left_qk", "prefill_mixed_z_raw_left_v",
+                        "lumine_gdn_head_conv", "prefill_mixed_z_cache"])
+                    self.assertEqual(qk.output_shapes, [(1, rows, 8, 128)] * 2)
+                    self.assertEqual(qk.grid, (((rows + 3) // 4) * 8 * 32, 1, 1))
+                    self.assertEqual(dict(qk.template), {"FIRST": 0, "H": 16, "D": 4})
+                    prev, raw, weight, lut = qk.inputs
+                    self.assertIs(raw, front.outputs[0])
+                    self.assertEqual(left.inputs[2:8], [*qk.outputs, raw, prev, weight, lut])
+                    self.assertEqual(cache.inputs[-3:], [left.outputs[1], raw, left.outputs[2]])
+                    self.assertIs(right.inputs[1], left.outputs[2])
+                    self.assertEqual([part.shape for part in y], [(1, rows, 16, 128)] * 2)
+                    self.assertEqual((final.shape, final.dtype), ((1, 32, 128, 128), "fp32"))
+                    self.assertEqual(z.shape, (1, rows, 32, 128))
+                    self.assertIs(tail, cache.outputs[3])
+
+    def test_fallback(self):
+        for rows, setting, stale in ((895, None, False), (896, "0", False), (895, "1", True),
+                                     (897, "1", False), (1792, "1", False)):
+            with self.subTest(rows=rows, setting=setting, stale=stale):
+                calls, _ = _run(rows, setting=setting, stale=stale)
+                self.assertEqual(calls[1].name, "lumine_gdn_head_conv")
+                self.assertEqual(calls[2].name, "prefill_mixed_z")
+                self.assertIs(calls[2].inputs[4], calls[1].outputs[2])
+                if stale:
+                    self.assertEqual(dict(calls[2].template)["ROW_TILES"], 0)
+
+    def test_split_z_takes_precedence(self):
+        for setting, mode in (("1", "split"), ("shared", "shared")):
+            with self.subTest(split=setting):
+                calls, (_, _, z, _) = _run(896, split=setting)
+                self.assertEqual([c.name for c in calls[1:]], [
+                    "lumine_gdn_head_conv", f"prefill_{mode}_z_front",
+                    "lumine_gdn_head_conv", f"prefill_{mode}_z_tail"])
+                self.assertEqual([part.shape for part in z], [(1, 896, 16, 128)] * 2)

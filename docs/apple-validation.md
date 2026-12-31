@@ -58,11 +58,14 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 |---|---|---|
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `strided`, `paired`, `square` | Use 48-row tiles, 64-row tiles with 32 depth terms per step, or 32-row tiles with strided weights. The last two settings change which 64-row tiles run together. Wide schedules use the original gate. |
 | `LUMINE_SPLIT_Z` | `1`, `shared` | Divide the recurrent Z projection into two halves. Read the weights directly or share each pair of tiles across four SIMD groups. Requires the BF16 prefill cache and matching packed weights. |
+| `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
 For the 895- and 896-row schedules, compare `paired` and `square` with `depth32` using the same inputs. Each SIMD group still computes 64 rows by 16 gate and up channels. `paired` groups two neighboring channel blocks on one panel with 64 threads. `square` groups two channel blocks on two adjacent panels with 128 threads. Only the gate uses this larger threadgroup. Check the packed BF16 outputs and full replay before choosing a layout.
 
-For example, start a comparison with all three changes enabled.
+To test inline V, set LUMINE_GDN_RAW_V=1 and LUMINE_PACKED_PREFILL=1 before startup. Leave LUMINE_SPLIT_Z unset. When both options are requested, a valid split Z launch takes precedence. The inline path keeps three history rows and rounds each of the four-tap convolution results to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane. Check both new and retained recurrent states on identical frames before comparing timings.
+
+This example combines the depth32 gate, shared Z tiles and joint query projection.
 
 ```bash
 LUMINE_PACKED_PREFILL=1 LUMINE_PREFILL_GATE=depth32 \
@@ -74,7 +77,7 @@ At 895 and 896 rows, `compact` avoids storing a second, unnormalized copy of the
 
 The HTTP replay report records the recognized settings in `requested_prefill`. This field describes the request. An unsupported input or a missing cache can still select the original kernel. Check `runtime.packed_prefill` for cache availability.
 
-For a control run, keep `LUMINE_PACKED_PREFILL=1` and omit the other three schedule settings. Use the same frozen checkpoint, recorded inputs, cache settings and warmup for each run. Compare the output scores and cache contents before comparing latency. Measure both panel lengths and report the median and 95th percentile separately. Concurrent GPU workloads can change the ranking.
+For a control run, keep `LUMINE_PACKED_PREFILL=1` and omit the other schedule settings. Use the same frozen checkpoint, recorded inputs, cache settings and warmup for each run. Compare the output scores and cache contents before comparing latency. Measure both panel lengths and report the median and 95th percentile separately. Concurrent GPU workloads can change the ranking.
 
 ### When preparation helps
 
