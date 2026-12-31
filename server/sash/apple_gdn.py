@@ -580,6 +580,49 @@ _raw_right_body = (_raw_split_body.replace("8192u + 4096u", "8192u + 6144u")
                    .replace("vsrc[", "raw_right["))
 
 
+_quartet_init = """    // The four lanes own consecutive times in a shared right V channel.
+    // At t=0 the three nonzero slots hold history rows 0 through 2.
+    const uint rep = lane & 3u;
+    const uint vbase = lane & 28u;
+    VWORD vold = 0;
+    if (rep != 0u)
+        vold = VLOAD(bfloat(vprev[(rep - 1u) * 8192u + 6144u + row]));
+"""
+
+_quartet_step = """
+        if ((t & 3u) == 0u) {
+            // At 895 the last lane must also reproduce every tap of token 894.
+            const uint tv = min(t + rep, T - 1u);
+            const uint logical = tv - t;
+            const VWORD vcur = VLOAD(bfloat(raw_right[tv * 4096u + 2048u + row]));
+            float vacc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 3; ++i) {
+                // Choose the word at its sender, then request it by logical time.
+                const VWORD send = rep <= i ? vcur : vold;
+                const ushort src_lane = ushort(vbase | ((logical + i + 1u) & 3u));
+                const float xi = float(VDECODE(simd_shuffle(send, src_lane)));
+                vacc += xi * float(taps[i]);
+            }
+            const float last = float(VDECODE(vcur));
+            vacc += last * float(taps[3]);
+            vold = vcur;
+            vtile = float(vlut[as_type<ushort>(bfloat(vacc))]);
+        }
+        float vt = simd_shuffle(vtile, ushort((lane & 28u) | (t & 3u)));
+"""
+
+
+def _quartet_body(halfword):
+    # The two variants change the shuffle operand width only.
+    setup = _raw_v_setup.replace("8192u + 4096u", "8192u + 6144u")
+    code = (_split_row + setup + _quartet_init + _split_init + _quartet_step
+            + _split_dot + _split_finish.replace("v[addr]", "vt"))
+    return (code.replace("VWORD", "ushort" if halfword else "float")
+            .replace("VLOAD", "as_type<ushort>" if halfword else "float")
+            .replace("VDECODE", "as_type<bfloat>" if halfword else "float"))
+
+
 def _tile_projection(weight):
     # Stage one projects Q1, K1 and V1. Stage two uses all the Z rows.
     if weight.shape[0] == 8192:
@@ -855,6 +898,8 @@ def split_tail(src, other):
 # reads, shared for staged weights, or k32 for a direct 32-deep tail.
 # k32_front changes just the first projection. k32_both also uses the K32 tail.
 # k32_right computes the right V convolution in the K32 tail when eligible.
+# Both quartet modes share consecutive right V loads across four sibling lanes.
+_right_modes = ("k32_right", "k32_quartet", "k32_quartet16")
 _split_z = getenv("LUMINE_SPLIT_Z")
 
 
@@ -1149,14 +1194,17 @@ def _front_kernel(name, raw_v, *, shared=False, front_k32=False):
     )
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=6)
 def _finish_recurrence(mode):
     from sash.apple_affine import _header
 
     shared = mode == "shared"
-    right = mode == "k32_right"
+    right = mode in _right_modes
     values = ["vprev", "vweight", "vlut"] if right else ["v"]
-    source = _split_z_source(_raw_right_body if right else _split_body, k32=right or mode == "k32")
+    body = _raw_right_body if right else _split_body
+    if mode in ("k32_quartet", "k32_quartet16"):
+        body = _quartet_body(mode == "k32_quartet16")
+    source = _split_z_source(body, k32=right or mode == "k32")
     name = "split" if mode == "1" else mode
     return mx.fast.metal_kernel(
         name=f"prefill_{name}_z_tail",
@@ -1214,7 +1262,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
 
     # Only full, freshly projected panels can replace a materialized V.
     raw_tile = None
-    if ((_RAW_LEFT_V or _split_z == "k32_right")
+    if ((_RAW_LEFT_V or _split_z in _right_modes)
             and dense and packed and activate and image is None and not start
             and length in (895, 896) and groups == 28 and panel.shape == (14, 256, 4, 32, 8)
             and src.shape == x.shape == (1, length, 4096)
@@ -1240,7 +1288,7 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
             output_dtypes=[mx.bfloat16] * 2,
         )
 
-    if (_split_z in ("1", "shared", "k32", "k32_front", "k32_both", "k32_right")
+    if (_split_z in ("1", "shared", "k32", "k32_front", "k32_both", *_right_modes)
             and dense and activate and image is None and not start
             and packed and panel_layout == 1
             and length in (895, 896) and panel.shape == (14, 256, 4, 32, 8)
@@ -1275,12 +1323,12 @@ def split_update(gdn, x, panel, initial, prev, lut, gates=None, image=None):
                 output_shapes=[half, (1, 16, 128, 128), src.shape, half],
                 output_dtypes=[mx.bfloat16, mx.float32, mx.bfloat16, mx.bfloat16],
             )
-            if (tail_mode == "k32_right" and eligible
+            if (tail_mode in _right_modes and eligible
                     and other.shape == src.shape and other.dtype == mx.bfloat16):
                 q, k = half_qk(other, 16)
                 values = [prev, weight, lut]
             else:
-                if tail_mode == "k32_right":
+                if tail_mode in _right_modes:
                     tail_mode = "k32"
                 q, k, v = _conv_heads(prev, other, weight, lut, 16, 16)
                 values = [v]

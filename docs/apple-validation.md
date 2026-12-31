@@ -57,7 +57,7 @@ On the M5 Max, these settings select alternate Metal kernels for eligible 895- a
 | Variable | Values | Effect |
 |---|---|---|
 | `LUMINE_PREFILL_GATE` | `rectangular`, `depth32`, `depth32_rolling`, `rolling_square`, `strided`, `paired`, `square`, `depth64_shared` | Select gate tiles or weight sharing for 895 and 896 rows. Wide schedules use the original gate. |
-| `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
+| `LUMINE_SPLIT_Z` | `1`, `shared`, `k32`, `k32_front`, `k32_both`, `k32_right`, `k32_quartet`, `k32_quartet16` | Divide the recurrent Z projection into two halves. Read weights directly (`1`), share them across four SIMD groups (`shared`) or use 32-term steps in one or both kernels. Requires the BF16 prefill cache and matching packed weights. |
 | `LUMINE_GDN_RAW_V` | `1` | Convolve the first 16 value heads inside the recurrent update on eligible packed frames. The second half keeps its history and state writes. |
 | `LUMINE_QUERY_PANELS` | `1` or `compact` | Normalize and rotate queries in the joint projection. The compact mode stores only the gate alongside the rotated query. |
 
@@ -82,8 +82,14 @@ To test a 32-term step in the first kernel, compare `1` with `k32_front` or `k32
 | `k32_front` | 32 | 16 |
 | `k32_both` | 32 | 32 |
 | `k32_right` | 16 | 32 with inline right V |
+| `k32_quartet` | 16 | 32 with right V and FP32 shuffles |
+| `k32_quartet16` | 16 | 32 with right V and 16-bit shuffles |
 
 To test the final 16 value heads, compare `k32` and `k32_right` with the same `LUMINE_GDN_RAW_V` setting. The latter uses the raw right projection for the four-tap convolution during recurrence. The separate convolution kernel produces only Q and K. At 896 rows this avoids a temporary array of 1,835,008 BF16 values. The history still contains the raw channels from both projections. If the split is eligible but the inline conditions fail, the tail uses ordinary `k32` with materialized V.
+
+To test reuse across four adjacent lanes, compare `k32_right`, `k32_quartet` and `k32_quartet16` with the same inline left setting. All three modes use the same split and fallback conditions. Each group of four lanes handles one channel. Each lane reads one current value and carries it into the next step. Three history values seed the first step. The two quartet modes exchange these values as FP32 or as the original 16-bit words. Both accumulate four products in FP32 and round to BF16 before the SiLU lookup.
+
+At 895 rows, the last two lanes must both compute row 894. Check their tap indices as well as the stored outputs. The last lane has no consumer on that frame, so a mismatch in its taps can escape an output-only check. The source requests 1,841,152 raw samples per right convolution including history, compared with 7,340,032 independent tap reads in `k32_right`. Cache behavior and shuffle costs affect the measured time.
 
 For inline left V alone, set `LUMINE_GDN_RAW_V=1` and `LUMINE_PACKED_PREFILL=1` before startup. Leave `LUMINE_SPLIT_Z` unset. Each four-tap convolution result is rounded to BF16 before the SiLU lookup. At 895 rows the last group duplicates the final row for its unused lane.
 
