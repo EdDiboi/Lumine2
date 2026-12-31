@@ -16,9 +16,9 @@ class PrefillOptionTests(unittest.TestCase):
     def test_paired_mlp_request_and_trace(self):
         argv = ["loopback", "--model-path", ".", "--frames-dir", ".", "--output", "unused.json", "--require-mlp"]
         for mode in ("transpose", "transpose_rolling", "feed2", "feed4", "rows2", "rows4",
-                     "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys"):
-            label = mode + ("/64" if mode in ("feed2", "rows2") else "/128")
-            down = label if mode.startswith("rows") else "transpose/64"
+                     "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys", "slab64", "slab64_shared"):
+            label = mode + ("/64" if mode in ("feed2", "rows2", "slab64", "slab64_shared") else "/128")
+            down = label if mode.startswith(("rows", "slab")) else "transpose/64"
             env = {"LUMINE_PREFILL_MLP": mode}
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv):
                 self.assertTrue(arguments().trace_prefill)
@@ -298,22 +298,26 @@ class PrefillTraceTests(unittest.TestCase):
                 self.assertEqual(backend.prefill_calls[1]["right_v"], {})
                 self.assertIs(self.gdn._right_z_kernel, build)
 
-    def test_contiguous_trace_restores_dispatch_tables(self):
+    def test_paired_trace_restores_dispatch_tables(self):
         kernel = self.dense._gate
-        names = ("rows2", "rows4", "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys")
+        names = ("rows2", "rows4", "rows_wide", "rows_high", "rows_wide_keys", "rows_high_keys",
+                 "slab64", "slab64_shared")
         original = dict.fromkeys(names, kernel)
         gates, downs = original.copy(), original.copy()
         for mode in names:
-            threads = 64 if mode == "rows2" else 128
+            threads = 64 if mode in ("rows2", "slab64", "slab64_shared") else 128
+            key = "_slab" if mode.startswith("slab") else "_row"
+            tables = {key + "_gates": gates, key + "_down": downs}
+
             def run(*args):
-                self.dense._row_gates[mode](threadgroup=(threads, 1, 1))
-                self.dense._row_down[mode](threadgroup=(threads, 1, 1))
+                gates[mode](threadgroup=(threads, 1, 1))
+                downs[mode](threadgroup=(threads, 1, 1))
                 if fail:
                     raise RuntimeError("test interruption")
 
             self.work = run
-            with patch.multiple(self.dense, create=True, _prefill_mlp=mode, _row_gates=gates,
-                                _row_down=downs, _down_fixed=kernel, _down_rolling=kernel, _down_strip=kernel):
+            with patch.multiple(self.dense, create=True, _prefill_mlp=mode, _down_fixed=kernel,
+                                _down_rolling=kernel, _down_strip=kernel, **tables):
                 backend = trace_prefill(self.base, self.dense, self.gdn)()
                 backend.prefill_calls = []
                 fail = False

@@ -61,16 +61,12 @@ _panel = """
     auto a = (const device BF*)x + offset*32 + lane;
 """
 
-_multiply = """
-        Acc partial[TM][2*pairs] = {};
-        #pragma clang loop unroll(disable)
-        for (uint k = base; k < base+part; k += 32) {
-            BF act[2][TM], weights[2][2*pairs];
+_multiply_step = Template("""            BF act[2][TM], weights[2][2*pairs];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 2; ++j) {
                 #pragma clang loop unroll(full)
                 for (uint m = 0; m < TM; ++m)
-                    act[j][m] = a[((k/16+j)*packed_tm+m)*32];
+                    act[j][m] = $operand;
                 #pragma clang loop unroll(full)
                 for (uint n = 0; n < 2*pairs; ++n) {
 #ifdef GDN_QKV
@@ -107,7 +103,13 @@ _multiply = """
                 }
             }
 #endif
-        }
+""")
+_partial_init = """
+        Acc partial[TM][2*pairs] = {};
+"""
+_multiply = _partial_init + """        #pragma clang loop unroll(disable)
+        for (uint k = base; k < base+part; k += 32) {
+""" + _multiply_step.substitute(operand="a[((k/16+j)*packed_tm+m)*32]") + """        }
 """
 
 # The native dense down projection uses three separate FP32 sums of 4096
@@ -194,6 +196,7 @@ _kv = mx.fast.metal_kernel(
 )
 
 
+_gate_slot = "            uint slot = (tile/subtiles * 768 + col*pairs + p)*packed_tm + (tile%subtiles)*TM + m;"
 _gate_store = """
     #pragma clang loop unroll(full)
     for (uint m = 0; m < TM; ++m) {
@@ -206,7 +209,7 @@ _gate_store = """
                 bfloat u = bfloat(total[m][2*p+1][i]);
                 v[i] = lut[as_type<ushort>(g)] * u;
             }
-            uint slot = (tile/subtiles * 768 + col*pairs + p)*packed_tm + (tile%subtiles)*TM + m;
+""" + _gate_slot + """
             ((device BF*)y)[slot*32+lane] = v;
         }
     }
@@ -225,10 +228,7 @@ _gate = mx.fast.metal_kernel(
 
 # Split a 64-row panel into two 32-row multiplies. Partial windows use
 # 19 or 38 tiles of 48 rows, keeping the same order along K.
-_gate_pipeline = mx.fast.metal_kernel(
-    name="prefill_panel_dense_gate_pipeline",
-    input_names=["x", "gate", "up", "lut"], output_names=["y"],
-    header=_header + """
+_pipeline_header = _header + """
 // Keep the next K slice ready while multiplying the current slice.
 // Each fragment covers 16 rows of inputs or 16 projection channels.
 template <uint M, uint N, uint Stride>
@@ -261,8 +261,8 @@ struct GateSlice {
         }
     }
 };
-""",
-    source=_layout + """
+"""
+_pipeline_product = _layout + """
     constexpr uint pairs = TM == 2 ? 2 : 1;
     constexpr uint packed_tm = TM == 2 ? 4 : 3, subtiles = packed_tm / TM;
     using Slice = GateSlice<TM, 2*pairs, packed_tm>;
@@ -294,7 +294,11 @@ struct GateSlice {
         current = next;
     }
     current.multiply(total);
-    """ + _gate_store,
+    """
+_gate_pipeline = mx.fast.metal_kernel(
+    name="prefill_panel_dense_gate_pipeline",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_pipeline_header, source=_pipeline_product + _gate_store,
 )
 
 
@@ -986,6 +990,70 @@ _down_fixed = mx.fast.metal_kernel(
     auto a = (const device BF*)x + tile*3072*32 + lane;
 """ + _project_product + _linear_store,
 )
+
+# In this layout a 64-channel slab holds four row fragments. Each of
+# those contains four adjacent channel fragments for a 16-row group.
+_slab_slot = """            const uint f = col*pairs + p;
+            const uint row_fragment = (tile%subtiles)*TM + m;
+            const uint slot = ((tile/subtiles*192u + f/4u)*4u + row_fragment)*4u + f%4u;"""
+_slab_gate = mx.fast.metal_kernel(
+    name="prefill_k64_pairgate",
+    input_names=["x", "gate", "up", "lut"], output_names=["y"],
+    header=_pipeline_header, source=_pipeline_product + _gate_store.replace(_gate_slot, _slab_slot),
+)
+
+
+def _slab_kernel(staged):
+    # Two SIMD groups work on adjacent output blocks. Alternate buffers
+    # so a group cannot overwrite the other group's current slab.
+    panel = _layout + """
+    constexpr uint K = 12288, N = 4096, TM = 4, packed_tm = 4, channels = 32, pairs = 1;
+
+    const uint group_id = threadgroup_position_in_grid.x;
+    const uint sid = simdgroup_index_in_threadgroup;
+    const uint tile = group_id % 14u;
+    const uint col = 2u*(group_id/14u) + sid;
+    auto left = w + col*32*K;
+    auto right = left + 16*K;
+    const device BF* bridge = (const device BF*)x;"""
+    loop = """        #pragma clang loop unroll(disable)
+        for (uint slab = 0; slab < part/64u; ++slab) {
+            const uint slab_id = base/64u + slab;
+            const uint first_bf = (tile*192u + slab_id)*512u;"""
+    if staged:
+        panel += """
+    threadgroup BF slab_data[1024];
+    const uint tid = sid*32u + lane;"""
+        loop += """
+            const uint bank = (slab_id & 1u)*512u;
+            #pragma clang loop unroll(full)
+            for (uint z = 0; z < 8u; ++z) {
+                const uint local_bf = tid + 64u*z;
+                slab_data[bank + local_bf] = bridge[first_bf + local_bf];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);"""
+    loop += """
+            #pragma clang loop unroll(full)
+            for (uint u = 0; u < 2u; ++u) {
+                const uint k = base + 64u*slab + 32u*u;
+"""
+    buffer = "slab_data[bank" if staged else "bridge[first_bf"
+    step = _multiply_step.substitute(operand=buffer + " + (4u*m + 2u*u + j)*32u + lane]")
+    loop += "".join(line if line.startswith("#") else "    " + line for line in step.splitlines(True))
+    loop += """            }
+        }
+"""
+    product = _project_product.replace(_multiply, _partial_init + loop)
+    return mx.fast.metal_kernel(
+        name="prefill_k64_pairstaged" if staged else "prefill_k64_pairdirect",
+        input_names=["x", "w", "src"], output_names=["y"], header=_header,
+        source=panel + "\n" + product + _linear_store,
+    )
+
+
+_slab_down = {"slab64": _slab_kernel(False), "slab64_shared": _slab_kernel(True)}
+_slab_gates = dict.fromkeys(_slab_down, _slab_gate)
+
 
 _down_prefix = """
     Acc total[TM][2] = {};
@@ -1730,7 +1798,7 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
     row_groups = _row_groups.get(_prefill_mlp)
     feed = row_groups or _feed_groups.get(_prefill_mlp)
     paired = (narrow and tm == 4 and down_threads == 64 and not _prefill_gate and not _prefill_down
-              and (_prefill_mlp in _transpose_gates or _prefill_mlp in _row_groups)
+              and (_prefill_mlp in _transpose_gates or _prefill_mlp in _row_groups or _prefill_mlp in _slab_down)
               and (not feed or norm is not None))
     if norm is None:
         packed = _pack_input(x, tiles, tm)
@@ -1754,6 +1822,17 @@ def dense_mlp(mlp, x, lut, residual, *, norm=None):
         template.append(("TILES", tiles))
     groups = tiles * 768
     if narrow:
+        if paired and _prefill_mlp in _slab_down:
+            act = _slab_gates[_prefill_mlp](
+                inputs=[packed, gate_weight, up_weight, lut], template=template,
+                grid=(groups * 32, 1, 1), threadgroup=(64, 1, 1),
+                output_shapes=[(14, 3, 64, 4, 4, 32, 8)], output_dtypes=[mx.bfloat16],
+            )[0]
+            return _slab_down[_prefill_mlp](
+                inputs=[act, mlp.down_proj.weight, residual], template=[],
+                grid=(14 * 128 * 32, 1, 1), threadgroup=(64, 1, 1),
+                output_shapes=[x.shape], output_dtypes=[mx.bfloat16],
+            )[0]
         if paired:
             gates = _row_gates if row_groups else _transpose_gates
             down = _row_down[_prefill_mlp] if row_groups else _transpose_down

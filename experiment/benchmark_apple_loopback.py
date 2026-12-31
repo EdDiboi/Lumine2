@@ -28,8 +28,9 @@ from xml.parsers.expat import ExpatError
 DOWN_LAYOUTS = ("fixed", "depth32_rolling", "strip1", "strip4", "strip8")
 MLP_THREADS = {"transpose": 128, "transpose_rolling": 128, "feed2": 64, "feed4": 128,
                "rows2": 64, "rows4": 128, "rows_wide": 128, "rows_high": 128,
-               "rows_wide_keys": 128, "rows_high_keys": 128}
+               "rows_wide_keys": 128, "rows_high_keys": 128, "slab64": 64, "slab64_shared": 64}
 ROW_LAYOUTS = tuple(mode for mode in MLP_THREADS if mode.startswith("rows"))
+SLAB_LAYOUTS = ("slab64", "slab64_shared")
 MLP_LAYOUTS = tuple(MLP_THREADS)
 
 
@@ -108,7 +109,7 @@ def check_mlp(turns, mode):
             if call["rows"] not in (895, 896):
                 continue
             gate = f"{mode}/{MLP_THREADS[mode]}"
-            down = gate if mode in ROW_LAYOUTS else "transpose/64"
+            down = gate if mode in ROW_LAYOUTS + SLAB_LAYOUTS else "transpose/64"
             for stage, key in (("gate", gate), ("down", down)):
                 counts = call.get(stage, {})
                 if counts != {key: 32} or type(counts[key]) is not int:
@@ -393,8 +394,12 @@ def trace_prefill(backend, dense, gdn):
                     stack.enter_context(patch.object(dense, attr, wrapped))
                 if trace_down:
                     downs = {}
-                    if trace_mlp and dense._prefill_mlp in ROW_LAYOUTS:
-                        for kernels, counts in ((dense._row_gates, gates), (dense._row_down, downs)):
+                    if trace_mlp and dense._prefill_mlp in ROW_LAYOUTS + SLAB_LAYOUTS:
+                        if dense._prefill_mlp in SLAB_LAYOUTS:
+                            pair = dense._slab_gates, dense._slab_down
+                        else:
+                            pair = dense._row_gates, dense._row_down
+                        for kernels, counts in ((pair[0], gates), (pair[1], downs)):
                             wrapped = {name: counted(kernel, counts, gate(name)) for name, kernel in kernels.items()}
                             stack.enter_context(patch.dict(kernels, wrapped))
                     elif trace_mlp:
